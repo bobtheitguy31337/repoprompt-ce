@@ -274,7 +274,7 @@ final class WorkspaceManagerRemoteCatalogService: WorkspaceCatalogService {
     func allSavedWorkspaces() async -> [RemoteWorkspaceRecord] {
         var records: [UUID: RemoteWorkspaceRecord] = [:]
         for manager in managers {
-            for workspace in manager.workspaces where !workspace.isEphemeral {
+            for workspace in manager.workspacesForMenu(.init(sortMostRecentFirst: false)) {
                 let current = RemoteWorkspaceRecord(
                     workspaceID: workspace.id,
                     name: workspace.name,
