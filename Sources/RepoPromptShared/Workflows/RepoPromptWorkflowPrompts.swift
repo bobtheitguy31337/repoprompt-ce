@@ -66,20 +66,47 @@ public enum RepoPromptWorkflowPrompts {
     /// Version 60: Adds rp-deep-plan — a delegation-heavy planning workflow that produces a polished `docs/plans/<topic>-<YYYY-MM-DD>.md` document. Mandatory first interactive action is `ask_user` to pick a user-involvement mode (up front / mid-flow / hands-off); the rest of the run pauses for grounded ambiguity-shaping questions only at the chosen checkpoint. Phase 2 fans out explore agents across in-workspace seams, optional external research, and optional prior art lanes. Phase 4 runs `context_builder` in plan mode with `export_response:true` and merges the architectural bones into the plan (not a verbatim append) before deleting the standalone export. Phase 6 is a bounded one-page design-agent critique (under-specified seams / contradictions / overplanning risk / order-changing questions only) — explicitly non-authorial. Phase 7 is the orchestrator's editorial polish: shorter, organized, free of contradiction, no transcript dumps. Hands-off mode becomes interactive at the final hand-off.
     /// Version 61: rp-deep-plan — adds explicit halt-on-`ask_user`-timeout handling for involvement-mode checkpoints. When the user has actively picked a mode that promises a pause (Up front → Phase 1.5, Mid-flow → Phase 5) and a downstream `ask_user` returns `timed_out: true`, the workflow halts at that checkpoint instead of proceeding with assumed answers — resuming from the same prompt when the user replies. The Phase 1 involvement-mode prompt itself is exempt: a timeout there means "no signal" and falls through to Hands-off (same as `skipped: true`), so the workflow doesn't stall before any direction has been given. Adds a Core principle, a Phase 1 "Handling the answer" sub-section that distinguishes the three result shapes, halt reminders at the end of Phase 1.5 / Phase 5, and a matching anti-pattern.
     /// Version 62: rp-deep-plan — reframes the plan pass so the context_builder export is a preservation baseline, not an unquestionable authority: the final plan keeps its supported implementation-bearing detail, allows evidence-backed correction, removal, and lossless consolidation, and never trims accurate detail merely for brevity. Phase 4 builds a coverage ledger while reading the export; Phase 6 is a completeness/correctness critic scoped to the generated plan response only; Phase 7.5 walks the ledger as a fidelity check before deleting the export. Also states the plan is the sole deliverable (workflow artifacts like the critique are expected).
-    public static let skillsVersion = 62
+    /// Version 63: Adds shared cost-aware agent lifecycle guardrails: validate bindings and paid-call artifacts before dispatch, never replay indeterminate committed mutations, recover expired handles through persisted session state, and stop identical cleanup/admission retry loops.
+    /// Version 64: rp-orchestrate — distinguish managed direction from coordination; reconcile binding/start failures, exact prompts, and validation receipts before continuing.
+    /// Version 65: Build creates files with apply_edits and Investigate conditions Pair fan-out on its tool catalog.
+    public static let skillsVersion = 65
+
+    public struct Housekeeping: Sendable {
+        public let enabled: Bool
+        public let sessionCleanupAvailable: Bool
+        public let fileDeletionAvailable: Bool
+
+        public init(enabled: Bool = true, sessionCleanupAvailable: Bool = true, fileDeletionAvailable: Bool = true) {
+            self.enabled = enabled
+            self.sessionCleanupAvailable = sessionCleanupAvailable
+            self.fileDeletionAvailable = fileDeletionAvailable
+        }
+
+        var includesSessionCleanup: Bool {
+            enabled && sessionCleanupAvailable
+        }
+
+        var includesFileCleanup: Bool {
+            enabled && fileDeletionAvailable
+        }
+    }
 
     public static func render(
         id: RepoPromptWorkflowID,
         variant: WorkflowPromptVariant,
         includeSessionCleanupGuidance: Bool = true
     ) -> String {
+        render(id: id, variant: variant, housekeeping: .init(enabled: includeSessionCleanupGuidance))
+    }
+
+    public static func render(id: RepoPromptWorkflowID, variant: WorkflowPromptVariant, housekeeping: Housekeeping) -> String {
         switch id {
         case .build:
             rpBuild(variant: variant)
         case .investigate:
-            rpInvestigate(variant: variant, includeSessionCleanupGuidance: includeSessionCleanupGuidance)
+            rpInvestigate(variant: variant, housekeeping: housekeeping)
         case .deepPlan:
-            rpDeepPlan(variant: variant, includeSessionCleanupGuidance: includeSessionCleanupGuidance)
+            rpDeepPlan(variant: variant, housekeeping: housekeeping)
         case .reminder:
             rpReminder(variant: variant)
         case .oracleExport:
@@ -87,11 +114,11 @@ public enum RepoPromptWorkflowPrompts {
         case .review:
             rpReview(variant: variant)
         case .refactor:
-            rpRefactor(variant: variant, includeSessionCleanupGuidance: includeSessionCleanupGuidance)
+            rpRefactor(variant: variant, housekeeping: housekeeping)
         case .orchestrate:
-            rpOrchestrate(variant: variant, includeSessionCleanupGuidance: includeSessionCleanupGuidance)
+            rpOrchestrate(variant: variant, housekeeping: housekeeping)
         case .optimize:
-            rpOptimize(variant: variant, includeSessionCleanupGuidance: includeSessionCleanupGuidance)
+            rpOptimize(variant: variant, housekeeping: housekeeping)
         }
     }
 

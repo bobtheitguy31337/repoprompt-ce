@@ -1,4 +1,7 @@
 import Foundation
+import RepoPromptVCS
+import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 
 struct ReviewGitSelectedPathCheckout: Equatable {
     let checkoutRootPath: String

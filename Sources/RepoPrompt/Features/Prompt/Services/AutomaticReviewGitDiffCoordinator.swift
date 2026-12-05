@@ -1,4 +1,7 @@
 import Foundation
+import RepoPromptVCS
+import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 
 enum AutomaticReviewGitDiffSource: Equatable {
     case discover(WorkspaceSelectedGitPathResolution)

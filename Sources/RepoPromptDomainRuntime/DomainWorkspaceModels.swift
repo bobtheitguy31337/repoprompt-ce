@@ -1,9 +1,11 @@
+import CoreFoundation
 #if canImport(CryptoKit)
     import CryptoKit
 #else
     import Crypto
 #endif
 import Foundation
+import RepoPromptWorkspaceCore
 
 package enum DomainWorkspaceStoragePath {
     package static func directoryName(name: String, id: UUID) -> String {
@@ -65,12 +67,14 @@ package enum DomainAuthorityHealth: Codable, Equatable {
     }
 }
 
-package enum DomainWorkspaceTabLocation: String, Codable, Equatable, Hashable {
+// swiftformat:disable:next redundantSendable
+package enum DomainWorkspaceTabLocation: String, Codable, Equatable, Hashable, Sendable {
     case composed
     case stashed
 }
 
-package struct DomainProtectedAgentIdentity: Codable, Equatable, Hashable {
+// swiftformat:disable:next redundantSendable
+package struct DomainProtectedAgentIdentity: Codable, Equatable, Hashable, Sendable {
     package let tabID: UUID
     package let location: DomainWorkspaceTabLocation
     package let activeAgentSessionID: UUID?
@@ -121,12 +125,16 @@ package struct DomainContextMetadata: Codable, Equatable {
 package struct DomainWorkspaceMetadata: Codable, Equatable {
     package let workspaceID: UUID
     package let schemaVersion: Int
+    package let dateModified: Date
+    package let lastUsed: Date
     package let name: String
     package let repoPaths: [String]
     package let customStoragePath: URL?
     package let isSystemWorkspace: Bool
     package let isHiddenInMenus: Bool
+    package let consolidatedIntoWorkspaceID: UUID?
     package let isEphemeral: Bool
+    package let isSavedWorkspace: Bool?
     package let activeContextID: UUID?
     package let contexts: [DomainContextMetadata]
     package let agentIdentityClaims: [DomainProtectedAgentIdentity]
@@ -134,27 +142,50 @@ package struct DomainWorkspaceMetadata: Codable, Equatable {
     package init(
         workspaceID: UUID,
         schemaVersion: Int,
+        dateModified: Date,
+        lastUsed: Date,
         name: String,
         repoPaths: [String],
         customStoragePath: URL?,
         isSystemWorkspace: Bool,
         isHiddenInMenus: Bool,
+        consolidatedIntoWorkspaceID: UUID? = nil,
         isEphemeral: Bool,
+        isSavedWorkspace: Bool? = nil,
         activeContextID: UUID?,
         contexts: [DomainContextMetadata],
         agentIdentityClaims: [DomainProtectedAgentIdentity] = []
     ) {
         self.workspaceID = workspaceID
         self.schemaVersion = schemaVersion
+        self.dateModified = dateModified
+        self.lastUsed = lastUsed
         self.name = name
         self.repoPaths = repoPaths
         self.customStoragePath = customStoragePath
         self.isSystemWorkspace = isSystemWorkspace
         self.isHiddenInMenus = isHiddenInMenus
+        self.consolidatedIntoWorkspaceID = consolidatedIntoWorkspaceID
         self.isEphemeral = isEphemeral
+        self.isSavedWorkspace = isSavedWorkspace
         self.activeContextID = activeContextID
         self.contexts = contexts
         self.agentIdentityClaims = agentIdentityClaims
+    }
+
+    /// Raw configured root paths that are loadable for this workspace (`[]` for system workspaces).
+    package var loadableRepoPaths: [String] {
+        isSystemWorkspace ? [] : repoPaths
+    }
+
+    /// Canonical, deduplicated loadable root paths in declaration order.
+    package var canonicalLoadableRepoPaths: [String] {
+        StandardizedPath.canonicalWorkspaceRootPaths(loadableRepoPaths)
+    }
+
+    /// Canonical set of loadable root paths for equality checks across snapshots and retained roots.
+    package var canonicalLoadableRepoPathSet: Set<String> {
+        Set(canonicalLoadableRepoPaths)
     }
 }
 
@@ -163,14 +194,35 @@ package struct DomainWorkspaceDocument: Codable, Equatable {
     package let fileURL: URL
     package let documentBytes: Data
     package let contentDigest: String
+    package let executionContentDigest: String
     package let metadata: DomainWorkspaceMetadata
 
     package init(workspaceID: UUID, fileURL: URL, documentBytes: Data, metadata: DomainWorkspaceMetadata) {
         self.workspaceID = workspaceID
         self.fileURL = fileURL
         self.documentBytes = documentBytes
-        contentDigest = DomainContentDigest.sha256(documentBytes)
+        let rawDigest = DomainContentDigest.sha256(documentBytes)
+        contentDigest = rawDigest
+        executionContentDigest = DomainWorkspaceDocumentDecoder.executionContentDigest(
+            from: documentBytes,
+            fallbackDigest: rawDigest
+        )
         self.metadata = metadata
+    }
+
+    package init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        workspaceID = try container.decode(UUID.self, forKey: .workspaceID)
+        fileURL = try container.decode(URL.self, forKey: .fileURL)
+        documentBytes = try container.decode(Data.self, forKey: .documentBytes)
+        let decodedDigest = try container.decode(String.self, forKey: .contentDigest)
+        contentDigest = decodedDigest
+        executionContentDigest = try container.decodeIfPresent(String.self, forKey: .executionContentDigest)
+            ?? DomainWorkspaceDocumentDecoder.executionContentDigest(
+                from: documentBytes,
+                fallbackDigest: decodedDigest
+            )
+        metadata = try container.decode(DomainWorkspaceMetadata.self, forKey: .metadata)
     }
 
     package static func decode(documentBytes: Data, fileURL: URL) throws -> DomainWorkspaceDocument {
@@ -193,8 +245,85 @@ package struct DomainContextSnapshot: Codable, Equatable {
 package struct DomainWorkspaceSnapshot: Codable, Equatable {
     package let document: DomainWorkspaceDocument
     package let revisions: DomainRevisionState
+    package let executionRevision: UInt64
     package let health: DomainAuthorityHealth
     package let contexts: [DomainContextSnapshot]
+
+    /// Identity and storage facts borrowed by a workspace operation. Revisions, compose
+    /// contents and display choices can advance independently of the placement.
+    package func hasSamePlacement(as baseline: DomainWorkspaceSnapshot) -> Bool {
+        let before = baseline.document.metadata
+        let after = document.metadata
+        return document.fileURL == baseline.document.fileURL
+            && after.workspaceID == before.workspaceID && after.repoPaths == before.repoPaths
+            && after.customStoragePath == before.customStoragePath && after.isSystemWorkspace == before.isSystemWorkspace
+            && after.isEphemeral == before.isEphemeral && after.consolidatedIntoWorkspaceID == before.consolidatedIntoWorkspaceID
+    }
+
+    package init(
+        document: DomainWorkspaceDocument,
+        revisions: DomainRevisionState,
+        executionRevision: UInt64? = nil,
+        health: DomainAuthorityHealth,
+        contexts: [DomainContextSnapshot]
+    ) {
+        self.document = document
+        self.revisions = revisions
+        self.executionRevision = executionRevision ?? revisions.workingRevision
+        self.health = health
+        self.contexts = contexts
+    }
+
+    package init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        document = try container.decode(DomainWorkspaceDocument.self, forKey: .document)
+        revisions = try container.decode(DomainRevisionState.self, forKey: .revisions)
+        executionRevision = try container.decodeIfPresent(UInt64.self, forKey: .executionRevision)
+            ?? revisions.workingRevision
+        health = try container.decode(DomainAuthorityHealth.self, forKey: .health)
+        contexts = try container.decode([DomainContextSnapshot].self, forKey: .contexts)
+    }
+}
+
+/// A target-only activation read. It never claims that the full catalog is ready.
+package struct DomainWorkspaceActivationSnapshot {
+    package let workspace: DomainWorkspaceSnapshot?
+    package let publicationSequence: UInt64
+    package let catalogRevision: UInt64
+}
+
+/// Recovery-aware canonical selection shared by folder resolution and command admission.
+package enum DomainExactRootSelection: Equatable {
+    case matched(DomainWorkspaceSnapshot)
+    case noMatch
+    case recoveryBlocked
+    case changed
+}
+
+/// Exact registered-workspace routing facts, independent of session/delegation authority.
+// swiftformat:disable:next redundantSendable
+package enum DomainWorkspaceReadSelector: Equatable, Sendable {
+    case id(UUID)
+    case exactName(String)
+}
+
+// swiftformat:disable:next redundantSendable
+package struct DomainWorkspaceReadLocation: Equatable, Sendable {
+    package let runtimeID: UUID
+    package let lifecycleGeneration: UInt64
+    package let locationGeneration: UInt64
+    package let workspaceID: UUID
+    package let name: String
+    package let directory: URL
+}
+
+// swiftformat:disable:next redundantSendable
+package enum DomainWorkspaceLocationSelection: Equatable, Sendable {
+    case matched(DomainWorkspaceReadLocation)
+    case ambiguous
+    case unavailable
+    case notReady
+    case notRegistered
 }
 
 package struct DomainWorkspaceCatalogSnapshot: Equatable {
@@ -204,6 +333,9 @@ package struct DomainWorkspaceCatalogSnapshot: Equatable {
     package let catalogRevision: UInt64
     package let health: DomainAuthorityHealth
     package let workspaces: [DomainWorkspaceSnapshot]
+    /// Known, nondeleted catalog members the authority cannot currently supply a record for.
+    /// Transient: completeness is separate from aggregate `health`, which may remain writable.
+    package let unavailableWorkspaceIDs: Set<UUID>
 
     package init(
         runtimeIdentity: DomainRuntimeIdentity,
@@ -211,7 +343,8 @@ package struct DomainWorkspaceCatalogSnapshot: Equatable {
         publicationSequence: UInt64,
         catalogRevision: UInt64,
         health: DomainAuthorityHealth,
-        workspaces: [DomainWorkspaceSnapshot]
+        workspaces: [DomainWorkspaceSnapshot],
+        unavailableWorkspaceIDs: Set<UUID> = []
     ) {
         self.runtimeIdentity = runtimeIdentity
         self.isBootstrapped = isBootstrapped
@@ -219,6 +352,7 @@ package struct DomainWorkspaceCatalogSnapshot: Equatable {
         self.catalogRevision = catalogRevision
         self.health = health
         self.workspaces = workspaces
+        self.unavailableWorkspaceIDs = unavailableWorkspaceIDs
     }
 }
 
@@ -269,6 +403,71 @@ package enum DomainContentDigest {
 
 private enum DomainWorkspaceDocumentDecoder {
     static let maximumSupportedSchemaVersion = 1
+
+    private static let workspacePresentationOnlyKeys: Set<String> = [
+        "color",
+        "dateModified",
+        "lastUsed",
+        "activeComposeTabID"
+    ]
+
+    private static let composeTabPresentationOnlyKeys: Set<String> = [
+        "name",
+        "lastModified",
+        "isPinned",
+        "pinnedOrder",
+        "sidebarGroup",
+        "sidebarGroupOrder",
+        "activeChatSessionID", // Selection in the separate Chat mode.
+        "expandedFolders"
+    ]
+
+    /// Hashes workspace JSON without save timestamps or presentation-only fields. Changing the
+    /// active tab can update its view state and the workspace's prompt mirror. The captured
+    /// tab's own prompt, file selection, and Agent session identity still contribute to the
+    /// digest. Unreadable or non-object payloads fall back to `fallbackDigest`.
+    static func executionContentDigest(from data: Data, fallbackDigest: String) -> String {
+        guard var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return fallbackDigest
+        }
+        for key in workspacePresentationOnlyKeys {
+            object.removeValue(forKey: key)
+        }
+        if let rawTabs = object["composeTabs"] as? [Any], !rawTabs.isEmpty {
+            // Workspaces without compose tabs still seed the first tab from this legacy prompt.
+            object.removeValue(forKey: "currentPromptText")
+            var normalizedTabs: [Any] = []
+            normalizedTabs.reserveCapacity(rawTabs.count)
+            for rawTab in rawTabs {
+                guard var tab = rawTab as? [String: Any] else {
+                    return fallbackDigest
+                }
+                for key in composeTabPresentationOnlyKeys {
+                    tab.removeValue(forKey: key)
+                }
+                normalizedTabs.append(tab)
+            }
+            object["composeTabs"] = normalizedTabs
+        }
+        guard let normalizedBytes = try? JSONSerialization.data(
+            withJSONObject: object,
+            options: [.sortedKeys]
+        ) else {
+            return fallbackDigest
+        }
+        return DomainContentDigest.sha256(normalizedBytes)
+    }
+
+    private static func persistedDate(forKey key: String, in object: [String: Any]) -> Date? {
+        guard let value = object[key] as? NSNumber,
+              CFGetTypeID(value) != CFBooleanGetTypeID(),
+              value.doubleValue.isFinite
+        else {
+            return nil
+        }
+        let interval = value.doubleValue
+        return Date(timeIntervalSinceReferenceDate: interval)
+    }
 
     static func decodeMetadata(from data: Data) throws -> DomainWorkspaceMetadata {
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -331,15 +530,23 @@ private enum DomainWorkspaceDocumentDecoder {
         } else {
             nil
         }
+        let persistedDateModified = persistedDate(forKey: "dateModified", in: object)
         return DomainWorkspaceMetadata(
             workspaceID: workspaceID,
             schemaVersion: schemaVersion,
+            dateModified: persistedDateModified ?? .distantPast,
+            lastUsed: persistedDate(forKey: "lastUsed", in: object)
+                ?? persistedDateModified
+                ?? .distantPast,
             name: object["name"] as? String ?? "Untitled Workspace",
             repoPaths: object["repoPaths"] as? [String] ?? [],
             customStoragePath: customStoragePath,
             isSystemWorkspace: object["isSystemWorkspace"] as? Bool ?? false,
             isHiddenInMenus: object["isHiddenInMenus"] as? Bool ?? false,
+            consolidatedIntoWorkspaceID: (object["consolidatedIntoWorkspaceID"] as? String)
+                .flatMap(UUID.init(uuidString:)),
             isEphemeral: object["ephemeralFlag"] as? Bool ?? false,
+            isSavedWorkspace: object["isSavedWorkspace"] as? Bool,
             activeContextID: (object["activeComposeTabID"] as? String).flatMap(UUID.init(uuidString:)),
             contexts: contexts,
             agentIdentityClaims: agentIdentityClaims

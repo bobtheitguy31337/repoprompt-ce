@@ -1,3 +1,4 @@
+import RepoPromptWorkspaceContext
 import SwiftUI
 
 func presentedSelectedContextCount(
@@ -53,10 +54,11 @@ func agentContextFileBrowseShouldTerminateForTargetChange(
     isBrowseActive && (!hasMutationTarget || !sessionMatchesTarget)
 }
 
-struct AgentContextDrawerFilesTab: View {
+struct AgentContextDrawerFilesTab: View, AgentContextDrawerModelRefreshing {
     @ObservedObject var detailStore: AgentContextDrawerDetailStore
     @ObservedObject var modelCoordinator: AgentSelectedFilesModelCoordinator
     let exportContext: AgentContextExportViewContext
+    let renderSnapshot: AgentContextExportRenderSnapshot
     let isSwitchBlankingRows: Bool
 
     @ObservedObject var browseModel: AgentContextFileBrowseModel
@@ -73,7 +75,7 @@ struct AgentContextDrawerFilesTab: View {
     }
 
     private var isSwitchHidingRows: Bool {
-        isSwitchBlankingRows && !modelCoordinator.displayedModelMatches(exportContext.modelRequestIdentity)
+        isSwitchBlankingRows && !modelCoordinator.displayedModelMatches(renderSnapshot.modelRequestIdentity)
     }
 
     private var rows: [AgentContextExportRow] {
@@ -81,7 +83,7 @@ struct AgentContextDrawerFilesTab: View {
     }
 
     private var selectedContextCount: Int? {
-        let authoritativeRowCount = modelCoordinator.displayedModelMatches(exportContext.modelRequestIdentity)
+        let authoritativeRowCount = modelCoordinator.displayedModelMatches(renderSnapshot.modelRequestIdentity)
             ? modelCoordinator.rowSplit.rows.count
             : nil
         return presentedSelectedContextCount(
@@ -128,7 +130,7 @@ struct AgentContextDrawerFilesTab: View {
 
     private var displayedCountReadiness: AgentContextFileCodemapCountReadiness? {
         guard !isSwitchHidingRows else { return nil }
-        return modelCoordinator.displayedFileCodemapCountReadiness(for: exportContext.modelRequestIdentity)
+        return modelCoordinator.displayedFileCodemapCountReadiness(for: renderSnapshot.modelRequestIdentity)
     }
 
     private var fileSubtabCountReadiness: AgentContextCountReadiness {
@@ -203,7 +205,8 @@ struct AgentContextDrawerFilesTab: View {
         )
     }
 
-    var body: some View {
+    /// Keep the observer chain in opaque segments so type checking stays bounded.
+    private var lifecycleContent: some View {
         VStack(alignment: .leading, spacing: 14) {
             if browseModel.isActive {
                 AgentContextFileBrowseView(model: browseModel)
@@ -227,65 +230,75 @@ struct AgentContextDrawerFilesTab: View {
                 modelCoordinator.cancelLoading(keepLoadedModel: true)
             }
         }
-        .onReceive(exportContext.selectionChangesPublisher) { change in
-            guard !isSwitchBlankingRows else { return }
-            guard !exportContext.promptManager.isSwitchingComposeTab else { return }
-            browseModel.applySelectionChange(change, exportRows: modelCoordinator.rowSplit.rows)
-            handleSelectionChange(change, isVisible: true)
-        }
-        .onChange(of: exportContext.modelRequestIdentity) { previousIdentity, currentIdentity in
-            guard !isSwitchBlankingRows else { return }
-            guard !exportContext.promptManager.isSwitchingComposeTab else { return }
-            guard agentContextFilesShouldResetModel(
-                previousIdentity: previousIdentity,
-                currentIdentity: currentIdentity
-            ) else { return }
-            resetOrRefresh(isVisible: true)
-        }
-        .onChange(of: currentMutationRouteProof) { _, proof in
-            browseModel.updateMutationRouteProof(proof)
-        }
-        .onChange(of: isSwitchBlankingRows) { _, isBlanking in
-            if isBlanking { terminateBrowseSession() }
-        }
-        .onChange(of: modelCoordinator.model) { _, newModel in
-            guard browseModel.isActive, let newModel else { return }
-            let routeProof = agentContextFileBrowseRouteProof(
-                activeIdentity: exportContext.selectionCoordinator?.activeSelectionIdentity(),
-                sourceTabID: newModel.source.tabID,
-                lookupContext: newModel.lookupContext
-            )
-            let sessionMatchesTarget = routeProof.map {
-                browseModel.sessionMatches(identity: $0.identity, lookupContext: $0.lookupContext)
-            } ?? false
-            if agentContextFileBrowseShouldTerminateForTargetChange(
-                isBrowseActive: browseModel.isActive,
-                hasMutationTarget: routeProof != nil,
-                sessionMatchesTarget: sessionMatchesTarget
-            ) {
-                terminateBrowseSession()
-                return
+    }
+
+    private var modelObservedContent: some View {
+        lifecycleContent
+            .onReceive(exportContext.selectionChangesPublisher) { change in
+                guard !isSwitchBlankingRows else { return }
+                guard !exportContext.promptManager.isSwitchingComposeTab else { return }
+                browseModel.applySelectionChange(change, exportRows: modelCoordinator.rowSplit.rows)
+                handleSelectionChange(change, isVisible: true)
             }
-            browseModel.updateAuthoritativeSelection(newModel.source.selection, exportRows: newModel.rows)
-        }
-        .onChange(of: browseModel.isActive) { _, isActive in
-            previewCoordinator.reconcileVisibleRows(isActive ? [] : previewVisibleRows)
-        }
-        .onReceive(exportContext.promptManager.$codeMapsGloballyDisabled) { disabled in
-            browseModel.setCodeMapsGloballyDisabled(disabled)
-        }
-        .onChange(of: fileRows.count) { _, _ in adjustActiveSubtab() }
-        .onChange(of: codemapRows.count) { _, _ in adjustActiveSubtab() }
-        .onChange(of: isAwaitingCodemapRows) { _, _ in adjustActiveSubtab() }
-        .onChange(of: detailStore.filesSubtab) { _, _ in
-            previewCoordinator.reconcileVisibleRows(previewVisibleRows)
-        }
-        .onChange(of: sortedRows.map(\.id)) { _, _ in
-            previewCoordinator.reconcileVisibleRows(previewVisibleRows)
-        }
-        .onChange(of: isSwitchHidingRows) { _, _ in
-            previewCoordinator.reconcileVisibleRows(previewVisibleRows)
-        }
+            .onChange(of: renderSnapshot.modelRequestIdentity) { previousIdentity, currentIdentity in
+                guard !isSwitchBlankingRows else { return }
+                guard !exportContext.promptManager.isSwitchingComposeTab else { return }
+                guard agentContextFilesShouldResetModel(
+                    previousIdentity: previousIdentity,
+                    currentIdentity: currentIdentity
+                ) else { return }
+                resetOrRefresh(isVisible: true)
+            }
+            .onChange(of: currentMutationRouteProof) { _, proof in
+                browseModel.updateMutationRouteProof(proof)
+            }
+            .onChange(of: isSwitchBlankingRows) { _, isBlanking in
+                if isBlanking {
+                    terminateBrowseSession()
+                }
+            }
+            .onChange(of: modelCoordinator.model) { _, newModel in
+                guard browseModel.isActive, let newModel else { return }
+                let routeProof = agentContextFileBrowseRouteProof(
+                    activeIdentity: exportContext.selectionCoordinator?.activeSelectionIdentity(),
+                    sourceTabID: newModel.source.tabID,
+                    lookupContext: newModel.lookupContext
+                )
+                let sessionMatchesTarget = routeProof.map {
+                    browseModel.sessionMatches(identity: $0.identity, lookupContext: $0.lookupContext)
+                } ?? false
+                if agentContextFileBrowseShouldTerminateForTargetChange(
+                    isBrowseActive: browseModel.isActive,
+                    hasMutationTarget: routeProof != nil,
+                    sessionMatchesTarget: sessionMatchesTarget
+                ) {
+                    terminateBrowseSession()
+                    return
+                }
+                browseModel.updateAuthoritativeSelection(newModel.source.selection, exportRows: newModel.rows)
+            }
+    }
+
+    var body: some View {
+        modelObservedContent
+            .onChange(of: browseModel.isActive) { _, isActive in
+                previewCoordinator.reconcileVisibleRows(isActive ? [] : previewVisibleRows)
+            }
+            .onReceive(exportContext.promptManager.$codeMapsGloballyDisabled) { disabled in
+                browseModel.setCodeMapsGloballyDisabled(disabled)
+            }
+            .onChange(of: fileRows.count) { _, _ in adjustActiveSubtab() }
+            .onChange(of: codemapRows.count) { _, _ in adjustActiveSubtab() }
+            .onChange(of: isAwaitingCodemapRows) { _, _ in adjustActiveSubtab() }
+            .onChange(of: detailStore.filesSubtab) { _, _ in
+                previewCoordinator.reconcileVisibleRows(previewVisibleRows)
+            }
+            .onChange(of: sortedRows.map(\.id)) { _, _ in
+                previewCoordinator.reconcileVisibleRows(previewVisibleRows)
+            }
+            .onChange(of: isSwitchHidingRows) { _, _ in
+                previewCoordinator.reconcileVisibleRows(previewVisibleRows)
+            }
     }
 
     private var controls: some View {
@@ -350,12 +363,7 @@ struct AgentContextDrawerFilesTab: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity)
-        .background(Color(NSColor.textBackgroundColor).opacity(0.65))
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(Color.secondary.opacity(0.18), lineWidth: 0.5)
-        )
+        .agentContextDrawerTextInputSurface()
     }
 
     private var sortControl: some View {
@@ -473,7 +481,8 @@ struct AgentContextDrawerFilesTab: View {
             ProgressView()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if rows.isEmpty {
-            emptyState(
+            agentContextDrawerEmptyState(
+                fontPreset: fontPreset,
                 icon: "doc.text.magnifyingglass",
                 title: "No selected context",
                 subtitle: "Selections appear here when the agent or workspace selection adds files."
@@ -482,13 +491,15 @@ struct AgentContextDrawerFilesTab: View {
             ProgressView()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if filteredRows.isEmpty {
-            emptyState(
+            agentContextDrawerEmptyState(
+                fontPreset: fontPreset,
                 icon: "line.3.horizontal.decrease.circle",
                 title: "No matches",
                 subtitle: "No selected files match this filter."
             )
         } else if activeRows.isEmpty {
-            emptyState(
+            agentContextDrawerEmptyState(
+                fontPreset: fontPreset,
                 icon: detailStore.filesSubtab == .files ? "doc.text" : "square.grid.2x2",
                 title: detailStore.filesSubtab == .files ? "No files" : "No codemaps",
                 subtitle: detailStore.filesSubtab == .files
@@ -571,32 +582,8 @@ struct AgentContextDrawerFilesTab: View {
         }
     }
 
-    private func refreshIfNeeded(force: Bool = false, preserveDisplayedModel: Bool = false) {
-        guard !isSwitchBlankingRows else { return }
-        guard !exportContext.promptManager.isSwitchingComposeTab else { return }
-        modelCoordinator.refreshIfNeeded(
-            exportContext.makeModelRequest(flushPendingUI: true),
-            force: force,
-            preserveDisplayedModel: preserveDisplayedModel
-        )
-    }
-
-    private func resetOrRefresh(isVisible: Bool) {
-        guard !isSwitchBlankingRows else { return }
-        guard !exportContext.promptManager.isSwitchingComposeTab else { return }
-        modelCoordinator.invalidate()
-        if isVisible {
-            refreshIfNeeded()
-        }
-    }
-
-    private func handleSelectionChange(_ change: WorkspaceSelectionCoordinator.Change, isVisible: Bool) {
-        guard exportContext.tabMatchesSelectionChange(change) else { return }
-        if isVisible {
-            refreshIfNeeded(force: true, preserveDisplayedModel: true)
-        } else {
-            modelCoordinator.invalidate()
-        }
+    var isContextModelRefreshBlanked: Bool {
+        isSwitchBlankingRows
     }
 
     private func clearSelection(for model: AgentContextExportModel) {
@@ -681,23 +668,6 @@ struct AgentContextDrawerFilesTab: View {
             await operation(selectionCoordinator, path, model.lookupContext, target)
             await MainActor.run { refreshIfNeeded(force: true) }
         }
-    }
-
-    private func emptyState(icon: String, title: String, subtitle: String) -> some View {
-        VStack(spacing: 10) {
-            Image(systemName: icon)
-                .font(.system(size: 34))
-                .foregroundStyle(.secondary.opacity(0.45))
-            Text(title)
-                .font(fontPreset.standardFont.weight(.semibold))
-                .foregroundStyle(.secondary)
-            Text(subtitle)
-                .font(fontPreset.captionFont)
-                .foregroundStyle(.tertiary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 320)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func adjustActiveSubtab() {

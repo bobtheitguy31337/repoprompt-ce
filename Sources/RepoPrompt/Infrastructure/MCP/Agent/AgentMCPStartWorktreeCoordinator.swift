@@ -1,5 +1,11 @@
 import Foundation
 import MCP
+import RepoPromptInstrumentation
+import RepoPromptProcess
+import RepoPromptSettingsCore
+import RepoPromptVCS
+import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 
 @MainActor
 struct AgentMCPStartWorktreeCoordinator {
@@ -9,12 +15,18 @@ struct AgentMCPStartWorktreeCoordinator {
         _ startupContext: WorktreeStartupContext?,
         _ initializationHintsByBindingID: [String: WorkspaceRootMaterializationHint]
     ) throws -> Void
+    typealias PreBindingCommitObserver = @MainActor () async -> Void
 
     struct Request {
         enum Mode: Equatable {
             case none
             case existing(selector: String)
             case create
+        }
+
+        enum Target: Equatable {
+            case newSession
+            case existingSession
         }
 
         static let argumentKeys: Set<String> = [
@@ -39,7 +51,13 @@ struct AgentMCPStartWorktreeCoordinator {
         let label: String?
         let color: String?
         let allowExternalPath: Bool
-        let inheritParentWorktreeBindings: Bool
+        let requestedParentInheritance: Bool?
+
+        /// A start can populate a new child from its parent. A restart keeps the existing
+        /// execution location unless the caller explicitly requests inheritance.
+        func inheritsParentWorktreeBindings(for target: Target) -> Bool {
+            !hasExplicitWorktreeArgs && (requestedParentInheritance ?? (target == .newSession))
+        }
 
         var hasExplicitWorktreeArgs: Bool {
             switch mode {
@@ -66,17 +84,23 @@ struct AgentMCPStartWorktreeCoordinator {
     let vcsService: VCSService
     let gitTargetResolver: GitRepoTargetResolver
     private let transitionObserver: TransitionObserver?
+    private let preBindingCommitObserver: PreBindingCommitObserver?
+    private let startupPhaseEventSink: any WorktreeStartupPhaseEventSink
 
     init(
         operationName: String,
         vcsService: VCSService,
         gitTargetResolver: GitRepoTargetResolver,
-        transitionObserver: TransitionObserver? = nil
+        transitionObserver: TransitionObserver? = nil,
+        preBindingCommitObserver: PreBindingCommitObserver? = nil,
+        startupPhaseEventSink: any WorktreeStartupPhaseEventSink
     ) {
         self.operationName = operationName
         self.vcsService = vcsService
         self.gitTargetResolver = gitTargetResolver
         self.transitionObserver = transitionObserver
+        self.preBindingCommitObserver = preBindingCommitObserver
+        self.startupPhaseEventSink = startupPhaseEventSink
     }
 
     func containsArguments(_ args: [String: Value]) -> Bool {
@@ -99,10 +123,10 @@ struct AgentMCPStartWorktreeCoordinator {
         let label = AgentMCPToolHelpers.normalizedString(args["worktree_label"])
         let color = AgentMCPToolHelpers.normalizedString(args["worktree_color"])
         let allowExternalPath = AgentMCPToolHelpers.parseBool(args["allow_external_worktree_path"]) ?? false
-        let inheritParentWorktreeBindings = try parseOptionalBool(
+        let requestedParentInheritance = try parseOptionalBool(
             args["inherit_worktree"],
             name: "inherit_worktree"
-        ) ?? true
+        )
         if let color, !GlobalSettingsStore.isValidWorktreeColorHex(color) {
             throw MCPError.invalidParams("worktree_color must be a valid #RRGGBB value.")
         }
@@ -142,25 +166,74 @@ struct AgentMCPStartWorktreeCoordinator {
             label: label,
             color: color,
             allowExternalPath: allowExternalPath,
-            inheritParentWorktreeBindings: inheritParentWorktreeBindings
+            requestedParentInheritance: requestedParentInheritance
         )
+    }
+
+    /// Resource and authority adapter for the original start target, independent of where it
+    /// presents. Repository discovery, creation receipts and binding ordering stay here.
+    struct PreparationTarget {
+        let sessionID: UUID
+        let files: WorkspaceFileContextStore
+        let requireCurrent: @MainActor () async throws -> Void
+        let roots: @MainActor () async throws -> (primary: String?, visible: [WorkspaceRootRef])
+        let primaryRoot: @MainActor () async throws -> String?
+        let bindings: @MainActor () -> [AgentSessionWorktreeBinding]
+        let transition: @MainActor ([AgentSessionWorktreeBinding], WorktreeStartupContext?, [String: WorkspaceRootMaterializationHint]) async throws -> Void
+        let materialize: @MainActor ([AgentSessionWorktreeBinding]) async -> Bool
     }
 
     func prepare(
         request: Request,
         target: AgentModeViewModel.MCPSessionTarget,
         targetWindow: WindowState,
+        expectedWorkspaceID: UUID,
         startupContext: WorktreeStartupContext? = nil
     ) async throws {
         guard let targetSessionID = target.sessionID else {
             throw MCPError.internalError("\(operationName) target did not resolve a session ID for worktree binding.")
         }
         let agentModeVM = targetWindow.agentModeViewModel
+        let files = targetWindow.promptManager.workspaceFileContextStore
+        let authority = PreparationTarget(
+            sessionID: targetSessionID, files: files,
+            requireCurrent: { try agentModeVM.requireCurrentMCPWorkspaceTarget(target, expectedWorkspaceID: expectedWorkspaceID) },
+            roots: {
+                guard let workspace = targetWindow.workspaceManager.workspace(withID: expectedWorkspaceID) else {
+                    throw MCPError.invalidParams("The captured workspace is no longer available for \(operationName) worktree binding.")
+                }
+                return await (workspace.repoPaths.first, files.rootRefs(scope: .visibleWorkspace))
+            },
+            primaryRoot: { targetWindow.workspaceManager.workspace(withID: expectedWorkspaceID)?.repoPaths.first },
+            bindings: { agentModeVM.worktreeBindings(forAgentSessionID: targetSessionID, tabID: target.tabID) },
+            transition: { bindings, context, hints in
+                _ = try await agentModeVM.transitionWorktreeBindings(
+                    bindings, forSessionID: targetSessionID, intent: .initialSend,
+                    creationHandle: target.creationHandle, startupContext: context,
+                    initializationHintsByBindingID: hints
+                )
+            },
+            materialize: { bindings in
+                guard let projection = await targetWindow.mcpServer.materializeWorkspaceBindingProjection(
+                    sessionID: targetSessionID, bindings: bindings
+                ) else { return false }
+                return !projection.isEmpty && projection.isFullyMaterialized
+            }
+        )
+        try await prepare(request: request, authority: authority, startupContext: startupContext)
+    }
+
+    func prepare(request: Request, authority: PreparationTarget, startupContext: WorktreeStartupContext? = nil) async throws {
+        let targetSessionID = authority.sessionID
+        try await authority.requireCurrent()
         if let startupContext {
             guard startupContext.agentSessionID == targetSessionID else {
                 throw MCPError.internalError("\(operationName) startup context does not belong to the target Agent session.")
             }
-            WorktreeStartupInstrumentation.record(.worktreePreparationStarted, context: startupContext)
+            startupPhaseEventSink.record(WorktreeStartupPhaseEvent(
+                phase: .worktreePreparationStarted,
+                context: startupContext
+            ))
         }
         try Task.checkCancellation()
         if request.hasExplicitWorktreeArgs {
@@ -171,17 +244,13 @@ struct AgentMCPStartWorktreeCoordinator {
                 var createdReceiptAttemptCorrelationID: UUID?
             #endif
             do {
-                let context = try await resolveRepositoryContext(
-                    request: request,
-                    targetWindow: targetWindow
-                )
-                try validateRuntimeRoot(context.logicalRoot, targetWindow: targetWindow)
+                let context = try await resolveRepositoryContext(request: request, authority: authority)
+                try await validateRuntimeRoot(context.logicalRoot, primaryRoot: authority.primaryRoot())
                 let worktree: GitWorktreeDescriptor
                 let initializationReceipt: GitWorktreeCreationReceipt?
                 let initializationFallbackReason: WorkspaceRootSeedFallbackReason?
-                let expectedOwnerBindingGeneration = await targetWindow.promptManager
-                    .workspaceFileContextStore
-                    .nextSessionWorktreeOwnershipGeneration(ownerID: targetSessionID)
+                let expectedOwnerBindingGeneration = await authority.files.nextSessionWorktreeOwnershipGeneration(ownerID: targetSessionID)
+                try await authority.requireCurrent()
                 switch request.mode {
                 case .none:
                     throw MCPError.internalError("\(operationName) worktree preparation reached an unexpected empty worktree mode.")
@@ -197,6 +266,7 @@ struct AgentMCPStartWorktreeCoordinator {
                         )
                         initializationReceipt = nil
                         initializationFallbackReason = nil
+                        try await authority.requireCurrent()
                     } catch let error as GitRepoTargetResolverError {
                         throw MCPError.invalidParams(error.message)
                     }
@@ -211,6 +281,9 @@ struct AgentMCPStartWorktreeCoordinator {
                     worktree = result.descriptor
                     initializationReceipt = result.initializationReceipt
                     initializationFallbackReason = result.initializationFallbackReason
+                    try await requirePreBindingCommitAuthority(
+                        authority: authority, createdWorktree: result.descriptor, repository: context.repo
+                    )
                     #if DEBUG
                         if let startupContext {
                             var decision = WorktreeStartupInstrumentation.ReceiptCoordinatorDecision()
@@ -222,6 +295,11 @@ struct AgentMCPStartWorktreeCoordinator {
                     #endif
                 }
                 try Task.checkCancellation()
+                await preBindingCommitObserver?()
+                try await requirePreBindingCommitAuthority(
+                    authority: authority, createdWorktree: request.mode == .create ? worktree : nil,
+                    repository: context.repo
+                )
                 let identity = try persistVisualIdentity(for: worktree, request: request)
                 let rootPrefix = try repositoryRelativeRootPrefix(
                     logicalRoot: context.logicalRoot,
@@ -232,7 +310,7 @@ struct AgentMCPStartWorktreeCoordinator {
                     logicalRoot: context.logicalRoot,
                     repositoryRelativeRootPrefix: rootPrefix,
                     visualIdentity: identity,
-                    replacing: agentModeVM.worktreeBindings(forAgentSessionID: targetSessionID).first {
+                    replacing: authority.bindings().first {
                         standardizedPath($0.logicalRootPath) == standardizedPath(context.logicalRoot.standardizedFullPath)
                     }
                 )
@@ -250,7 +328,7 @@ struct AgentMCPStartWorktreeCoordinator {
                         try diagnostics.requireRecoverableStartNotAborted(correlationID: correlationID)
                     }
                 #endif
-                var desiredBindings = agentModeVM.worktreeBindings(forAgentSessionID: targetSessionID)
+                var desiredBindings = authority.bindings()
                     .filter { standardizedPath($0.logicalRootPath) != standardizedPath(context.logicalRoot.standardizedFullPath) }
                 desiredBindings.append(binding)
                 let initializationHintsByBindingID: [String: WorkspaceRootMaterializationHint] = if let initializationReceipt,
@@ -301,23 +379,11 @@ struct AgentMCPStartWorktreeCoordinator {
                     let metricTag = startupContext.flatMap {
                         WorktreeStartupInstrumentation.benchmarkMetricTag(correlationID: $0.correlationID)
                     }
-                    _ = try await WorktreeStartupInstrumentation.$currentBenchmarkMetricTag.withValue(metricTag) {
-                        try await agentModeVM.transitionWorktreeBindings(
-                            desiredBindings,
-                            forSessionID: targetSessionID,
-                            intent: .initialSend,
-                            startupContext: startupContext,
-                            initializationHintsByBindingID: initializationHintsByBindingID
-                        )
+                    try await WorktreeStartupInstrumentation.currentBenchmarkMetricTagTaskLocal.withValue(metricTag) {
+                        try await authority.transition(desiredBindings, startupContext, initializationHintsByBindingID)
                     }
                 #else
-                    _ = try await agentModeVM.transitionWorktreeBindings(
-                        desiredBindings,
-                        forSessionID: targetSessionID,
-                        intent: .initialSend,
-                        startupContext: startupContext,
-                        initializationHintsByBindingID: initializationHintsByBindingID
-                    )
+                    try await authority.transition(desiredBindings, startupContext, initializationHintsByBindingID)
                 #endif
                 #if DEBUG
                     if WorktreeStartupBenchmarkDiagnostics.currentPendingStart != nil,
@@ -349,14 +415,59 @@ struct AgentMCPStartWorktreeCoordinator {
         }
 
         try Task.checkCancellation()
-        let bindings = agentModeVM.worktreeBindings(forAgentSessionID: targetSessionID, tabID: target.tabID)
+        try await authority.requireCurrent()
+        let bindings = authority.bindings()
         if !bindings.isEmpty {
-            try await materializeRoots(
-                bindings: bindings,
-                sessionID: targetSessionID,
-                targetWindow: targetWindow
-            )
+            try await materializeRoots(bindings: bindings, authority: authority)
             try Task.checkCancellation()
+            try await authority.requireCurrent()
+        }
+    }
+
+    private func requirePreBindingCommitAuthority(
+        authority: PreparationTarget, createdWorktree: GitWorktreeDescriptor?, repository: GitRepoDescriptor
+    ) async throws {
+        do {
+            try await authority.requireCurrent()
+        } catch {
+            if let createdWorktree {
+                try await removeUncommittedWorktree(createdWorktree, repository: repository)
+            }
+            throw error
+        }
+    }
+
+    private func removeUncommittedWorktree(
+        _ worktree: GitWorktreeDescriptor,
+        repository: GitRepoDescriptor
+    ) async throws {
+        let runner = CLIProcessRunner(config: CLIProcessConfiguration(
+            command: "git",
+            processPurpose: .tool,
+            workingDirectory: repository.rootPath,
+            enableDebugLogging: false
+        ))
+        let result: CLIProcessRunner.Result
+        do {
+            result = try await runner.run(
+                args: ["worktree", "remove", "--force", "--", worktree.path],
+                stdin: nil,
+                outputMode: .none,
+                timeout: 30
+            )
+        } catch {
+            await vcsService.invalidateCache(for: URL(fileURLWithPath: worktree.path))
+            throw error
+        }
+        // The removal bypasses VCSService; drop the removed path's caches and all shared listings.
+        await vcsService.invalidateCache(for: URL(fileURLWithPath: worktree.path))
+        guard result.status == 0 else {
+            let stderr = String(data: result.stderr, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let detail = stderr ?? "git worktree remove failed"
+            throw MCPError.internalError(
+                "Workspace admission changed before \(operationName) could bind its new worktree, and the uncommitted worktree could not be removed: \(detail)"
+            )
         }
     }
 
@@ -390,17 +501,16 @@ struct AgentMCPStartWorktreeCoordinator {
     }
 
     private func materializeRoots(
-        bindings: [AgentSessionWorktreeBinding],
-        sessionID: UUID,
-        targetWindow: WindowState
+        bindings: [AgentSessionWorktreeBinding], authority: PreparationTarget
     ) async throws {
-        let store = targetWindow.promptManager.workspaceFileContextStore
+        try AgentWorktreeRuntimeWorkspaceResolver.validateBindingsAvailable(bindings)
+        let store = authority.files
         let physicalRootPaths = Set(bindings.map {
             standardizedPath($0.worktreeRootPath)
         })
         let bindingFingerprint = AgentWorkspaceLookupContextSource.worktreeBindingFingerprint(bindings)
         let alreadyInstalled = await store.installedSessionWorktreeRoots(
-            ownerID: sessionID,
+            ownerID: authority.sessionID,
             bindingFingerprint: bindingFingerprint,
             physicalRootPaths: physicalRootPaths
         )
@@ -408,25 +518,17 @@ struct AgentMCPStartWorktreeCoordinator {
             return
         }
 
-        let projection = await targetWindow.mcpServer.materializeWorkspaceBindingProjection(
-            sessionID: sessionID,
-            bindings: bindings
-        )
-        guard let projection, !projection.isEmpty, projection.isFullyMaterialized else {
+        guard await authority.materialize(bindings) else {
             throw MCPError.invalidParams("Failed to materialize the bound worktree root for \(operationName).")
         }
     }
 
     private func resolveRepositoryContext(
-        request: Request,
-        targetWindow: WindowState
+        request: Request, authority: PreparationTarget
     ) async throws -> RepositoryContext {
-        let store = targetWindow.promptManager.workspaceFileContextStore
-        let visibleRoots = await store.rootRefs(scope: .visibleWorkspace)
-        let discoveryRoots = Self.repositoryDiscoveryRoots(
-            primaryRoot: targetWindow.workspaceManager.activeWorkspace?.repoPaths.first,
-            visibleRoots: visibleRoots
-        )
+        let (primaryRoot, visibleRoots) = try await authority.roots()
+        try await authority.requireCurrent()
+        let discoveryRoots = Self.repositoryDiscoveryRoots(primaryRoot: primaryRoot, visibleRoots: visibleRoots)
         var candidates: [RepositoryCandidate] = []
         var seen = Set<String>()
         for root in discoveryRoots {
@@ -473,8 +575,10 @@ struct AgentMCPStartWorktreeCoordinator {
         )
     }
 
-    private func validateRuntimeRoot(_ logicalRoot: WorkspaceRootRef, targetWindow: WindowState) throws {
-        guard let primaryRoot = targetWindow.workspaceManager.activeWorkspace?.repoPaths.first else {
+    private func validateRuntimeRoot(
+        _ logicalRoot: WorkspaceRootRef, primaryRoot: String?
+    ) throws {
+        guard let primaryRoot else {
             return
         }
         let primary = standardizedPath((primaryRoot as NSString).expandingTildeInPath)
@@ -576,7 +680,7 @@ struct AgentMCPStartWorktreeCoordinator {
         }
         let result: GitWorktreeCreateResult
         #if DEBUG
-            result = try await WorktreeStartupInstrumentation.$currentBenchmarkMetricTag.withValue(benchmarkMetricTag) {
+            result = try await WorktreeStartupInstrumentation.currentBenchmarkMetricTagTaskLocal.withValue(benchmarkMetricTag) {
                 try await vcsService.createGitWorktreeWithResult(
                     request: plan.createRequest,
                     at: context.repo.rootURL,
@@ -665,6 +769,8 @@ struct AgentMCPStartWorktreeCoordinator {
             logicalRootName: logicalRoot.name,
             worktreeID: worktree.worktreeID,
             worktreeRootPath: physicalRootPath,
+            commonGitDir: worktree.repository.commonGitDir,
+            isMainWorktree: worktree.isMain,
             worktreeName: worktree.name,
             branch: worktree.branch,
             head: worktree.head,

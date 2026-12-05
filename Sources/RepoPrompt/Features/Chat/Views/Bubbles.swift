@@ -1,3 +1,5 @@
+import RepoPromptFileSystem
+
 //
 //  Bubbles.swift
 //  RepoPrompt
@@ -10,18 +12,41 @@ import SwiftUI
 
 // MARK: - Token Usage Indicator
 
+enum TokenUsagePresentation {
+    static func elapsedText(seconds value: Double?) -> (visible: String, spoken: String)? {
+        guard let value, value.isFinite, value >= 0,
+              let seconds = Int(exactly: value.rounded(.down)) else { return nil }
+        let duration = AgentRuntimeDurationFormatter.string(totalSeconds: seconds)
+        let minutes = seconds / 60
+        let remainder = seconds % 60
+        let spokenSeconds = "\(remainder) \(remainder == 1 ? "second" : "seconds")"
+        let spokenDuration = minutes == 0
+            ? spokenSeconds
+            : "\(minutes) \(minutes == 1 ? "minute" : "minutes"), \(spokenSeconds)"
+        return (duration, "Elapsed \(spokenDuration)")
+    }
+
+    static func text(inputTokens: Int?, outputTokens: Int?) -> String {
+        guard inputTokens != nil || outputTokens != nil else {
+            return "Usage unavailable"
+        }
+        return "Tokens: \(format(inputTokens)) in | \(format(outputTokens)) out"
+    }
+
+    private static func format(_ tokens: Int?) -> String {
+        guard let tokens else { return "unavailable" }
+        // Keep small counts exact so a measured zero never resembles a positive count.
+        return tokens < 1000 ? String(tokens) : String(format: "%.2fk", Double(tokens) / 1000.0)
+    }
+}
+
 private struct TokenUsageIndicator: View {
-    let inputTokens: Int
-    let outputTokens: Int
+    let inputTokens: Int?
+    let outputTokens: Int?
     let modelName: String?
     @ObservedObject private var fontScale = FontScaleManager.shared
     private var fontPreset: FontScalePreset {
         fontScale.preset
-    }
-
-    // helper: 1 k = 1000 tokens, always 2 decimals
-    private func format(_ tokens: Int) -> String {
-        String(format: "%.2fk", Double(tokens) / 1000.0)
     }
 
     var body: some View {
@@ -31,7 +56,7 @@ private struct TokenUsageIndicator: View {
                     .font(fontPreset.captionFont)
                     .foregroundColor(.secondary.opacity(0.6))
             }
-            Text("Tokens: \(format(inputTokens)) in | \(format(outputTokens)) out")
+            Text(TokenUsagePresentation.text(inputTokens: inputTokens, outputTokens: outputTokens))
                 .font(fontPreset.captionFont)
                 .foregroundColor(.secondary.opacity(0.8))
         }
@@ -283,6 +308,7 @@ struct MessageBubble: View {
     @ObservedObject var viewModel: OracleViewModel
     let isLatestMessage: Bool
     let actionPolicy: ChatTranscriptActionPolicy
+    var oracleElapsedSeconds: Double?
     @ObservedObject private var fontScale = FontScaleManager.shared
 
     // Flags for hover states
@@ -382,7 +408,13 @@ struct MessageBubble: View {
                     }
                 } else {
                     // Normal view mode
-                    CollapsibleUserMessage(text: message.content)
+                    VStack(alignment: .trailing, spacing: 6) {
+                        if !message.fileAttachments.isEmpty {
+                            FileAttachmentStrip(attachments: message.fileAttachments)
+                        }
+                        MarkdownTextView(text: message.content, isMarkdown: true, allowInteraction: true)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
             .padding(12)
@@ -409,7 +441,6 @@ struct MessageBubble: View {
 
                     CopyButtonOverlay(
                         message: message,
-                        viewModel: viewModel,
                         showCopyButton: true,
                         isHoveringCopy: $isHoveringCopy,
                         showingDeleteConfirmation: $showingDeleteConfirmation
@@ -476,7 +507,6 @@ struct MessageBubble: View {
                 HStack(spacing: 8) {
                     CopyButtonOverlay(
                         message: message,
-                        viewModel: viewModel,
                         showCopyButton: message.isFinalized,
                         isHoveringCopy: $isHoveringCopy,
                         showingDeleteConfirmation: $showingDeleteConfirmation
@@ -501,19 +531,26 @@ struct MessageBubble: View {
                         }
                     }
 
-                    if actionPolicy.showsTokenUsage,
-                       let inTok = message.promptTokens,
-                       let outTok = message.completionTokens
-                    {
+                    if actionPolicy.showsTokenUsage {
                         TokenUsageIndicator(
-                            inputTokens: inTok,
-                            outputTokens: outTok,
+                            inputTokens: message.promptTokens,
+                            outputTokens: message.completionTokens,
                             modelName: message.modelName
                         )
                     } else if let modelName = message.modelName {
                         Text(modelName)
                             .font(fontPreset.captionFont)
                             .foregroundColor(.secondary.opacity(0.6))
+                    }
+                    if let elapsed = TokenUsagePresentation.elapsedText(seconds: oracleElapsedSeconds) {
+                        HStack(spacing: 3) {
+                            Image(systemName: "clock")
+                            Text(elapsed.visible)
+                        }
+                        .font(fontPreset.captionFont)
+                        .foregroundColor(.secondary.opacity(0.8))
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(elapsed.spoken)
                     }
                 }
                 .padding(.vertical, 6)
@@ -530,7 +567,7 @@ struct MessageBubble: View {
 /// Add the new ForkButtonOverlay struct
 private struct ForkButtonOverlay: View {
     let message: AIChatMessage
-    @ObservedObject var viewModel: OracleViewModel
+    let viewModel: OracleViewModel
     @Binding var isHoveringFork: Bool
 
     var body: some View {
@@ -550,6 +587,24 @@ private struct ForkButtonOverlay: View {
             }
         }
         .hoverTooltip("Fork chat from this message")
+    }
+}
+
+private struct FileAttachmentStrip: View {
+    let attachments: [AIChatFileAttachment]
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(attachments) { attachment in
+                    AttachmentTile(
+                        facts: attachment.facts,
+                        preview: .rendered(attachment.thumbnailData),
+                        geometry: .chip
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -596,7 +651,7 @@ private struct EditButtonOverlay: View {
 
 private struct DeleteButtonOverlay: View {
     let message: AIChatMessage
-    @ObservedObject var viewModel: OracleViewModel
+    let viewModel: OracleViewModel
     @Binding var isHoveringDelete: Bool
     @Binding var showingConfirmation: Bool
     @Environment(\.colorScheme) private var colorScheme
@@ -653,7 +708,6 @@ private struct DeleteButtonOverlay: View {
 
 private struct CopyButtonOverlay: View {
     let message: AIChatMessage
-    @ObservedObject var viewModel: OracleViewModel
     let showCopyButton: Bool
     @Binding var isHoveringCopy: Bool
     @Binding var showingDeleteConfirmation: Bool
@@ -805,29 +859,23 @@ private struct MessageBubbleContent: View {
         .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 
+    @ViewBuilder
     private var reasoningButtonIfNeeded: some View {
         // Always render container to prevent layout shifts.
-        Group {
-            if shouldShowReasoningButton {
-                let binding = viewModel.bindingForReasoningContent(of: message.id)
-                ReasoningButton(
-                    reasoningContent: binding,
-                    isStreaming: isStreamingWithEmptyContent,
-                    externalUpdateTick: viewModel.reasoningUpdateTick
-                )
-            } else {
-                Color.clear
-                    .frame(width: 0, height: 0)
-            }
+        if shouldShowReasoningButton {
+            ReasoningButton(
+                reasoningContent: .constant(message.reasoningContent),
+                isStreaming: isStreamingWithEmptyContent,
+                externalUpdateTick: message.reasoningRevisionCount
+            )
+        } else {
+            Color.clear
+                .frame(width: 0, height: 0)
         }
     }
 
     private var shouldShowReasoningButton: Bool {
-        !message.isUser &&
-            (
-                !message.reasoningContent.isEmpty ||
-                    !viewModel.ephemeralState.reasoningContent(for: message.id).isEmpty
-            )
+        !message.isUser && !message.reasoningContent.isEmpty
     }
 
     private var isStreamingWithEmptyContent: Bool {
@@ -835,7 +883,7 @@ private struct MessageBubbleContent: View {
     }
 
     private var shouldShowCollapsedAssistantView: Bool {
-        !message.isUser && !isLatestMessage && message.content.lineEquivalentCount > 10
+        !message.isUser && !isLatestMessage && message.content.exceedsLineEquivalentLimit(10)
     }
 
     private var assistantPreview: String {
@@ -852,7 +900,7 @@ private struct MessageBubbleContent: View {
     private var debugContent: some View {
         CodeBlock(
             content: message.content,
-            allowTextInteraction: isLatestMessage && message.isFinalized
+            allowTextInteraction: message.isFinalized
         )
     }
 
@@ -860,7 +908,7 @@ private struct MessageBubbleContent: View {
         Text(message.content)
             .font(fontPreset.font)
             .textSelection(.enabled)
-            .allowsHitTesting(isLatestMessage && message.isFinalized)
+            .allowsHitTesting(message.isFinalized)
     }
 
     @ViewBuilder
@@ -912,13 +960,15 @@ private struct MessageBubbleContent: View {
 }
 
 private extension String {
-    var lineEquivalentCount: Int {
-        guard !isEmpty else { return 0 }
-        return split(separator: "\n", omittingEmptySubsequences: false).count
+    /// Whether the text has more than `limit` line equivalents. Bounded: splitting stops
+    /// after `limit` separators, so the returned count saturates at `limit + 1`.
+    func exceedsLineEquivalentLimit(_ limit: Int) -> Bool {
+        guard !isEmpty else { return false }
+        return split(separator: "\n", maxSplits: limit, omittingEmptySubsequences: false).count > limit
     }
 
     func firstLineEquivalents(_ limit: Int) -> String {
-        split(separator: "\n", omittingEmptySubsequences: false)
+        split(separator: "\n", maxSplits: limit, omittingEmptySubsequences: false)
             .prefix(limit)
             .joined(separator: "\n")
     }

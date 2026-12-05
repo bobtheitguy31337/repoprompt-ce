@@ -1,24 +1,25 @@
 import AppKit
-import ImageIO
+import Combine
+import RepoPromptDomainRuntime
 import SwiftUI
 
 struct AgentAttachmentStripSnapshot: Equatable {
     let scopeTabID: UUID?
-    let imageAttachments: [AgentImageAttachment]
+    let attachments: [AgentFileAttachment]
     let taggedFileAttachments: [AgentTaggedFileAttachment]
 
     init(
         scopeTabID: UUID? = nil,
-        imageAttachments: [AgentImageAttachment],
+        attachments: [AgentFileAttachment],
         taggedFileAttachments: [AgentTaggedFileAttachment]
     ) {
         self.scopeTabID = scopeTabID
-        self.imageAttachments = imageAttachments
+        self.attachments = attachments
         self.taggedFileAttachments = taggedFileAttachments
     }
 
-    var hasImages: Bool {
-        !imageAttachments.isEmpty
+    var hasAttachments: Bool {
+        !attachments.isEmpty
     }
 
     var hasTaggedFiles: Bool {
@@ -26,13 +27,24 @@ struct AgentAttachmentStripSnapshot: Equatable {
     }
 
     var hasAny: Bool {
-        hasImages || hasTaggedFiles
+        hasAttachments || hasTaggedFiles
     }
 
     static func == (lhs: AgentAttachmentStripSnapshot, rhs: AgentAttachmentStripSnapshot) -> Bool {
+        // Compare sources, not just IDs: a finished turn rewrites an image's path to its kept copy.
         lhs.scopeTabID == rhs.scopeTabID
-            && lhs.imageAttachments.map(\.id) == rhs.imageAttachments.map(\.id)
+            && lhs.attachments.map(ImageRenderKey.init) == rhs.attachments.map(ImageRenderKey.init)
             && lhs.taggedFileAttachments.map { TaggedFileRenderKey($0) } == rhs.taggedFileAttachments.map { TaggedFileRenderKey($0) }
+    }
+
+    private struct ImageRenderKey: Equatable {
+        let id: UUID
+        let source: AgentAttachmentSource
+
+        init(_ attachment: AgentFileAttachment) {
+            id = attachment.id
+            source = attachment.source
+        }
     }
 
     private struct TaggedFileRenderKey: Equatable {
@@ -50,7 +62,7 @@ struct AgentAttachmentStripSnapshot: Equatable {
 
 enum AgentAttachmentStripLayout {
     static var imageStripHeight: CGFloat {
-        FontScalePreset.current.scaledMetric(88)
+        FontScalePreset.current.scaledMetric(108)
     }
 
     static var fileOnlyStripHeight: CGFloat {
@@ -59,8 +71,11 @@ enum AgentAttachmentStripLayout {
 
     static let composerVerticalSpacingWhenPresent: CGFloat = 8
 
-    static func reservedHeight(hasImages: Bool, hasTaggedFiles: Bool) -> CGFloat {
-        if hasImages {
+    /// Fixed thumbnail frame so loading, missing, and loaded cards never change row height.
+    static let thumbnailSize = CGSize(width: 76, height: 52)
+
+    static func reservedHeight(hasAttachments: Bool, hasTaggedFiles: Bool) -> CGFloat {
+        if hasAttachments {
             return imageStripHeight + composerVerticalSpacingWhenPresent
         }
         if hasTaggedFiles {
@@ -74,9 +89,10 @@ struct AgentAttachmentsStrip: View, Equatable {
     let snapshot: AgentAttachmentStripSnapshot
     var disabled: Bool = false
     var allowsRemoval: Bool = true
-    var onRemoveImage: ((UUID) -> Void)?
+    var onRemoveAttachment: ((UUID) -> Void)?
     var onRemoveTaggedFile: ((UUID) -> Void)?
     @ObservedObject private var fontScale = FontScaleManager.shared
+    @State private var previewAttachment: AgentFileAttachment?
     private var fontPreset: FontScalePreset {
         fontScale.preset
     }
@@ -85,34 +101,34 @@ struct AgentAttachmentsStrip: View, Equatable {
         snapshot: AgentAttachmentStripSnapshot,
         disabled: Bool = false,
         allowsRemoval: Bool = true,
-        onRemoveImage: ((UUID) -> Void)? = nil,
+        onRemoveAttachment: ((UUID) -> Void)? = nil,
         onRemoveTaggedFile: ((UUID) -> Void)? = nil
     ) {
         self.snapshot = snapshot
         self.disabled = disabled
         self.allowsRemoval = allowsRemoval
-        self.onRemoveImage = onRemoveImage
+        self.onRemoveAttachment = onRemoveAttachment
         self.onRemoveTaggedFile = onRemoveTaggedFile
     }
 
     init(
         scopeTabID: UUID? = nil,
-        imageAttachments: [AgentImageAttachment],
+        attachments: [AgentFileAttachment],
         taggedFileAttachments: [AgentTaggedFileAttachment],
         disabled: Bool = false,
         allowsRemoval: Bool = true,
-        onRemoveImage: ((UUID) -> Void)? = nil,
+        onRemoveAttachment: ((UUID) -> Void)? = nil,
         onRemoveTaggedFile: ((UUID) -> Void)? = nil
     ) {
         self.init(
             snapshot: AgentAttachmentStripSnapshot(
                 scopeTabID: scopeTabID,
-                imageAttachments: imageAttachments,
+                attachments: attachments,
                 taggedFileAttachments: taggedFileAttachments
             ),
             disabled: disabled,
             allowsRemoval: allowsRemoval,
-            onRemoveImage: onRemoveImage,
+            onRemoveAttachment: onRemoveAttachment,
             onRemoveTaggedFile: onRemoveTaggedFile
         )
     }
@@ -124,12 +140,12 @@ struct AgentAttachmentsStrip: View, Equatable {
     }
 
     private enum AttachmentItem: Identifiable {
-        case image(AgentImageAttachment)
+        case attachment(AgentFileAttachment)
         case file(AgentTaggedFileAttachment)
 
         var id: String {
             switch self {
-            case let .image(attachment):
+            case let .attachment(attachment):
                 "image-\(attachment.id.uuidString)"
             case let .file(attachment):
                 "file-\(attachment.id.uuidString)"
@@ -138,7 +154,7 @@ struct AgentAttachmentsStrip: View, Equatable {
 
         var createdAt: Date {
             switch self {
-            case let .image(attachment):
+            case let .attachment(attachment):
                 attachment.createdAt
             case let .file(attachment):
                 attachment.createdAt
@@ -147,7 +163,7 @@ struct AgentAttachmentsStrip: View, Equatable {
     }
 
     private var items: [AttachmentItem] {
-        (snapshot.imageAttachments.map(AttachmentItem.image) + snapshot.taggedFileAttachments.map(AttachmentItem.file))
+        (snapshot.attachments.map(AttachmentItem.attachment) + snapshot.taggedFileAttachments.map(AttachmentItem.file))
             .sorted { $0.createdAt < $1.createdAt }
     }
 
@@ -157,8 +173,8 @@ struct AgentAttachmentsStrip: View, Equatable {
                 HStack(spacing: 8) {
                     ForEach(items) { item in
                         switch item {
-                        case let .image(attachment):
-                            imageAttachmentCard(attachment)
+                        case let .attachment(attachment):
+                            attachmentCard(attachment)
                         case let .file(attachment):
                             fileAttachmentCard(attachment)
                         }
@@ -166,44 +182,46 @@ struct AgentAttachmentsStrip: View, Equatable {
                 }
                 .padding(.vertical, 2)
             }
+            .sheet(item: $previewAttachment) { attachment in
+                AgentImagePreviewSheet(attachment: attachment, title: attachment.title ?? attachment.facts.fileName)
+            }
         }
     }
 
-    private func imageAttachmentCard(_ attachment: AgentImageAttachment) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ZStack(alignment: .topTrailing) {
-                AgentImageAttachmentThumbnailView(attachment: attachment)
-                    .frame(width: 76, height: 52)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8)
-                            .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
-                    )
-
-                if allowsRemoval, let onRemoveImage {
-                    Button {
-                        onRemoveImage(attachment.id)
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 13))
-                            .foregroundColor(disabled ? .gray : .secondary)
-                            .background(Color(NSColor.windowBackgroundColor).clipShape(Circle()))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(disabled)
-                    .offset(x: 4, y: -4)
-                }
-            }
-
-            Text(title(for: attachment))
-                .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-                .foregroundColor(.secondary)
-                .lineLimit(1)
-                .frame(width: fontPreset.scaledMetric(76), alignment: .leading)
+    private func imageAttachmentCard(_ attachment: AgentFileAttachment) -> some View {
+        var onRemove: (() -> Void)?
+        if allowsRemoval, let onRemoveAttachment {
+            onRemove = { onRemoveAttachment(attachment.id) }
         }
-        .padding(8)
-        .background(Color.secondary.opacity(0.08))
-        .cornerRadius(10)
+        return AgentImageAttachmentCard(
+            attachment: attachment,
+            title: attachment.title ?? attachment.facts.fileName,
+            disabled: disabled,
+            fontPreset: fontPreset,
+            onRemove: onRemove,
+            onOpen: { previewAttachment = attachment }
+        )
+        .id(attachment.id)
+    }
+
+    @ViewBuilder
+    private func attachmentCard(_ attachment: AgentFileAttachment) -> some View {
+        if attachment.kind == .image {
+            imageAttachmentCard(attachment)
+        } else {
+            genericAttachmentCard(attachment)
+        }
+    }
+
+    private func genericAttachmentCard(_ attachment: AgentFileAttachment) -> some View {
+        AttachmentTile(
+            facts: attachment.facts,
+            preview: preview(for: attachment),
+            geometry: .strip,
+            labelScale: fontPreset.scaleFactor,
+            isDisabled: disabled,
+            onDismiss: allowsRemoval ? onRemoveAttachment.map { remove in { remove(attachment.id) } } : nil
+        )
     }
 
     private func fileAttachmentCard(_ attachment: AgentTaggedFileAttachment) -> some View {
@@ -242,191 +260,185 @@ struct AgentAttachmentsStrip: View, Equatable {
         .hoverTooltip(attachment.relativePath)
     }
 
-    private func title(for attachment: AgentImageAttachment) -> String {
-        if let title = attachment.title, !title.isEmpty {
-            return title
-        }
+    private func preview(for attachment: AgentFileAttachment) -> AttachmentTilePreview {
         switch attachment.source {
-        case let .localFile(path):
-            return URL(fileURLWithPath: path).lastPathComponent
-        case .url:
-            return "Image"
+        case let .localFile(path): .file(URL(fileURLWithPath: path))
+        case .url: .none
         }
     }
 }
 
-private struct AgentImageAttachmentThumbnailView: View, Equatable {
-    let attachment: AgentImageAttachment
+// MARK: - Image card
 
-    @State private var image: NSImage?
-    @State private var activeKey: AgentAttachmentThumbnailKey?
-    @State private var loadToken: AgentAttachmentThumbnailLoadToken?
+/// A fixed-size, clickable image card. Missing files render a placeholder that cannot be opened.
+private struct AgentImageAttachmentCard: View {
+    let attachment: AgentFileAttachment
+    let title: String
+    let disabled: Bool
+    let fontPreset: FontScalePreset
+    let onRemove: (() -> Void)?
+    let onOpen: () -> Void
 
-    static func == (lhs: AgentImageAttachmentThumbnailView, rhs: AgentImageAttachmentThumbnailView) -> Bool {
-        lhs.attachment.id == rhs.attachment.id
+    @State private var phase: AgentAttachmentThumbnailPhase = .loading
+    @State private var activeKey: AgentAttachmentImageKey?
+    @State private var loadToken: AgentAttachmentImageLoadToken?
+
+    private static let missingCaption = "Image no longer available"
+
+    private var isMissing: Bool {
+        phase == .missing
+    }
+
+    private var canOpen: Bool {
+        if case .loaded = phase { return true }
+        return false
     }
 
     var body: some View {
-        thumbnailContent
-            .onAppear(perform: loadThumbnailIfNeeded)
-            .onChange(of: thumbnailKey) { _, _ in
-                loadThumbnailIfNeeded()
+        VStack(alignment: .leading, spacing: 6) {
+            ZStack(alignment: .topTrailing) {
+                Button(action: onOpen) {
+                    thumbnailContent
+                        .frame(
+                            width: AgentAttachmentStripLayout.thumbnailSize.width,
+                            height: AgentAttachmentStripLayout.thumbnailSize.height
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canOpen)
+                .accessibilityLabel(isMissing ? "\(title), \(Self.missingCaption.lowercased())" : "Open \(title)")
+
+                if let onRemove {
+                    Button(action: onRemove) {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 13))
+                            .foregroundColor(disabled ? .gray : .secondary)
+                            .background(Color(NSColor.windowBackgroundColor).clipShape(Circle()))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(disabled)
+                    .offset(x: 4, y: -4)
+                    .accessibilityLabel("Remove \(title)")
+                }
             }
-            .onDisappear {
-                loadToken?.cancel()
-                loadToken = nil
-            }
+
+            Text(isMissing ? Self.missingCaption : title)
+                .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(isMissing ? 0.7 : 1)
+                .frame(width: fontPreset.scaledMetric(AgentAttachmentStripLayout.thumbnailSize.width), alignment: .leading)
+        }
+        .padding(8)
+        .background(Color.secondary.opacity(0.08))
+        .cornerRadius(10)
+        .hoverTooltip(isMissing ? "\(title) is no longer available" : title)
+        .onAppear(perform: loadThumbnail)
+        .onReceive(AttachmentTilePreviewCache.shared.retainedImages.invalidatedPaths.receive(on: DispatchQueue.main)) { paths in
+            guard let path = AgentImageAttachmentAvailabilityResolver.path(for: attachment),
+                  paths.contains(URL(fileURLWithPath: path).standardizedFileURL.path)
+            else { return }
+            loadThumbnail()
+        }
+        .onChange(of: attachment.source) { _, _ in
+            loadThumbnail()
+        }
+        .onDisappear {
+            loadToken?.cancel()
+            loadToken = nil
+        }
     }
 
     @ViewBuilder
     private var thumbnailContent: some View {
-        if let image {
+        switch phase {
+        case let .loaded(image):
             Image(nsImage: image)
                 .resizable()
                 .scaledToFill()
-        } else {
-            placeholderThumbnail
+        case .missing:
+            AgentImageMissingPlaceholder()
+        case .loading, .unavailable:
+            ZStack {
+                Rectangle().fill(Color.secondary.opacity(0.15))
+                Image(systemName: "photo")
+                    .font(.system(size: 16))
+                    .foregroundColor(.secondary)
+            }
         }
     }
 
-    private var placeholderThumbnail: some View {
-        ZStack {
-            Rectangle().fill(Color.secondary.opacity(0.15))
-            Image(systemName: "photo")
-                .font(.system(size: 16))
-                .foregroundColor(.secondary)
-        }
-    }
-
-    private var thumbnailKey: AgentAttachmentThumbnailKey? {
-        guard case let .localFile(path) = attachment.source else { return nil }
-        let standardizedPath = URL(fileURLWithPath: path).standardizedFileURL.path
-        guard !standardizedPath.isEmpty else { return nil }
-        let scale = max(1, NSScreen.main?.backingScaleFactor ?? 2)
-        return AgentAttachmentThumbnailKey(
-            path: standardizedPath,
-            pixelWidth: Int((76 * scale).rounded(.up)),
-            pixelHeight: Int((52 * scale).rounded(.up))
-        )
-    }
-
-    private func loadThumbnailIfNeeded() {
+    private func loadThumbnail() {
         loadToken?.cancel()
         loadToken = nil
 
-        guard let key = thumbnailKey else {
+        guard let path = AgentImageAttachmentAvailabilityResolver.path(for: attachment) else {
             activeKey = nil
-            image = nil
+            phase = .unavailable
             return
         }
-
+        let key = AgentAttachmentImageKey.thumbnail(
+            path: path,
+            pointSize: AgentAttachmentStripLayout.thumbnailSize,
+            backingScale: NSScreen.main?.backingScaleFactor ?? 2
+        )
         if activeKey != key {
             activeKey = key
-            image = nil
+            phase = .loading
         }
 
-        let cache = AgentAttachmentThumbnailCache.shared
-        if let cachedImage = cache.cachedImage(for: key) {
-            image = cachedImage
+        let cache = AttachmentTilePreviewCache.shared.retainedImages
+        if cache.availability.cachedAvailability(forPath: path) == .missing {
+            phase = .missing
             return
         }
-
-        let token = cache.loadImage(for: key) { loadedImage in
+        if let cached = cache.cachedImage(for: key) {
+            phase = .loaded(cached.image)
+            return
+        }
+        loadToken = cache.loadImage(for: key) { result in
             guard activeKey == key else { return }
-            image = loadedImage
+            phase = AgentAttachmentThumbnailPhase(result)
         }
-        loadToken = token
     }
 }
 
-private struct AgentAttachmentThumbnailKey: Hashable {
-    let path: String
-    let pixelWidth: Int
-    let pixelHeight: Int
-
-    var cacheKey: NSString {
-        "\(path)|\(pixelWidth)x\(pixelHeight)" as NSString
+/// Fixed-size "no longer available" artwork: a slashed photo glyph.
+struct AgentImageMissingPlaceholder: View {
+    var body: some View {
+        ZStack {
+            Rectangle().fill(Color.secondary.opacity(0.10))
+            Image(systemName: "photo")
+                .font(.system(size: 16))
+                .foregroundColor(.secondary.opacity(0.7))
+            Image(systemName: "line.diagonal")
+                .font(.system(size: 22, weight: .semibold))
+                .foregroundColor(.secondary)
+        }
+        .accessibilityHidden(true)
     }
 }
 
-private final class AgentAttachmentThumbnailLoadToken {
-    private let lock = NSLock()
-    private var _isCancelled = false
+enum AgentAttachmentThumbnailPhase: Equatable {
+    case loading
+    case loaded(NSImage)
+    case missing
+    case unavailable
 
-    var isCancelled: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return _isCancelled
-    }
-
-    func cancel() {
-        lock.lock()
-        _isCancelled = true
-        lock.unlock()
-    }
-}
-
-private final class AgentAttachmentThumbnailCache {
-    static let shared = AgentAttachmentThumbnailCache()
-
-    private let cache = NSCache<NSString, NSImage>()
-    private let loadQueue = DispatchQueue(label: "com.repoprompt.agent-attachment-thumbnails", qos: .userInitiated)
-
-    private init() {
-        cache.countLimit = 200
-    }
-
-    func cachedImage(for key: AgentAttachmentThumbnailKey) -> NSImage? {
-        cache.object(forKey: key.cacheKey)
-    }
-
-    func loadImage(
-        for key: AgentAttachmentThumbnailKey,
-        completion: @escaping (NSImage?) -> Void
-    ) -> AgentAttachmentThumbnailLoadToken {
-        if let cached = cachedImage(for: key) {
-            DispatchQueue.main.async {
-                completion(cached)
-            }
-            return AgentAttachmentThumbnailLoadToken()
+    init(_ result: AgentAttachmentImageLoadResult) {
+        switch result {
+        case let .image(decoded):
+            self = .loaded(decoded.image)
+        case .missing:
+            self = .missing
+        case .undecodable:
+            self = .unavailable
         }
-
-        let token = AgentAttachmentThumbnailLoadToken()
-        loadQueue.async { [weak self, weak token] in
-            guard let self, token?.isCancelled == false else { return }
-            let decodedImage = Self.decodeThumbnail(for: key)
-            DispatchQueue.main.async { [weak self, weak token] in
-                guard let self, token?.isCancelled == false else { return }
-                if let decodedImage {
-                    cache.setObject(decodedImage, forKey: key.cacheKey)
-                }
-                completion(decodedImage)
-            }
-        }
-        return token
-    }
-
-    private static func decodeThumbnail(for key: AgentAttachmentThumbnailKey) -> NSImage? {
-        guard FileManager.default.fileExists(atPath: key.path) else { return nil }
-        let url = URL(fileURLWithPath: key.path)
-        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions) else {
-            return NSImage(contentsOfFile: key.path)
-        }
-        let maxPixelSize = max(key.pixelWidth, key.pixelHeight)
-        let thumbnailOptions = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
-        ] as CFDictionary
-        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions) else {
-            return NSImage(contentsOfFile: key.path)
-        }
-        let size = NSSize(
-            width: CGFloat(key.pixelWidth) / max(1, NSScreen.main?.backingScaleFactor ?? 2),
-            height: CGFloat(key.pixelHeight) / max(1, NSScreen.main?.backingScaleFactor ?? 2)
-        )
-        return NSImage(cgImage: cgImage, size: size)
     }
 }

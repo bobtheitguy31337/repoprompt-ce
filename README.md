@@ -9,7 +9,7 @@ portal, and MCP over `RepoPromptHeadlessAuthority`.
 
 ## vs upstream `main`
 
-This branch is current [`RepoPrompt/repoprompt-ce`](https://github.com/RepoPrompt/repoprompt-ce) `main` plus a Linux product that does not exist there. Last absorb: `059d35a1` (`#833`).
+This branch adds a standalone Linux server to [RepoPrompt CE](https://github.com/RepoPrompt/repoprompt-ce). See the [upstream README](https://github.com/RepoPrompt/repoprompt-ce/blob/main/README.md) for the macOS app and MCP CLI.
 
 | | upstream `main` | this branch |
 |---|---|---|
@@ -21,7 +21,7 @@ This branch is current [`RepoPrompt/repoprompt-ce`](https://github.com/RepoPromp
 | Models scope | window workspace | project |
 | CI / ship | macOS CI, Homebrew, Sparkle | Ubuntu CI, `Dockerfile.server` |
 
-Shared `DomainRuntime`, MCP, Agent Mode, and CodeMap files have Linux and server-authority edits. The AppKit graph still builds on macOS without `REPOPROMPT_SERVER_ONLY`; it is not the Linux product. Remote/Iroh is not on this line.
+Shared `DomainRuntime`, MCP, Agent Mode, and CodeMap files have Linux and server-authority edits. The AppKit graph still builds on macOS without `REPOPROMPT_SERVER_ONLY`.
 
 Loopback provider URLs fail closed unless `REPOPROMPT_ALLOW_LOCAL_PROVIDER_URLS=1`. Secrets stay in files/vault — never the service DB or portal JSON.
 

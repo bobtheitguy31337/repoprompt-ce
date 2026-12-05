@@ -1,4 +1,6 @@
 import Foundation
+import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 
 #if DEBUG
     enum PromptTokenRecountDiagnostics {

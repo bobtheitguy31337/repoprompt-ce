@@ -1,3 +1,9 @@
+import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
+import RepoPromptAIContracts
+import RepoPromptSettingsCore
+import RepoPromptWorkspaceContext
+
 //
 //  AgentInputBar.swift
 //  RepoPrompt
@@ -7,17 +13,33 @@
 //
 
 import AppKit
+import Combine
+import RepoPromptInstrumentation
 import SwiftUI
 import UniformTypeIdentifiers
 
 struct AgentComposerActions {
-    let storeDraft: (_ tabID: UUID, _ text: String) -> Void
-    let retrieveDraft: (_ tabID: UUID) -> String
-    let claimSubmit: (_ attempt: AgentComposerSubmitAttempt) -> AgentModeViewModel.AgentComposerSubmitClaimResult
-    let executeSubmit: (_ claim: AgentModeViewModel.AgentComposerSubmitClaim, _ text: String) async -> AgentModeViewModel.UserTurnSubmissionResult
+    enum Submission {
+        case accepted(Task<AgentModeViewModel.UserTurnSubmissionResult, Never>)
+        case rejected(AgentSessionComposerSubmitClaimRejection)
+    }
+
+    /// Only unbound human drafts use this. Existing sessions send through their writer.
+    var submitDraft: ((String) async -> AgentModeViewModel.UserTurnSubmissionResult)?
+    var sendTitle: String?
+    /// Retained closures must refresh when an unbound draft changes destination without changing ID.
+    var presentationIdentity: AnyHashable?
+    var prepareReprompt: (AgentComposerSubmitTarget, String) -> Bool = { _, _ in false }
+    var toggleComputerUse: (UUID, ObjectIdentifier) async -> Void = { _, _ in }
+    let storeDraft: (_ tabID: UUID, _ text: String, _ acknowledgedSequence: UInt64) -> Void
+    let loadDraft: (_ tabID: UUID) -> AgentComposerDraftSnapshot
+    let send: (_ attempt: AgentComposerSubmitAttempt, _ text: String) -> Submission
     let cancelRun: (_ target: AgentRunCancelTarget) async -> Void
-    let attachImages: (_ tabID: UUID, _ urls: [URL]) -> Void
-    let removeImage: (_ tabID: UUID, _ attachmentID: UUID) -> Void
+    let cancelBackground: (_ target: OracleBackgroundCancelTarget) async -> Void
+    let cancelRouting: (_ tabID: UUID) async -> Void
+    let attachFiles: (_ tabID: UUID, _ urls: [URL]) async -> Void
+    let reportAttachmentFailures: (_ tabID: UUID, _ failures: [AgentAttachmentFailure]) -> Void
+    let removePendingAttachment: (_ tabID: UUID, _ attachmentID: UUID) -> Void
     let commitTaggedFile: (_ tabID: UUID, _ suggestion: MentionSuggestion, _ displayName: String) -> Void
     let removeTaggedFile: (_ tabID: UUID, _ attachmentID: UUID) -> Void
     let agentWorkspaceLookupContext: (_ tabID: UUID?) async -> WorkspaceLookupContext
@@ -25,8 +47,12 @@ struct AgentComposerActions {
     let modelOptions: (_ agent: AgentProviderKind, _ includeClaudeEffortVariants: Bool) -> [AgentModelOption]
     let canSelectAgentInCurrentChat: (_ agent: AgentProviderKind) -> Bool
     let selectAgentModel: (_ agent: AgentProviderKind, _ rawModel: String) -> Void
+    var reviewAgentModel: (_ agent: AgentProviderKind, _ rawModel: String, _ cursorParameterIntent: AgentModeViewModel.ProviderSwitchCursorParameterIntent?) -> Bool = { _, _, _ in false }
     let reasoningEffortOptionsForCurrentSelection: () -> [CodexReasoningEffort]
     let selectReasoningEffort: (_ effort: CodexReasoningEffort?) -> Void
+    let selectACPModelParameter: (_ target: ACPModelParameterSelection, _ openCodeDiscoveryKey: OpenCodeACPModelParameterKey?) -> Void
+    var clearCursorModelParameter: (ACPModelParameterIdentity) -> Void = { _ in }
+    var canMutateCursorModel: (_ tabID: UUID?) -> Bool = { _ in false }
     let setAutoEditEnabled: (_ enabled: Bool) -> Void
     let setProviderPermissionLevel: (_ id: AgentProviderPermissionLevelID) -> Void
     let applyCodexToolSettingMutation: (_ mutation: CodexToolSettingMutation) -> Void
@@ -35,24 +61,83 @@ struct AgentComposerActions {
     let openCLIProvidersSettings: () -> Void
 }
 
+struct AgentProviderSwitchComposerGeometry: Equatable {
+    private static let bannerVisibilityThreshold: CGFloat = 0.5
+    private static let statusPillOverlap: CGFloat = 8
+
+    let bannerHeight: CGFloat
+    let rawOverflow: CGFloat
+    let composerOnlyInset: CGFloat
+    let composerOnlyClearance: CGFloat
+    let statusPillHeight: CGFloat
+
+    var hasBanner: Bool {
+        bannerHeight >= Self.bannerVisibilityThreshold
+    }
+
+    var effectiveComposerInset: CGFloat {
+        hasBanner ? bannerHeight + bannerGap : composerOnlyInset
+    }
+
+    var effectiveTranscriptClearance: CGFloat {
+        hasBanner ? effectiveComposerInset + AgentComposerView.transcriptBottomExtraPadding : composerOnlyClearance
+    }
+
+    var bannerGap: CGFloat {
+        guard hasBanner else { return 0 }
+        let statusPillTopOverflow = composerOnlyInset - Self.statusPillOverlap + statusPillHeight
+        return max(rawOverflow, statusPillTopOverflow)
+    }
+
+    var statusPillBottomPadding: CGFloat {
+        AgentInputBar.footerHeight + ComposerChrome<EmptyView, EmptyView>.baseBarHeight + composerOnlyInset - Self.statusPillOverlap
+    }
+
+    init(
+        bannerHeight: CGFloat,
+        rawOverflow: CGFloat,
+        composerOnlyInset: CGFloat,
+        composerOnlyClearance: CGFloat,
+        statusPillHeight: CGFloat
+    ) {
+        self.bannerHeight = max(0, bannerHeight.isFinite ? bannerHeight : 0)
+        self.rawOverflow = max(0, rawOverflow.isFinite ? rawOverflow : 0)
+        self.composerOnlyInset = max(0, composerOnlyInset.isFinite ? composerOnlyInset : 0)
+        self.composerOnlyClearance = max(0, composerOnlyClearance.isFinite ? composerOnlyClearance : 0)
+        self.statusPillHeight = max(0, statusPillHeight.isFinite ? statusPillHeight : 0)
+    }
+}
+
 struct AgentInputBar: View {
-    let agentModeVM: AgentModeViewModel
+    @Environment(\.agentModePerfRecorder) private var perfRecorder
+    let agentModeVM: AgentModeViewModel?
     @ObservedObject var composerUI: AgentComposerUIStore
     @ObservedObject var statusPillsUI: AgentStatusPillsUIStore
     let openContextDrawerFiles: () -> Void
-    let oracleViewModel: OracleViewModel
-    let promptManager: PromptViewModel
-    let workspaceSearchService: WorkspaceSearchService
-    let selectionCoordinator: WorkspaceSelectionCoordinator
-    let runtimeVM: AgentRuntimeSidebarViewModel
+    let oracleViewModel: OracleViewModel?
+    let promptManager: PromptViewModel?
+    let workspaceSearchService: WorkspaceSearchService?
+    let selectionCoordinator: WorkspaceSelectionCoordinator?
+    let runtimeVM: AgentRuntimeSidebarViewModel?
     let windowID: Int
     let currentTabID: UUID?
+    var subject = AgentComposerSubject.currentTab
+    var actionsOverride: AgentComposerActions?
+    var ownerIsCurrent: @MainActor () -> Bool = { true }
+    var projectChip: AnyView?
+    var selectWorkflowOverride: ((AgentWorkflowDefinition?) -> Void)?
 
     @Binding var resetTextFieldTrigger: Bool
     @Binding var composerBottomInset: CGFloat
     @Binding var transcriptBottomClearance: CGFloat
 
     @FocusState var isFocused: Bool
+    @StateObject private var detachedRepromptStore = AgentRepromptUIStore()
+    @State private var providerSwitchBannerHeight: CGFloat = 0
+    @State private var composerOnlyBottomInset: CGFloat = 0
+    @State private var composerOnlyBottomClearance: CGFloat = 0
+    @State private var composerBubbleTopOverflow: CGFloat = 0
+    @State private var statusPillHeight: CGFloat = 0
 
     /// Height of the footer spacing below the composer chrome
     static let footerHeight: CGFloat = 28
@@ -81,8 +166,38 @@ struct AgentInputBar: View {
 
     var body: some View {
         #if DEBUG
-            let _ = AgentModePerfDiagnostics.increment("ui.body.inputBar")
+            let _ = perfRecorder.increment("ui.body.inputBar")
         #endif
+        let bannerViewModel = subject.isDraft ? nil : agentModeVM
+        let geometry = AgentProviderSwitchComposerGeometry(
+            bannerHeight: bannerViewModel == nil ? 0 : providerSwitchBannerHeight,
+            rawOverflow: composerBubbleTopOverflow,
+            composerOnlyInset: composerOnlyBottomInset,
+            composerOnlyClearance: composerOnlyBottomClearance,
+            statusPillHeight: statusPillHeight
+        )
+        AgentProviderSwitchPresentation(
+            viewModel: bannerViewModel,
+            tabID: currentTabID,
+            content: composer,
+            bannerGap: geometry.bannerGap,
+            bannerHeight: $providerSwitchBannerHeight
+        )
+        .disabled(composerUI.isConfiguring)
+        .onChange(of: geometry.effectiveComposerInset) { _, inset in composerBottomInset = inset }
+        .onChange(of: geometry.effectiveTranscriptClearance) { _, clearance in transcriptBottomClearance = clearance }
+        .overlay(alignment: .bottom) {
+            statusPills
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.height.rounded(.up)
+                } action: { height in
+                    statusPillHeight = height
+                }
+                .padding(.bottom, geometry.statusPillBottomPadding)
+        }
+    }
+
+    private var composer: some View {
         AgentComposerView(
             props: composerUI.props,
             placeholderText: composerPlaceholderText,
@@ -92,87 +207,50 @@ struct AgentInputBar: View {
             selectionCoordinator: selectionCoordinator,
             windowID: windowID,
             currentTabID: currentTabID,
+            repromptViewModel: subject.isDraft ? nil : agentModeVM,
+            subject: subject,
+            repromptStore: agentModeVM?.repromptUIStore ?? detachedRepromptStore,
+            pendingSubmissionStore: composerUI,
             resetTextFieldTrigger: $resetTextFieldTrigger,
-            composerBottomInset: $composerBottomInset,
-            transcriptBottomClearance: $transcriptBottomClearance,
+            composerBottomInset: $composerOnlyBottomInset,
+            transcriptBottomClearance: $composerOnlyBottomClearance,
+            bubbleTopOverflow: $composerBubbleTopOverflow,
             isFocused: _isFocused
         )
         .equatable()
-        .overlay(alignment: .bottom) {
-            statusPills
-                .padding(.bottom, Self.footerHeight + ComposerChrome<EmptyView, EmptyView>.baseBarHeight + composerBottomInset - 8)
-        }
     }
 
     private var composerActions: AgentComposerActions {
-        AgentComposerActions(
-            storeDraft: { tabID, text in agentModeVM.storeDraftText(for: tabID, text) },
-            retrieveDraft: { tabID in agentModeVM.retrieveDraftText(for: tabID) },
-            claimSubmit: { attempt in agentModeVM.claimComposerSubmitAttempt(attempt) },
-            executeSubmit: { claim, text in
-                await agentModeVM.executeComposerSubmitAttempt(text: text, claim: claim)
-            },
-            cancelRun: { target in _ = await agentModeVM.cancelAgentRun(target: target) },
-            attachImages: { tabID, urls in agentModeVM.attachImages(tabID: tabID, urls: urls) },
-            removeImage: { tabID, attachmentID in agentModeVM.removePendingImage(tabID: tabID, attachmentID: attachmentID) },
-            commitTaggedFile: { tabID, suggestion, displayName in
-                agentModeVM.commitPendingTaggedFile(
-                    tabID: tabID,
-                    relativePath: suggestion.relativePath,
-                    displayName: displayName
-                )
-            },
-            removeTaggedFile: { tabID, attachmentID in agentModeVM.removePendingTaggedFile(tabID: tabID, attachmentID: attachmentID) },
-            agentWorkspaceLookupContext: { tabID in
-                guard let tabID else { return .visibleWorkspace }
-                return await agentModeVM.agentWorkspaceLookupContext(tabID: tabID)
-            },
-            slashSkillSuggestions: { query in await agentModeVM.slashSkillSuggestions(for: query) },
-            modelOptions: { agent, includeClaudeEffortVariants in
-                agentModeVM.modelOptions(for: agent, includeClaudeEffortVariants: includeClaudeEffortVariants)
-            },
-            canSelectAgentInCurrentChat: { agent in agentModeVM.canSelectAgentInCurrentChat(agent) },
-            selectAgentModel: { agent, rawModel in
-                agentModeVM.selectedAgent = agent
-                agentModeVM.selectModel(rawModel: rawModel)
-            },
-            reasoningEffortOptionsForCurrentSelection: { agentModeVM.reasoningEffortOptionsForCurrentSelection() },
-            selectReasoningEffort: { effort in agentModeVM.selectReasoningEffort(effort) },
-            setAutoEditEnabled: { enabled in agentModeVM.setAutoEditEnabled(enabled) },
-            setProviderPermissionLevel: { id in agentModeVM.setProviderPermissionLevel(id) },
-            applyCodexToolSettingMutation: { mutation in
-                agentModeVM.applyCodexToolSettingMutation(mutation)
-            },
-            applyClaudeToolSettingMutation: { mutation in
-                agentModeVM.applyClaudeToolSettingMutation(mutation)
-            },
-            setClaudeEffortLevel: { level in agentModeVM.setClaudeEffortLevel(level) },
-            openCLIProvidersSettings: {
-                NotificationCenter.default.post(
-                    name: .showCLIProvidersTab,
-                    object: nil,
-                    userInfo: ["windowID": windowID]
-                )
-            }
-        )
+        actionsOverride ?? AgentComposerActions.make(vm: agentModeVM!, subject: subject, composerUI: composerUI, windowID: windowID, isCurrent: ownerIsCurrent, openInWorkspace: openContextDrawerFiles)
     }
 
     @ViewBuilder
     private var statusPills: some View {
         #if DEBUG
-            let _ = AgentModePerfDiagnostics.increment("ui.body.inputBar.statusPills")
+            let _ = perfRecorder.increment("ui.body.inputBar.statusPills")
         #endif
         AgentStatusPillsRow(
             agentModeVM: agentModeVM,
             statusPillsUI: statusPillsUI,
+            computerUse: composerUI.props.computerUse,
+            computerUseTarget: composerUI.props.submitTarget,
+            toggleComputerUse: composerActions.toggleComputerUse,
             openContextDrawerFiles: openContextDrawerFiles,
             oracleViewModel: oracleViewModel,
             promptManager: promptManager,
             selectionCoordinator: selectionCoordinator,
             runtimeVM: runtimeVM,
-            windowID: windowID
+            windowID: windowID,
+            subject: subject, projectChip: projectChip,
+            setAutoEdit: composerActions.setAutoEditEnabled,
+            selectWorkflow: { workflow in
+                if let selectWorkflowOverride { selectWorkflowOverride(workflow) }
+                else if subject.isCurrent { agentModeVM?.selectWorkflow(workflow) }
+                else { agentModeVM?.selectWorkflow(workflow, tabID: currentTabID) }
+            }
         )
         .padding(.horizontal, 28)
+        .disabled(composerUI.hasPendingSubmission(tabID: currentTabID))
     }
 }
 
@@ -211,7 +289,7 @@ enum AgentFileMentionText {
 
     private static func removingTaggedPath(_ relativePath: String, from text: String) -> String {
         guard !relativePath.isEmpty, !text.isEmpty else { return text }
-        let escapedPath = escapePathForAtCommand(relativePath)
+        let escapedPath = AgentSessionProviderInputRuntime.escapePathForAtCommand(relativePath)
         // Consume one trailing horizontal space after the token when present.
         // `FileTagMentionHelper.commitHighlighted` inserts mentions as "@path " and without
         // consuming that space explicit chip removal would leave a visible gap.
@@ -221,1435 +299,10 @@ enum AgentFileMentionText {
         let reduced = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "$1")
         return reduced.replacingOccurrences(of: "[ \\t]{2,}", with: " ", options: .regularExpression)
     }
-
-    private static func escapePathForAtCommand(_ path: String) -> String {
-        var escaped = ""
-        for character in path {
-            switch character {
-            case "\\", " ", ",", ";", "!", "?", "(", ")", "[", "]", "{", "}":
-                escaped.append("\\")
-                escaped.append(character)
-            default:
-                escaped.append(character)
-            }
-        }
-        return escaped
-    }
 }
 
-struct AgentComposerView: View, Equatable {
-    let props: AgentComposerProps
-    let placeholderText: String
-    let actions: AgentComposerActions
-    let promptManager: PromptViewModel
-    let workspaceSearchService: WorkspaceSearchService
-    let selectionCoordinator: WorkspaceSelectionCoordinator
-    let windowID: Int
-    let currentTabID: UUID?
-
-    @Binding var resetTextFieldTrigger: Bool
-    @Binding var composerBottomInset: CGFloat
-    @Binding var transcriptBottomClearance: CGFloat
-
-    @FocusState var isFocused: Bool
-
-    @State private var localInputText: String = ""
-    @State private var submissionLatch = AgentComposerSubmissionLatch()
-    @State private var lastAppliedDraftRestorationEventIDByTab: [UUID: UUID] = [:]
-    @State private var editorTextFieldHeight: CGFloat = ResizableTextField.height(forPresetIndex: 0, preset: .normal)
-    @State private var isInputEmpty: Bool = true
-    @State private var chromeOcclusion: CGFloat = 0
-    @State private var isSyncingDraftFromSession: Bool = false
-    @State private var isImageDropTargeted: Bool = false
-    @State private var showCodexToolsPopover: Bool = false
-    @State private var showPermissionPopover: Bool = false
-    @State private var showClaudeToolsPopover: Bool = false
-    @State private var steeringUnsupportedMessage: String? = nil
-    @State private var steeringUnsupportedDismissTask: Task<Void, Never>?
-    @State private var modelMenuSnapshotByAgent: [AgentProviderKind: [AgentModelOption]]? = nil
-    @State private var modelMenuSnapshotReleaseTask: Task<Void, Never>? = nil
-
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
-
-    private let imageInputAdapter = AgentImageInputAdapter()
-    private static let staleSubmitTargetMessage = "This composer changed before the message could be sent. Please try again."
-
-    static func hasEquivalentRenderIdentity(
-        lhsProps: AgentComposerProps,
-        lhsPlaceholderText: String,
-        lhsCurrentTabID: UUID?,
-        rhsProps: AgentComposerProps,
-        rhsPlaceholderText: String,
-        rhsCurrentTabID: UUID?
-    ) -> Bool {
-        lhsProps == rhsProps &&
-            lhsPlaceholderText == rhsPlaceholderText &&
-            lhsCurrentTabID == rhsCurrentTabID
-    }
-
-    static func == (lhs: AgentComposerView, rhs: AgentComposerView) -> Bool {
-        hasEquivalentRenderIdentity(
-            lhsProps: lhs.props,
-            lhsPlaceholderText: lhs.placeholderText,
-            lhsCurrentTabID: lhs.currentTabID,
-            rhsProps: rhs.props,
-            rhsPlaceholderText: rhs.placeholderText,
-            rhsCurrentTabID: rhs.currentTabID
-        )
-    }
-
-    private var hasPendingImageAttachments: Bool {
-        props.attachments.hasImages
-    }
-
-    private var hasPendingTaggedFileAttachments: Bool {
-        props.attachments.hasTaggedFiles
-    }
-
-    private var hasPendingAttachments: Bool {
-        hasPendingImageAttachments || hasPendingTaggedFileAttachments
-    }
-
-    private var isCodexRunActive: Bool {
-        props.isCodexRunActive
-    }
-
-    private var canUseLinkedAgentSession: Bool {
-        props.canUseLinkedAgentSession
-    }
-
-    private var canAttachImages: Bool {
-        // Grok Build advertises no ACP image capability; its provider rejects attachments.
-        !props.isAgentBusy && currentTabID != nil && props.selectedAgent != .grokBuild
-    }
-
-    private var renderedSubmitTarget: AgentComposerSubmitTarget? {
-        guard let target = props.submitTarget,
-              target.tabID == props.currentTabID,
-              target.tabID == currentTabID
-        else { return nil }
-        return target
-    }
-
-    private var canSubmitToRenderedTarget: Bool {
-        props.canSendWithCurrentProvider
-            && renderedSubmitTarget != nil
-            && !submissionLatch.isLatched(for: currentTabID)
-    }
-
-    private var localInputTextBinding: Binding<String> {
-        Binding(
-            get: { localInputText },
-            set: { setLocalInputText($0) }
-        )
-    }
-
-    private var isCurrentTabMCPControlled: Bool {
-        props.isCurrentTabMCPControlled
-    }
-
-    private var modelControlsDisabled: Bool {
-        props.areModelControlsDisabled
-    }
-
-    private var modelControlsDisabledTooltip: String {
-        "Model and effort controls are locked while this session is controlled by an MCP agent."
-    }
-
-    private var permissionBinding: AgentPermissionChromeBinding? {
-        props.providerControls?.permission
-    }
-
-    private var permissionControlsDisabled: Bool {
-        permissionBinding?.externallyManagedReason != nil
-    }
-
-    private var hasSteeringUnsupportedNotice: Bool {
-        guard let message = steeringUnsupportedMessage else { return false }
-        return !message.isEmpty
-    }
-
-    private var steeringUnsupportedInfoBoxHeight: CGFloat {
-        fontPreset.scaledClamped(48, min: 48, max: 62)
-    }
-
-    private var steeringUnsupportedInfoBoxReservedHeight: CGFloat {
-        guard hasSteeringUnsupportedNotice else { return 0 }
-        return steeringUnsupportedInfoBoxHeight + AgentAttachmentStripLayout.composerVerticalSpacingWhenPresent
-    }
-
-    private var mainContentHeight: CGFloat {
-        editorTextFieldHeight + AgentAttachmentStripLayout.reservedHeight(
-            hasImages: hasPendingImageAttachments,
-            hasTaggedFiles: hasPendingTaggedFileAttachments
-        ) + steeringUnsupportedInfoBoxReservedHeight
-    }
-
-    private var composerChromeVerticalPadding: CGFloat {
-        fontPreset.scaledClamped(8, max: 8)
-    }
-
-    private var composerChromeInnerSpacing: CGFloat {
-        fontPreset.scaledClamped(2, max: 2)
-    }
-
-    private var composerControlStripHeight: CGFloat {
-        fontPreset.scaledClamped(40, min: 40, max: 44)
-    }
-
-    /// Height of the footer spacing below the composer chrome
-    static let footerHeight: CGFloat = 28
-    /// Extra transcript clearance needed so the overlaid status pills don't cover
-    /// the in-transcript running indicator when we restore/scroll to the bottom.
-    /// The pills sit 8pt into the transcript area and are 28pt tall, so we need
-    /// 20pt beyond the composer's own occlusion to keep the spinner fully visible.
-    private static let transcriptBottomExtraPadding: CGFloat = 20
-
-    /// Agent mode uses ComposerChrome's upward counter-shift behavior.
-    /// Chrome occlusion includes that half-shift, which can over-push transcript/pills.
-    /// Subtract half of total main-content growth so overlays track the composer's
-    /// visual top consistently whether growth comes from text or attachments.
-    private var adjustedOcclusion: CGFloat {
-        let baseHeight = ResizableTextField.height(forPresetIndex: 0, preset: fontPreset)
-        let growth = max(0, mainContentHeight - baseHeight)
-        return max(0, chromeOcclusion - (growth * 0.5)).rounded(.up)
-    }
-
-    /// Single transcript-facing bottom clearance contract consumed by AgentModeView.
-    /// Keeps the composer growth math local to the input bar while preserving a small
-    /// extra cushion above the overlaid status pills.
-    private var currentTranscriptBottomClearance: CGFloat {
-        max(0, adjustedOcclusion + Self.transcriptBottomExtraPadding).rounded(.up)
-    }
-
-    private func syncTranscriptGeometry() {
-        assignGeometryValue(adjustedOcclusion, to: $composerBottomInset)
-        assignGeometryValue(currentTranscriptBottomClearance, to: $transcriptBottomClearance)
-    }
-
-    private func assignGeometryValue(_ newValue: CGFloat, to binding: Binding<CGFloat>) {
-        guard abs(binding.wrappedValue - newValue) >= 0.5 else { return }
-        binding.wrappedValue = newValue
-    }
-
-    var body: some View {
-        #if DEBUG
-            let _ = AgentModePerfDiagnostics.increment("ui.body.composer")
-        #endif
-        VStack(spacing: 0) {
-            ComposerChrome(
-                bottomOcclusion: $chromeOcclusion,
-                mainContentHeight: mainContentHeight,
-                highlightColor: isCurrentTabMCPControlled ? .orange : nil,
-                bubbleVerticalPaddingOverride: composerChromeVerticalPadding,
-                bubbleInnerSpacingOverride: composerChromeInnerSpacing,
-                controlStripHeightOverride: composerControlStripHeight,
-                main: { mainContent },
-                strip: { controlStrip }
-            )
-
-            // Bottom spacing to keep bar off the very bottom
-            Spacer()
-                .frame(height: Self.footerHeight)
-        }
-        .onChange(of: chromeOcclusion) { _, _ in
-            // Bubble overlap above the base bar (used to offset transcript and overlays).
-            syncTranscriptGeometry()
-        }
-        .onChange(of: mainContentHeight) { _, _ in
-            // Keep in sync when composer growth compensation changes.
-            syncTranscriptGeometry()
-        }
-        .onAppear {
-            // Initialize transcript clearance from the current composer geometry.
-            syncTranscriptGeometry()
-        }
-        .onAppear {
-            // Restore draft if we have one stored
-            if let tabID = currentTabID {
-                loadDraftFromSession(for: tabID)
-            }
-        }
-        .onDisappear {
-            // Store draft when leaving
-            if let tabID = currentTabID {
-                actions.storeDraft(tabID, localInputText)
-            }
-            steeringUnsupportedDismissTask?.cancel()
-            steeringUnsupportedDismissTask = nil
-            modelMenuSnapshotReleaseTask?.cancel()
-            modelMenuSnapshotReleaseTask = nil
-            modelMenuSnapshotByAgent = nil
-        }
-        .onChange(of: currentTabID) { oldTabID, newTabID in
-            // Switch drafts when tab changes
-            if let oldTabID {
-                actions.storeDraft(oldTabID, localInputText)
-            }
-            if let newTabID {
-                loadDraftFromSession(for: newTabID)
-            }
-        }
-        .onChange(of: localInputText) { _, newValue in
-            isInputEmpty = newValue.isEmpty
-            guard let tabID = currentTabID, !isSyncingDraftFromSession else { return }
-            actions.storeDraft(tabID, newValue)
-        }
-        .onChange(of: props.draftRestorationEvent) { _, event in
-            guard let event, event.tabID == currentTabID else { return }
-            isSyncingDraftFromSession = true
-            let restoredText: String
-            switch event.strategy {
-            case .replaceIfEmpty:
-                let trimmed = localInputText.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard trimmed.isEmpty else {
-                    isSyncingDraftFromSession = false
-                    return
-                }
-                restoredText = event.text
-            case .prependAlways:
-                let existing = localInputText.trimmingCharacters(in: .whitespacesAndNewlines)
-                if existing.isEmpty {
-                    restoredText = event.text
-                } else {
-                    restoredText = event.text + "\n" + existing
-                }
-            case .replaceAlways:
-                if let operation = event.operation {
-                    restoredText = AgentComposerDraftRestorationReducer.apply(
-                        operation,
-                        to: localInputText,
-                        lastAppliedRestorationEventID: lastAppliedDraftRestorationEventIDByTab[event.tabID]
-                    )
-                } else {
-                    restoredText = event.text
-                }
-            }
-            lastAppliedDraftRestorationEventIDByTab[event.tabID] = event.id
-            setLocalInputText(restoredText, forceRevision: true)
-            actions.storeDraft(event.tabID, restoredText)
-            DispatchQueue.main.async {
-                isSyncingDraftFromSession = false
-            }
-            if !event.message.isEmpty {
-                showSteeringUnsupportedNotice(event.message)
-            }
-        }
-        .onDrop(of: [UTType.fileURL, UTType.image], isTargeted: $isImageDropTargeted, perform: handleImageDrop(providers:))
-        .overlay(imageDropOutline)
-    }
-
-    // MARK: - Transient Submit Guidance
-
-    @ViewBuilder
-    private var steeringUnsupportedInfoBox: some View {
-        if let message = steeringUnsupportedMessage, !message.isEmpty {
-            HStack(alignment: .top, spacing: 6) {
-                Image(systemName: "info.circle")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .semibold))
-                    .padding(.top, 1)
-                Text(message)
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(height: steeringUnsupportedInfoBoxHeight, alignment: .leading)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(Color.secondary.opacity(0.2), lineWidth: 0.5)
-            )
-            .transition(.opacity.combined(with: .move(edge: .top)))
-        }
-    }
-
-    // MARK: - Main Content (ResizableTextField)
-
-    private var mainContent: some View {
-        VStack(alignment: .leading, spacing: AgentAttachmentStripLayout.composerVerticalSpacingWhenPresent) {
-            if hasSteeringUnsupportedNotice {
-                steeringUnsupportedInfoBox
-            }
-
-            if hasPendingAttachments {
-                AgentAttachmentsStrip(
-                    snapshot: props.attachments,
-                    allowsRemoval: true,
-                    onRemoveImage: removeImageAttachment,
-                    onRemoveTaggedFile: removeTaggedFileAttachment
-                )
-                .equatable()
-            }
-
-            ResizableTextField(
-                text: localInputTextBinding,
-                placeholder: placeholderText,
-                onReturn: sendMessage,
-                resetTrigger: $resetTextFieldTrigger,
-                onImagePaste: handleImagePaste(pasteboard:),
-                features: .agentInputBar(
-                    fileTagStore: promptManager.fileManager.workspaceFileContextStore,
-                    fileTagSearchService: workspaceSearchService,
-                    fileTagSelectionCoordinator: selectionCoordinator,
-                    fileTagLookupContextIdentity: AnyHashable(props.fileTagLookupContextIdentity),
-                    fileTagLookupContextProvider: { [tabID = props.currentTabID] in
-                        await actions.agentWorkspaceLookupContext(tabID)
-                    },
-                    fileMentionPickerConfiguration: globalSettings.fileMentionPickerConfiguration(),
-                    onFileTagCommitted: handleFileTagCommitted(_:),
-                    slashSkillSuggestionsProvider: { query in
-                        await actions.slashSkillSuggestions(query)
-                    }
-                ),
-                onHeightChange: { newHeight in
-                    editorTextFieldHeight = newHeight
-                }
-            )
-            .frame(height: editorTextFieldHeight)
-            .focused($isFocused)
-            .overlay(
-                Text(placeholderText)
-                    .font(fontPreset.standardFont)
-                    .foregroundColor(.secondary)
-                    .opacity(isInputEmpty ? 1 : 0)
-                    .padding(.leading, 5)
-                    .padding(.top, 8)
-                    .allowsHitTesting(false),
-                alignment: .topLeading
-            )
-        }
-    }
-
-    // MARK: - Control Strip
-
-    private var controlStrip: some View {
-        HStack(spacing: 0) {
-            // Left side: Combined provider/model + effort + tool/permission controls.
-            // Keep this horizontally scrollable so lower-priority chips do not get clipped
-            // out of view in narrower windows.
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    if isCurrentTabMCPControlled {
-                        mcpControlChip
-                    }
-                    if props.hasAvailableAgentProviders {
-                        agentProviderModelPicker
-                        reasoningEffortPicker
-                        claudeEffortPicker
-                        codexToolsButton
-                        claudeToolsButton
-                    } else {
-                        connectAgentProvidersButton
-                    }
-                    approvalPopoverChip
-                }
-                .padding(.vertical, 2)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .transaction { transaction in
-                transaction.animation = nil
-            }
-
-            // Right side: Attach + Send/Cancel button
-            HStack(spacing: 8) {
-                Button(action: pickImages) {
-                    Image(systemName: "photo.badge.plus")
-                        .foregroundColor(canAttachImages ? .secondary : .gray)
-                        .font(.system(size: 16))
-                        .frame(width: 28, height: 28)
-                }
-                .buttonStyle(.plain)
-                .disabled(!canAttachImages)
-                .hoverTooltip("Attach Images")
-                .transaction { transaction in
-                    transaction.animation = nil
-                }
-
-                if let cancelTarget = props.cancelTarget {
-                    CancelButton(action: { cancelRun(cancelTarget) })
-                } else {
-                    SendOrResendButton(
-                        inputText: localInputText,
-                        hasMessages: false, // Disable resend in agent mode - just show greyed send button
-                        sendWhenEmpty: hasPendingAttachments,
-                        sendTooltip: "Send Message",
-                        foregroundColor: .accentColor,
-                        sendAction: sendMessage,
-                        resendAction: {}
-                    )
-                    .disabled(!canSubmitToRenderedTarget)
-                    .transaction { transaction in
-                        transaction.animation = nil
-                    }
-                }
-            }
-            .fixedSize(horizontal: true, vertical: false)
-        }
-        .frame(maxWidth: .infinity)
-        .frame(height: composerControlStripHeight)
-    }
-
-    // MARK: - MCP Control Chip
-
-    private var mcpControlChip: some View {
-        HStack(spacing: 4) {
-            Image(systemName: "server.rack")
-                .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .medium))
-                .foregroundColor(.orange)
-            Text("MCP")
-                .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                .foregroundColor(.orange)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(Color.orange.opacity(0.10))
-        .cornerRadius(4)
-        .hoverTooltip("This session is controlled by an MCP agent")
-    }
-
-    // MARK: - Agent Pickers
-
-    private enum LayoutMetrics {
-        static let providerChipMaxWidth: CGFloat = 250
-        static let permissionChipMaxWidth: CGFloat = 120
-    }
-
-    private var providerChipMaxWidth: CGFloat {
-        fontPreset.scaledClamped(LayoutMetrics.providerChipMaxWidth, max: 340)
-    }
-
-    private var approvalPopoverWidth: CGFloat {
-        fontPreset.scaledClamped(280, max: 380)
-    }
-
-    private var codexToolsPopoverWidth: CGFloat {
-        fontPreset.scaledClamped(300, max: 400)
-    }
-
-    private var claudeToolsPopoverWidth: CGFloat {
-        fontPreset.scaledClamped(280, max: 380)
-    }
-
-    private var pickerChipColor: Color {
-        Color.secondary.opacity(0.1)
-    }
-
-    private var providerChipTitle: String {
-        let modelDisplayName = inputBarSelectedModelDisplayName
-        let truncatedModelName = String.truncateModelName(
-            modelDisplayName,
-            maxLength: 28
-        )
-        return "\(props.selectedAgent.displayName) · \(truncatedModelName)"
-    }
-
-    private var isSelectedCodexFastModel: Bool {
-        AgentModelSelectionWarningVisuals.showsWarning(
-            agent: props.selectedAgent,
-            rawModel: props.selectedModelRaw
-        )
-    }
-
-    private func providerChipTooltip(isLocked: Bool, lockedMessage: String?) -> String {
-        let baseTooltip: String = if modelControlsDisabled {
-            modelControlsDisabledTooltip
-        } else if isLocked {
-            lockedMessage ?? "This chat is limited to this agent family."
-        } else {
-            "Choose agent and model"
-        }
-        guard isSelectedCodexFastModel else { return baseTooltip }
-        return "\(baseTooltip)\n\(AgentModelSelectionWarningVisuals.warningTooltip)"
-    }
-
-    private var inputBarSelectedModelDisplayName: String {
-        props.selectedModelDisplayName
-    }
-
-    private var connectAgentProvidersButton: some View {
-        Button(action: openCLIProvidersSettings) {
-            HStack(spacing: 5) {
-                Image(systemName: "terminal")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                Text("Connect CLI Providers")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .medium))
-            }
-            .foregroundColor(.accentColor)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(Color.accentColor.opacity(0.10))
-            .cornerRadius(6)
-        }
-        .buttonStyle(.plain)
-        .hoverTooltip("Open Settings to connect Claude Code, Codex, OpenCode, or Cursor for Agent Mode")
-        .fixedSize(horizontal: true, vertical: false)
-    }
-
-    private func openCLIProvidersSettings() {
-        actions.openCLIProvidersSettings()
-    }
-
-    @ViewBuilder
-    private var agentProviderModelPicker: some View {
-        let isLocked = props.isProviderPickerLockedForCurrentTab
-        let lockedMessage = props.lockedAgentSelectionMessage
-        StableMenuButton(
-            items: agentProviderModelMenuItems,
-            triggerStyle: .plain,
-            onOpen: captureModelMenuSnapshot
-        ) {
-            HStack(spacing: 4) {
-                Image(systemName: props.selectedAgent.iconName)
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                if isSelectedCodexFastModel {
-                    Image(systemName: AgentModelSelectionWarningVisuals.iconSystemName)
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 9, weight: .semibold))
-                        .foregroundStyle(AgentModelSelectionWarningVisuals.warningColor)
-                }
-                Text(providerChipTitle)
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                if isLocked {
-                    Image(systemName: "lock.fill")
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 9))
-                }
-                Image(systemName: "chevron.down")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 8, weight: .semibold))
-                    .foregroundColor(.secondary)
-            }
-            .frame(maxWidth: providerChipMaxWidth, alignment: .leading)
-            .foregroundColor(isSelectedCodexFastModel ? .orange : .primary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-        }
-        .disabled(modelControlsDisabled)
-        .opacity(modelControlsDisabled ? 0.55 : 1.0)
-        .hoverTooltip(providerChipTooltip(isLocked: isLocked, lockedMessage: lockedMessage))
-        .frame(maxWidth: providerChipMaxWidth, alignment: .leading)
-        .fixedSize(horizontal: true, vertical: false)
-    }
-
-    private func agentProviderModelMenuItems() -> [StableMenuItem] {
-        var items: [StableMenuItem] = []
-        if let lockedMessage = props.lockedAgentSelectionMessage {
-            items.append(.message(lockedMessage))
-            items.append(.separator)
-        }
-
-        items.append(.header("Model"))
-        for agent in props.availableAgents {
-            let canSelectAgent = actions.canSelectAgentInCurrentChat(agent)
-            if canSelectAgent {
-                let modelItems = inputBarModelMenuItems(for: agent)
-                items.append(.submenu(agent.displayName, items: modelItems))
-            } else {
-                items.append(.action(
-                    agent.displayName,
-                    isEnabled: false,
-                    imageSystemName: "lock.fill"
-                ) {})
-            }
-        }
-        AgentProviderSettingsMenuAction.appendStableMenuItem(
-            to: &items,
-            windowID: windowID,
-            availableAgents: props.availableAgents
-        )
-        return items
-    }
-
-    private func inputBarModelMenuItems(for agent: AgentProviderKind) -> [StableMenuItem] {
-        let options = inputBarModelOptions(for: agent)
-        guard agent == .openCode else {
-            return options.map { inputBarModelMenuItem(agent: agent, model: $0) }
-        }
-        return AgentModelCatalog.openCodeMenu(for: options).providerGroups.flatMap { providerGroup -> [StableMenuItem] in
-            let modelItems = providerGroup.groups.map { inputBarOpenCodeModelMenuItem(agent: agent, group: $0) }
-            guard providerGroup.rendersAsSubmenu else { return modelItems }
-            return [.submenu(providerGroup.displayName, items: modelItems)]
-        }
-    }
-
-    private func inputBarOpenCodeModelMenuItem(agent: AgentProviderKind, group: AgentModelCatalog.OpenCodeMenuGroup) -> StableMenuItem {
-        if group.rendersAsSubmenu {
-            return StableMenuItem.submenu(
-                group.modelDisplayName,
-                items: group.options.map { menuOption in
-                    inputBarModelMenuItem(agent: agent, model: menuOption.option, title: menuOption.displayName)
-                }
-            )
-        }
-        if let menuOption = group.options.first {
-            return inputBarModelMenuItem(agent: agent, model: menuOption.option, title: menuOption.displayName)
-        }
-        return .separator
-    }
-
-    private func inputBarModelMenuItem(agent: AgentProviderKind, model: AgentModelOption, title: String? = nil) -> StableMenuItem {
-        let isSelected = props.selectedAgent == agent && AgentModelCatalog.modelOptionIsSelected(
-            optionRaw: model.rawValue,
-            selectedRaw: props.selectedModelRaw,
-            agentKind: agent
-        )
-        return StableMenuItem.action(
-            title ?? model.displayName,
-            isEnabled: true,
-            isSelected: isSelected,
-            imageSystemName: AgentModelSelectionWarningVisuals.stableMenuImageSystemName(agent: agent, rawModel: model.rawValue),
-            style: AgentModelSelectionWarningVisuals.stableMenuStyle(agent: agent, rawModel: model.rawValue)
-        ) {
-            AgentModelCatalog.updateLastUsedEffortIfEncoded(
-                agentKind: agent,
-                rawModel: model.rawValue
-            )
-            actions.selectAgentModel(agent, model.rawValue)
-        }
-    }
-
-    private func inputBarModelOptions(for agent: AgentProviderKind) -> [AgentModelOption] {
-        let sourceOptions: [AgentModelOption]
-        let includeClaudeEffortVariants = !agent.usesClaudeTooling
-        if let snapshot = modelMenuSnapshotByAgent?[agent] {
-            sourceOptions = snapshot
-        } else {
-            sourceOptions = actions.modelOptions(agent, includeClaudeEffortVariants)
-        }
-        let filtered = sourceOptions.filter { !$0.isPlaceholderDefault }
-        return filtered.isEmpty ? sourceOptions : filtered
-    }
-
-    @MainActor
-    private func captureModelMenuSnapshot() {
-        modelMenuSnapshotReleaseTask?.cancel()
-        var snapshot: [AgentProviderKind: [AgentModelOption]] = [:]
-        for agent in props.availableAgents {
-            snapshot[agent] = actions.modelOptions(agent, !agent.usesClaudeTooling)
-        }
-        modelMenuSnapshotByAgent = snapshot
-        modelMenuSnapshotReleaseTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            modelMenuSnapshotByAgent = nil
-            modelMenuSnapshotReleaseTask = nil
-        }
-    }
-
-    @ViewBuilder
-    private var reasoningEffortPicker: some View {
-        if props.selectedAgent == .codexExec {
-            let efforts = actions.reasoningEffortOptionsForCurrentSelection()
-            Menu {
-                ForEach(efforts, id: \.rawValue) { effort in
-                    Button {
-                        actions.selectReasoningEffort(effort)
-                    } label: {
-                        HStack {
-                            Text(effort.displayName)
-                            if props.selectedReasoningEffortRaw == effort.rawValue {
-                                Spacer()
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Text(props.selectedReasoningEffortDisplayName)
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                }
-                .foregroundColor(.secondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(pickerChipColor)
-                .cornerRadius(4)
-            }
-            .menuStyle(.borderlessButton)
-            .disabled(efforts.isEmpty || modelControlsDisabled)
-            .opacity(modelControlsDisabled ? 0.55 : 1.0)
-            .hoverTooltip(modelControlsDisabled ? modelControlsDisabledTooltip : "Codex reasoning effort")
-            .fixedSize()
-        }
-    }
-
-    @ViewBuilder
-    private var claudeEffortPicker: some View {
-        if props.selectedAgent.usesClaudeTooling,
-           let claudeTools = props.providerControls?.claudeTools
-        {
-            let efforts = AgentModelCatalog.supportedClaudeEfforts(
-                forSelectedModelRaw: props.selectedModelRaw,
-                agentKind: props.selectedAgent
-            )
-            Menu {
-                ForEach(efforts, id: \.rawValue) { level in
-                    Button {
-                        actions.setClaudeEffortLevel(level)
-                    } label: {
-                        HStack {
-                            Text(level.displayName)
-                            if claudeTools.effortLevel == level {
-                                Spacer()
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Text(claudeTools.effortLevel.displayName)
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                }
-                .foregroundColor(.secondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(pickerChipColor)
-                .cornerRadius(4)
-            }
-            .menuStyle(.borderlessButton)
-            .disabled(modelControlsDisabled || efforts.isEmpty)
-            .opacity(modelControlsDisabled ? 0.55 : 1.0)
-            .fixedSize()
-            .hoverTooltip(modelControlsDisabled ? modelControlsDisabledTooltip : "Claude effort level")
-        }
-    }
-
-    @ViewBuilder
-    private var codexToolsButton: some View {
-        if props.selectedAgent == .codexExec {
-            HStack(spacing: 4) {
-                Image(systemName: "slider.horizontal.3")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                Text("Tools")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                Image(systemName: "chevron.down")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 8, weight: .semibold))
-            }
-            .foregroundColor(.primary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                guard !isCodexRunActive else { return }
-                showCodexToolsPopover.toggle()
-            }
-            .popover(isPresented: $showCodexToolsPopover, arrowEdge: .bottom) {
-                codexToolsPopoverContent
-            }
-            .opacity(isCodexRunActive ? 0.4 : 1.0)
-            .hoverTooltip(isCodexRunActive ? "Tool controls locked during active run" : "Configure Codex tools & MCP servers")
-            .fixedSize()
-        }
-    }
-
-    @ViewBuilder
-    private var claudeToolsButton: some View {
-        if props.selectedAgent.usesClaudeTooling {
-            HStack(spacing: 4) {
-                Image(systemName: "slider.horizontal.3")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                Text("Tools")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                Image(systemName: "chevron.down")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 8, weight: .semibold))
-            }
-            .foregroundColor(.primary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                showClaudeToolsPopover.toggle()
-            }
-            .popover(isPresented: $showClaudeToolsPopover, arrowEdge: .bottom) {
-                claudeToolsPopoverContent
-            }
-            .hoverTooltip("Configure Claude tools")
-            .fixedSize()
-        }
-    }
-
-    private var permissionChipIconName: String {
-        permissionBinding?.iconName ?? "shield"
-    }
-
-    private var permissionChipDisplayName: String {
-        permissionBinding?.displayName ?? "Default"
-    }
-
-    private var permissionChipIsWarning: Bool {
-        permissionBinding?.isWarning ?? false
-    }
-
-    @ViewBuilder
-    private var approvalPopoverChip: some View {
-        let warn = permissionChipIsWarning
-        Button {
-            showPermissionPopover.toggle()
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: permissionChipIconName)
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                Text("Permissions · \(permissionChipDisplayName)")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                    .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 8, weight: .semibold))
-            }
-            .foregroundColor(warn ? .orange : .secondary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-        }
-        .buttonStyle(.plain)
-        .fixedSize(horizontal: true, vertical: false)
-        .hoverTooltip("Permissions & approval settings")
-        .popover(isPresented: $showPermissionPopover, arrowEdge: .bottom) {
-            approvalPopoverContent
-        }
-    }
-
-    @ViewBuilder
-    private var managedPermissionInfoBlock: some View {
-        if let reason = permissionBinding?.externallyManagedReason {
-            HStack(alignment: .top, spacing: 6) {
-                Image(systemName: "info.circle")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                Text(reason)
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(8)
-            .background(Color.secondary.opacity(0.08))
-            .cornerRadius(6)
-        }
-    }
-
-    private var approvalPopoverContent: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Permissions")
-                .font(fontPreset.swiftUIFont(sizeAtNormal: 13, weight: .semibold))
-                .padding(.bottom, 2)
-
-            managedPermissionInfoBlock
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Sandbox Level")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-
-                if let permissionBinding {
-                    ForEach(permissionBinding.options) { option in
-                        permissionRow(
-                            title: option.title,
-                            icon: option.iconName,
-                            isSelected: option.isSelected,
-                            disabled: !option.isEnabled
-                        ) {
-                            actions.setProviderPermissionLevel(option.id)
-                        }
-                    }
-
-                    if let detailText = permissionBinding.options.first(where: { $0.isSelected })?.detailText,
-                       !detailText.isEmpty
-                    {
-                        Text(detailText)
-                            .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-                            .foregroundStyle(permissionBinding.isWarning ? .orange : .secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                } else {
-                    Text("Permission settings are unavailable until a session is active.")
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
-            Divider()
-
-            Toggle(isOn: Binding(
-                get: { props.autoEditEnabled },
-                set: { actions.setAutoEditEnabled($0) }
-            )) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Auto Edit")
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 12, weight: .medium))
-                    Text("Apply file edits without approval")
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .toggleStyle(.switch)
-            .controlSize(.mini)
-            .disabled(permissionControlsDisabled)
-        }
-        .padding(14)
-        .frame(width: approvalPopoverWidth)
-    }
-
-    private func permissionRow(
-        title: String,
-        icon: String,
-        isSelected: Bool,
-        disabled: Bool = false,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                Image(systemName: icon)
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                    .frame(width: fontPreset.scaledClamped(16, max: 22))
-                Text(title)
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
-                Spacer()
-                if isSelected {
-                    Image(systemName: "checkmark")
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(disabled)
-        .foregroundStyle(disabled ? .tertiary : .primary)
-    }
-
-    @ViewBuilder
-    private var codexToolsPopoverContent: some View {
-        if let codexTools = props.providerControls?.codexTools {
-            Form {
-                if isCodexRunActive {
-                    Section {
-                        HStack(spacing: 6) {
-                            Image(systemName: "lock.fill")
-                                .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                            Text("Tool settings are locked during an active run")
-                                .font(fontPreset.captionFont)
-                                .foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-                Section {
-                    Toggle("Bash", isOn: Binding(
-                        get: { codexTools.bashToolEnabled },
-                        set: { newValue in
-                            actions.applyCodexToolSettingMutation(.bashTool(enabled: newValue))
-                        }
-                    ))
-
-                    Toggle("Search", isOn: Binding(
-                        get: { codexTools.searchToolEnabled },
-                        set: { newValue in
-                            actions.applyCodexToolSettingMutation(.searchTool(enabled: newValue))
-                        }
-                    ))
-
-                    Toggle("Goals", isOn: Binding(
-                        get: { codexTools.goalSupportEnabled },
-                        set: { newValue in
-                            actions.applyCodexToolSettingMutation(.goalSupport(enabled: newValue))
-                        }
-                    ))
-                    .hoverTooltip("Codex /goal support is enabled by default. Turn this off to stop RepoPrompt from enabling features.goals for Codex app-server launch and thread config.")
-
-                    Toggle("Reasoning Summaries", isOn: Binding(
-                        get: { codexTools.reasoningSummariesEnabled },
-                        set: { newValue in
-                            actions.applyCodexToolSettingMutation(.reasoningSummaries(enabled: newValue))
-                        }
-                    ))
-                    .hoverTooltip("Controls model_reasoning_summary for Codex Agent Mode app-server thread start/resume. Off sends none; on sends auto.")
-
-                    Toggle("Local Memories", isOn: Binding(
-                        get: { codexTools.memoriesEnabled },
-                        set: { newValue in
-                            actions.applyCodexToolSettingMutation(.memories(enabled: newValue))
-                        }
-                    ))
-                    .hoverTooltip("Let Codex generate and reuse local memories across Agent Mode chats. Generation may perform model-backed background or startup work and use Codex quota. A new or restarted Codex session may be required.")
-                } header: {
-                    Text("Tools")
-                }
-
-                Section {
-                    if codexTools.mcpServerEntries.isEmpty {
-                        Text("No servers in RepoPrompt's isolated Codex config")
-                            .foregroundStyle(.tertiary)
-                    } else {
-                        ForEach(codexTools.mcpServerEntries, id: \.normalizedName) { entry in
-                            let isRepoPromptServer = entry.normalizedName.compare(MCPIntegrationHelper.repoPromptMCPServerName, options: .caseInsensitive) == .orderedSame
-                            Toggle(
-                                isOn: Binding(
-                                    get: {
-                                        codexTools.mcpServerStatesByNormalizedName[normalizedServerToggleKey(entry.normalizedName)] ?? isRepoPromptServer
-                                    },
-                                    set: { newValue in
-                                        actions.applyCodexToolSettingMutation(
-                                            .mcpServer(normalizedName: entry.normalizedName, enabled: newValue)
-                                        )
-                                    }
-                                )
-                            ) {
-                                HStack(spacing: 4) {
-                                    Text(entry.normalizedName)
-                                    if isRepoPromptServer {
-                                        Text("(required)")
-                                            .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-                                            .foregroundStyle(.tertiary)
-                                    }
-                                }
-                            }
-                            .disabled(isRepoPromptServer)
-                        }
-                    }
-                } header: {
-                    Text("MCP Servers")
-                }
-            }
-            .formStyle(.grouped)
-            .scrollContentBackground(.hidden)
-            .frame(width: codexToolsPopoverWidth)
-            .disabled(isCodexRunActive)
-        } else {
-            Text("Codex tool settings are unavailable until a session is active.")
-                .font(fontPreset.captionFont)
-                .foregroundStyle(.secondary)
-                .padding(14)
-                .frame(width: codexToolsPopoverWidth)
-        }
-    }
-
-    @ViewBuilder
-    private var claudeToolsPopoverContent: some View {
-        if let claudeTools = props.providerControls?.claudeTools {
-            Form {
-                ClaudeToolSettingsActiveRunNotice(
-                    isVisible: props.selectedAgent.usesClaudeTooling && props.runState.isActive,
-                    fontPreset: fontPreset
-                )
-
-                Section {
-                    Toggle("Bash", isOn: Binding(
-                        get: { claudeTools.bashToolEnabled },
-                        set: { newValue in
-                            actions.applyClaudeToolSettingMutation(.bashTool(enabled: newValue))
-                        }
-                    ))
-                } header: {
-                    Text("Tools")
-                }
-
-                Section {
-                    Toggle("RepoPrompt Only", isOn: Binding(
-                        get: { claudeTools.mcpStrictModeEnabled },
-                        set: { newValue in
-                            actions.applyClaudeToolSettingMutation(.mcpStrictMode(enabled: newValue))
-                        }
-                    ))
-                } header: {
-                    Text("MCP Servers")
-                } footer: {
-                    Text(
-                        claudeTools.mcpStrictModeEnabled
-                            ? "Only RepoPrompt MCP is active. Other MCP servers are ignored."
-                            : "Other MCP servers from your Claude config will also be loaded."
-                    )
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-                    .foregroundStyle(.secondary)
-                }
-
-                Section {
-                    Toggle("Lazy Tool Loading", isOn: Binding(
-                        get: { claudeTools.toolSearchEnabled },
-                        set: { newValue in
-                            actions.applyClaudeToolSettingMutation(.toolSearch(enabled: newValue))
-                        }
-                    ))
-                } header: {
-                    Text("Tool Search")
-                } footer: {
-                    Text(
-                        claudeTools.toolSearchEnabled
-                            ? "Claude searches for each tool before using it. Uses less context but adds latency."
-                            : "All tools are preloaded into context. Faster but uses more tokens."
-                    )
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-                    .foregroundStyle(.secondary)
-                }
-
-                Section {
-                    Picker(selection: Binding(
-                        get: { claudeTools.agentModePromptDelivery },
-                        set: { newValue in
-                            actions.applyClaudeToolSettingMutation(
-                                .agentModePromptDelivery(delivery: newValue)
-                            )
-                        }
-                    )) {
-                        ForEach(ClaudeAgentToolPreferences.AgentModePromptDelivery.allCases, id: \.rawValue) { delivery in
-                            Text(delivery.displayName).tag(delivery)
-                        }
-                    } label: {
-                        EmptyView()
-                    }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
-                } header: {
-                    Text("Sys Prompt Packaging")
-                } footer: {
-                    Text(claudeTools.agentModePromptDelivery.detailText)
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .formStyle(.grouped)
-            .scrollContentBackground(.hidden)
-            .frame(width: claudeToolsPopoverWidth)
-        } else {
-            Text("Claude tool settings are unavailable until a session is active.")
-                .font(fontPreset.captionFont)
-                .foregroundStyle(.secondary)
-                .padding(14)
-                .frame(width: claudeToolsPopoverWidth)
-        }
-    }
-
-    private var imageDropOutline: some View {
-        Group {
-            if isImageDropTargeted {
-                RoundedRectangle(cornerRadius: 12)
-                    .stroke(style: StrokeStyle(lineWidth: 2, dash: [8]))
-                    .foregroundColor(.accentColor)
-                    .padding(.horizontal, 2)
-                    .padding(.bottom, Self.footerHeight)
-            }
-        }
-    }
-
-    // MARK: - Actions
-
-    private func sendMessage() {
-        guard !submissionLatch.isLatched(for: currentTabID) else {
-            logViewSubmitRejection(reason: "local_attempt_latched", target: renderedSubmitTarget)
-            return
-        }
-        guard props.canSendWithCurrentProvider else {
-            if props.hasAvailableAgentProviders {
-                showSteeringUnsupportedNotice(props.unavailableSelectedAgentMessage ?? "Connect this agent provider in Settings before sending.")
-            } else {
-                openCLIProvidersSettings()
-            }
-            return
-        }
-        let rawDraftSnapshot = localInputText
-        let trimmed = rawDraftSnapshot.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty || hasPendingAttachments else { return }
-        guard let submitTarget = renderedSubmitTarget else {
-            logViewSubmitRejection(reason: "view_nil_target", target: props.submitTarget)
-            showSteeringUnsupportedNotice(Self.staleSubmitTargetMessage)
-            return
-        }
-        guard let attempt = submissionLatch.begin(
-            target: submitTarget,
-            rawDraftSnapshot: rawDraftSnapshot
-        ) else {
-            logViewSubmitRejection(reason: "local_attempt_latched", target: submitTarget)
-            return
-        }
-
-        actions.storeDraft(attempt.sourceTabID, rawDraftSnapshot)
-        switch actions.claimSubmit(attempt) {
-        case let .claimed(claim):
-            Task { @MainActor in
-                let submissionResult = await actions.executeSubmit(claim, trimmed)
-                let effects = submissionLatch.complete(
-                    attempt,
-                    result: submissionResult,
-                    currentTabID: currentTabID,
-                    currentRawDraft: localInputText
-                )
-                guard effects.matchedAttempt else {
-                    logViewSubmitRejection(reason: "stale_completion", target: attempt.target)
-                    return
-                }
-                if effects.shouldClearInput {
-                    setLocalInputText("")
-                    resetTextFieldTrigger.toggle()
-                }
-                if let blockedMessage = effects.blockedMessage {
-                    showSteeringUnsupportedNotice(blockedMessage)
-                }
-            }
-        case let .rejected(rejection):
-            submissionLatch.cancel(attempt)
-            if case .activeAttemptExists = rejection {
-                return
-            }
-            showSteeringUnsupportedNotice(Self.staleSubmitTargetMessage)
-        }
-    }
-
-    private func showSteeringUnsupportedNotice(_ message: String) {
-        guard !message.isEmpty else { return }
-        submissionLatch.advanceNoticeRevision()
-        let noticeRevision = submissionLatch.noticeRevision
-        steeringUnsupportedDismissTask?.cancel()
-        withAnimation(.easeInOut(duration: 0.15)) {
-            steeringUnsupportedMessage = message
-        }
-        steeringUnsupportedDismissTask = Task {
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                guard submissionLatch.noticeRevision == noticeRevision,
-                      steeringUnsupportedMessage == message
-                else { return }
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    steeringUnsupportedMessage = nil
-                }
-                steeringUnsupportedDismissTask = nil
-            }
-        }
-    }
-
-    private func logViewSubmitRejection(reason: String, target: AgentComposerSubmitTarget?) {
-        #if DEBUG
-            AgentModePerfDiagnostics.event(
-                "agent.composer.submit.rejected",
-                tabID: currentTabID,
-                fields: [
-                    "reason": reason,
-                    "currentTabID": AgentModePerfDiagnostics.shortID(currentTabID),
-                    "propsTabID": AgentModePerfDiagnostics.shortID(props.currentTabID),
-                    "targetTabID": AgentModePerfDiagnostics.shortID(target?.tabID),
-                    "attemptID": AgentModePerfDiagnostics.shortID(submissionLatch.activeAttemptID(for: currentTabID)),
-                    "inputRevision": String(submissionLatch.inputRevision),
-                    "expectedSubmissionToken": AgentModePerfDiagnostics.shortID(target?.expectedSubmissionToken),
-                    "expectedSourceAgentSessionID": AgentModePerfDiagnostics.shortID(target?.expectedSourceAgentSessionID),
-                    "expectedPersistentBindingGeneration": AgentModePerfDiagnostics.shortID(target?.expectedPersistentBindingIdentity?.generation),
-                    "expectedBindingTransitionGeneration": target.map { String($0.expectedBindingTransitionGeneration) } ?? "nil"
-                ]
-            )
-        #endif
-    }
-
-    private func cancelRun(_ target: AgentRunCancelTarget) {
-        Task {
-            await actions.cancelRun(target)
-        }
-    }
-
-    private func pickImages() {
-        guard canAttachImages, let tabID = currentTabID else { return }
-        Task { @MainActor in
-            let targetWindow = WindowStatesManager.shared.allWindows.first { $0.windowID == windowID }?.nsWindow
-            let urls = await OpenPanelService.shared.pickImageFiles(
-                title: "Choose Images",
-                message: "Attach one or more images for the next turn.",
-                attachedTo: targetWindow
-            )
-            actions.attachImages(tabID, urls)
-        }
-    }
-
-    private func handleFileTagCommitted(_ suggestion: MentionSuggestion) {
-        guard let tabID = currentTabID else { return }
-        let attachmentDisplayName = AgentFileMentionText.attachmentDisplayName(for: suggestion)
-        actions.commitTaggedFile(tabID, suggestion, attachmentDisplayName)
-    }
-
-    private func removeImageAttachment(_ attachmentID: UUID) {
-        guard let tabID = currentTabID else { return }
-        actions.removeImage(tabID, attachmentID)
-    }
-
-    private func removeTaggedFileAttachment(_ attachmentID: UUID) {
-        guard let tabID = currentTabID else { return }
-        let attachment = props.attachments.taggedFileAttachments
-            .first(where: { $0.id == attachmentID })
-        actions.removeTaggedFile(tabID, attachmentID)
-        if let attachment {
-            setLocalInputText(
-                AgentFileMentionText.removingTaggedMention(
-                    displayName: attachment.displayName,
-                    relativePath: attachment.relativePath,
-                    from: localInputText
-                )
-            )
-        }
-    }
-
-    private func handleImageDrop(providers: [NSItemProvider]) -> Bool {
-        guard let tabID = currentTabID else {
-            return false
-        }
-        return imageInputAdapter.loadPreparedImages(from: providers) { prepared in
-            guard !prepared.isEmpty else { return }
-            Task { @MainActor in
-                attachPreparedImages(prepared, tabID: tabID)
-            }
-        }
-    }
-
-    private func handleImagePaste(pasteboard: NSPasteboard) -> Bool {
-        guard let tabID = currentTabID else {
-            return false
-        }
-        guard imageInputAdapter.shouldConsumePasteAsImageAttachment(from: pasteboard) else {
-            return false
-        }
-        let prepared = imageInputAdapter.preparedImages(from: pasteboard)
-        guard !prepared.isEmpty else {
-            return false
-        }
-        attachPreparedImages(prepared, tabID: tabID)
-        return true
-    }
-
-    private func attachPreparedImages(_ prepared: [AgentImageInputAdapter.PreparedImage], tabID: UUID) {
-        let urls = prepared.map(\.url)
-        actions.attachImages(tabID, urls)
-        imageInputAdapter.cleanupTemporaryFiles(prepared)
-    }
-
-    private func normalizedServerToggleKey(_ value: String) -> String {
-        value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    }
-
-    private func setLocalInputText(_ newValue: String, forceRevision: Bool = false) {
-        guard forceRevision || localInputText != newValue else {
-            isInputEmpty = newValue.isEmpty
-            return
-        }
-        submissionLatch.advanceInputRevision()
-        localInputText = newValue
-        isInputEmpty = newValue.isEmpty
-    }
-
-    private func loadDraftFromSession(for tabID: UUID) {
-        isSyncingDraftFromSession = true
-        setLocalInputText(actions.retrieveDraft(tabID), forceRevision: true)
-        DispatchQueue.main.async {
-            isSyncingDraftFromSession = false
-        }
-    }
-}
-
-struct AgentImageInputAdapter {
-    struct PreparedImage: Equatable {
+struct AgentAttachmentIntake {
+    struct Prepared: Equatable {
         let url: URL
         let isTemporary: Bool
     }
@@ -1658,28 +311,19 @@ struct AgentImageInputAdapter {
     private let temporaryRoot: URL
     private let preferredImageTypes: [UTType] = [.png, .jpeg, .heic, .heif, .gif, .bmp, .tiff]
 
-    private static let maxPlainTextCandidateCharacters = 50000
-    private static let maxPlainTextLineCount = 500
-    private static let markdownLinkTargetRegex = try! NSRegularExpression(pattern: #"\(([^)\r\n]+)\)"#)
-    private static let quotedPathRegex = try! NSRegularExpression(pattern: #"\"([^\"]+)\"|'([^']+)'|`([^`]+)`"#)
-    private static let fileURLTokenRegex = try! NSRegularExpression(pattern: #"file://[^\s<>()\[\]{}\"'`]+"#)
-    private static let absolutePathTokenRegex = try! NSRegularExpression(pattern: #"(?:^|[\s:=,])((?:~|/)[^\s<>()\[\]{}\"'`]+)"#)
-    private static let pathHintTokens = ["file://", "/", "~", ".png", ".jpg", ".jpeg", ".jfif", ".webp", ".avif", ".gif", ".bmp", ".tif", ".tiff", ".heic", ".heif", ".svg"]
-    private static let fallbackImageFileExtensions: Set<String> = [
-        "png", "jpg", "jpeg", "jfif", "jpe", "gif", "bmp", "webp", "avif", "heic", "heif", "tif", "tiff", "svg", "ico"
-    ]
-
     init(fileManager: FileManager = .default, temporaryRoot: URL? = nil) {
         self.fileManager = fileManager
         self.temporaryRoot = temporaryRoot
             ?? MCPFilesystemConstants.identity.temporaryRootURL(fileManager: fileManager)
-            .appendingPathComponent("AgentImageInput", isDirectory: true)
+            .appendingPathComponent("AgentAttachmentInput", isDirectory: true)
     }
 
-    func preparedImages(from pasteboard: NSPasteboard) -> [PreparedImage] {
-        let fileURLPrepared = preparedFileURLImages(from: pasteboard, includePlainTextReferences: true)
-        if !fileURLPrepared.isEmpty {
-            return fileURLPrepared
+    /// Files copied from Finder or any file URL on the pasteboard come first; raw image data, such as a
+    /// screenshot, is the fallback. Plain text is never read as a reference to a file.
+    func preparedAttachments(from pasteboard: NSPasteboard) -> [Prepared] {
+        let files = preparedFileURLs(from: pasteboard)
+        if !files.isEmpty {
+            return files
         }
 
         var prepared = preparedImageDataRepresentations(from: pasteboard)
@@ -1690,28 +334,38 @@ struct AgentImageInputAdapter {
         return deduplicated(prepared)
     }
 
-    func shouldConsumePasteAsImageAttachment(from pasteboard: NSPasteboard) -> Bool {
+    func shouldConsumePasteAsAttachment(from pasteboard: NSPasteboard) -> Bool {
+        if !AttachmentPasteboard.regularFileURLs(in: pasteboard).isEmpty {
+            return true
+        }
         if hasExplicitImagePasteboardType(in: pasteboard) {
             return true
         }
-        if shouldConsumeNSImageReadablePasteboard(pasteboard) {
-            return true
-        }
-        if !preparedFileURLImages(from: pasteboard, includePlainTextReferences: false).isEmpty {
-            return true
-        }
-        guard let plainString = pasteboard.string(forType: .string) else {
-            return false
-        }
-        guard !fileURLs(fromPlainText: plainString).isEmpty else {
-            return false
-        }
-        return shouldConsumePlainTextPaste(plainString)
+        return shouldConsumeNSImageReadablePasteboard(pasteboard)
     }
 
-    func loadPreparedImages(
+    /// Build the same per-item intake used by SwiftUI. A file representation wins only within
+    /// its own item; a separate raw-image item must not disappear beside file URL items.
+    func dropProviders(from pasteboard: NSPasteboard) -> [NSItemProvider] {
+        (pasteboard.pasteboardItems ?? []).compactMap { item in
+            if item.types.contains(.fileURL) {
+                let value: NSSecureCoding = if let data = item.data(forType: .fileURL) {
+                    data as NSData
+                } else {
+                    (item.string(forType: .fileURL) ?? "") as NSString
+                }
+                return NSItemProvider(item: value, typeIdentifier: UTType.fileURL.identifier)
+            }
+            guard let identifier = bestImageTypeIdentifier(from: item.types.map(\.rawValue)) else { return nil }
+            let data = item.data(forType: NSPasteboard.PasteboardType(identifier)) ?? Data()
+            let canonical = canonicalImageType(forIdentifier: identifier)?.identifier ?? identifier
+            return NSItemProvider(item: data as NSData, typeIdentifier: canonical)
+        }
+    }
+
+    func loadPreparedAttachments(
         from providers: [NSItemProvider],
-        completion: @escaping ([PreparedImage]) -> Void
+        completion: @escaping (_ prepared: [Prepared], _ failures: [AgentAttachmentFailure]) -> Void
     ) -> Bool {
         let candidates = providers.filter {
             $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
@@ -1721,38 +375,60 @@ struct AgentImageInputAdapter {
             return false
         }
 
-        let lockQueue = DispatchQueue(label: "AgentImageInputAdapter.lock")
+        let lockQueue = DispatchQueue(label: "AgentAttachmentIntake.lock")
         let group = DispatchGroup()
-        var prepared: [PreparedImage] = []
+        var prepared: [Prepared] = []
+        var failures: [AgentAttachmentFailure] = []
+
+        func fail(_ fileName: String, _ reason: String) {
+            lockQueue.sync {
+                failures.append(AgentAttachmentFailure(fileName: fileName, reason: reason))
+            }
+        }
+
+        func appendImageData(from provider: NSItemProvider, typeIdentifier: String) {
+            provider.loadDataRepresentation(forTypeIdentifier: typeIdentifier) { data, _ in
+                defer { group.leave() }
+                guard let data, !data.isEmpty,
+                      let fileURL = try? writeTemporaryImageData(data, typeIdentifier: typeIdentifier)
+                else {
+                    fail(provider.suggestedName ?? "image", "The dropped image could not be read.")
+                    return
+                }
+                lockQueue.sync {
+                    prepared.append(Prepared(url: fileURL, isTemporary: true))
+                }
+            }
+        }
 
         for provider in candidates {
             if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
                 group.enter()
                 provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                    if let fileURL = droppedFileURL(from: item), isImageFileURL(fileURL) {
+                    let fileURL = droppedFileURL(from: item)
+                    if let fileURL, AttachmentPasteboard.isRegularFile(fileURL) {
                         lockQueue.sync {
-                            prepared.append(PreparedImage(url: fileURL.standardizedFileURL, isTemporary: false))
+                            prepared.append(Prepared(url: fileURL.standardizedFileURL, isTemporary: false))
                         }
                         group.leave()
                         return
                     }
 
                     guard let imageTypeIdentifier = bestImageTypeIdentifier(from: provider.registeredTypeIdentifiers) else {
+                        if let fileURL {
+                            fail(
+                                fileURL.lastPathComponent,
+                                AttachmentPasteboard.isDirectory(fileURL)
+                                    ? AgentAttachmentStore.Error.sourceIsNotFile.localizedDescription
+                                    : "The item is not a regular file."
+                            )
+                        } else {
+                            fail(provider.suggestedName ?? "dropped item", "The dropped item could not be read.")
+                        }
                         group.leave()
                         return
                     }
-                    provider.loadDataRepresentation(forTypeIdentifier: imageTypeIdentifier) { data, _ in
-                        defer { group.leave() }
-                        guard let data, !data.isEmpty else { return }
-                        do {
-                            let fileURL = try writeTemporaryImageData(data, typeIdentifier: imageTypeIdentifier)
-                            lockQueue.sync {
-                                prepared.append(PreparedImage(url: fileURL, isTemporary: true))
-                            }
-                        } catch {
-                            return
-                        }
-                    }
+                    appendImageData(from: provider, typeIdentifier: imageTypeIdentifier)
                 }
                 continue
             }
@@ -1761,32 +437,22 @@ struct AgentImageInputAdapter {
                 continue
             }
             group.enter()
-            provider.loadDataRepresentation(forTypeIdentifier: imageTypeIdentifier) { data, _ in
-                defer { group.leave() }
-                guard let data, !data.isEmpty else { return }
-                do {
-                    let fileURL = try writeTemporaryImageData(data, typeIdentifier: imageTypeIdentifier)
-                    lockQueue.sync {
-                        prepared.append(PreparedImage(url: fileURL, isTemporary: true))
-                    }
-                } catch {
-                    return
-                }
-            }
+            appendImageData(from: provider, typeIdentifier: imageTypeIdentifier)
         }
 
         group.notify(queue: .main) {
             lockQueue.sync {
                 let deduplicatedPrepared = deduplicated(prepared)
+                let reportedFailures = failures
                 DispatchQueue.main.async {
-                    completion(deduplicatedPrepared)
+                    completion(deduplicatedPrepared, reportedFailures)
                 }
             }
         }
         return true
     }
 
-    func cleanupTemporaryFiles(_ prepared: [PreparedImage]) {
+    func cleanupTemporaryFiles(_ prepared: [Prepared]) {
         let temporaryPrefix = temporaryRoot.path + "/"
         for entry in prepared where entry.isTemporary {
             let standardized = entry.url.standardizedFileURL
@@ -1854,54 +520,46 @@ struct AgentImageInputAdapter {
         canonicalImageType(forIdentifier: type.rawValue)
     }
 
-    private func preparedImageDataRepresentations(from pasteboard: NSPasteboard) -> [PreparedImage] {
-        var prepared: [PreparedImage] = []
+    private func preparedImageDataRepresentations(from pasteboard: NSPasteboard) -> [Prepared] {
+        var prepared: [Prepared] = []
 
         for item in pasteboard.pasteboardItems ?? [] {
-            guard let representation = firstImageDataRepresentation(in: item) else { continue }
-            do {
-                let fileURL = try writeTemporaryImageData(
-                    representation.data,
-                    typeIdentifier: representation.typeIdentifier
-                )
-                prepared.append(PreparedImage(url: fileURL, isTemporary: true))
-            } catch {
-                continue
-            }
+            guard let representation = firstImageDataRepresentation(in: item),
+                  let fileURL = try? writeTemporaryImageData(
+                      representation.data,
+                      typeIdentifier: representation.typeIdentifier
+                  )
+            else { continue }
+            prepared.append(Prepared(url: fileURL, isTemporary: true))
         }
 
-        if prepared.isEmpty, let representation = firstImageDataRepresentation(in: pasteboard) {
-            do {
-                let fileURL = try writeTemporaryImageData(
-                    representation.data,
-                    typeIdentifier: representation.typeIdentifier
-                )
-                prepared.append(PreparedImage(url: fileURL, isTemporary: true))
-            } catch {
-                // Ignore fallback conversion errors.
-            }
+        if prepared.isEmpty,
+           let representation = firstImageDataRepresentation(in: pasteboard),
+           let fileURL = try? writeTemporaryImageData(
+               representation.data,
+               typeIdentifier: representation.typeIdentifier
+           )
+        {
+            prepared.append(Prepared(url: fileURL, isTemporary: true))
         }
 
         return prepared
     }
 
-    private func preparedNSImageObjects(from pasteboard: NSPasteboard) -> [PreparedImage] {
+    private func preparedNSImageObjects(from pasteboard: NSPasteboard) -> [Prepared] {
         guard let images = pasteboard.readObjects(forClasses: [NSImage.self], options: nil) as? [NSImage] else {
             return []
         }
 
-        var prepared: [PreparedImage] = []
+        var prepared: [Prepared] = []
         for image in images {
-            guard let representation = imageDataRepresentation(from: image) else { continue }
-            do {
-                let fileURL = try writeTemporaryImageData(
-                    representation.data,
-                    typeIdentifier: representation.typeIdentifier
-                )
-                prepared.append(PreparedImage(url: fileURL, isTemporary: true))
-            } catch {
-                continue
-            }
+            guard let representation = imageDataRepresentation(from: image),
+                  let fileURL = try? writeTemporaryImageData(
+                      representation.data,
+                      typeIdentifier: representation.typeIdentifier
+                  )
+            else { continue }
+            prepared.append(Prepared(url: fileURL, isTemporary: true))
         }
         return prepared
     }
@@ -1942,83 +600,18 @@ struct AgentImageInputAdapter {
         return (tiffData, UTType.tiff.identifier)
     }
 
-    private func preparedFileURLImages(
-        from pasteboard: NSPasteboard,
-        includePlainTextReferences: Bool
-    ) -> [PreparedImage] {
-        var urls = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL] ?? []
-
-        for item in pasteboard.pasteboardItems ?? [] {
-            if let fileURLString = item.string(forType: .fileURL),
-               let fileURL = URL(string: fileURLString),
-               fileURL.isFileURL
-            {
-                urls.append(fileURL)
-            } else if let fileURLData = item.data(forType: .fileURL),
-                      let fileURL = URL(dataRepresentation: fileURLData, relativeTo: nil),
-                      fileURL.isFileURL
-            {
-                urls.append(fileURL)
-            }
-
-            if includePlainTextReferences, let plainString = item.string(forType: .string) {
-                urls.append(contentsOf: fileURLs(fromPlainText: plainString))
-            }
-        }
-
-        if includePlainTextReferences, let plainString = pasteboard.string(forType: .string) {
-            urls.append(contentsOf: fileURLs(fromPlainText: plainString))
-        }
-
-        let prepared = urls
-            .map(\.standardizedFileURL)
-            .filter { $0.isFileURL && fileManager.fileExists(atPath: $0.path) && isImageFileURL($0) }
-            .map { PreparedImage(url: $0, isTemporary: false) }
-        return deduplicated(prepared)
-    }
-
-    private func fileURLs(fromPlainText text: String) -> [URL] {
-        let cappedText = text.count > Self.maxPlainTextCandidateCharacters
-            ? String(text.prefix(Self.maxPlainTextCandidateCharacters))
-            : text
-        var results: [URL] = []
-        var seenPaths: Set<String> = []
-        var processedLineCount = 0
-        cappedText.enumerateLines { line, stop in
-            if processedLineCount >= Self.maxPlainTextLineCount {
-                stop = true
-                return
-            }
-            processedLineCount += 1
-            guard lineLikelyContainsPathReference(line) else { return }
-            for candidate in fileReferenceCandidates(in: line) {
-                guard let fileURL = fileURLFromPlainText(candidate) else { continue }
-                let standardizedURL = fileURL.standardizedFileURL
-                let key = standardizedURL.path
-                guard !key.isEmpty else { continue }
-                guard !seenPaths.contains(key) else { continue }
-                seenPaths.insert(key)
-                results.append(standardizedURL)
-            }
-        }
-        return results
+    private func preparedFileURLs(from pasteboard: NSPasteboard) -> [Prepared] {
+        deduplicated(
+            AttachmentPasteboard.regularFileURLs(in: pasteboard).map { Prepared(url: $0, isTemporary: false) }
+        )
     }
 
     private func shouldConsumeNSImageReadablePasteboard(_ pasteboard: NSPasteboard) -> Bool {
         guard pasteboard.canReadObject(forClasses: [NSImage.self], options: nil) else {
             return false
         }
-        guard let plainString = pasteboard.string(forType: .string) else {
-            return true
-        }
-        let trimmed = plainString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            return true
-        }
-        guard !fileURLs(fromPlainText: plainString).isEmpty else {
-            return false
-        }
-        return shouldConsumePlainTextPaste(plainString)
+        let plainString = pasteboard.string(forType: .string) ?? ""
+        return plainString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func hasExplicitImagePasteboardType(in pasteboard: NSPasteboard) -> Bool {
@@ -2033,302 +626,6 @@ struct AgentImageInputAdapter {
             }
         }
         return false
-    }
-
-    private func shouldConsumePlainTextPaste(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-
-        let cappedText = trimmed.count > Self.maxPlainTextCandidateCharacters
-            ? String(trimmed.prefix(Self.maxPlainTextCandidateCharacters))
-            : trimmed
-        let lines = cappedText
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        guard !lines.isEmpty else { return false }
-        guard lines.count <= Self.maxPlainTextLineCount else { return false }
-        return lines.allSatisfy { lineLooksLikeStandaloneImageReference($0) }
-    }
-
-    private func lineLooksLikeStandaloneImageReference(_ line: String) -> Bool {
-        if fileURLFromPlainText(line) != nil {
-            return true
-        }
-        if let markdownTarget = firstMarkdownImageTarget(in: line),
-           fileURLFromPlainText(markdownTarget) != nil
-        {
-            return true
-        }
-        return false
-    }
-
-    private func firstMarkdownImageTarget(in line: String) -> String? {
-        markdownImageTargets(in: line, requireStandaloneLine: true).first
-    }
-
-    private func markdownImageTargets(in line: String, requireStandaloneLine: Bool = false) -> [String] {
-        let characters = Array(line)
-        guard !characters.isEmpty else { return [] }
-
-        var targets: [String] = []
-        var index = 0
-        while index < characters.count {
-            guard characters[index] == "!", index + 1 < characters.count, characters[index + 1] == "[" else {
-                index += 1
-                continue
-            }
-
-            let imageStart = index
-            guard let altEnd = findClosingBracket(in: characters, startingAt: index + 1) else {
-                index += 2
-                continue
-            }
-            guard altEnd + 1 < characters.count, characters[altEnd + 1] == "(" else {
-                index = altEnd + 1
-                continue
-            }
-
-            guard let parsed = parseMarkdownLinkTarget(in: characters, openingParenIndex: altEnd + 1) else {
-                index = altEnd + 2
-                continue
-            }
-
-            if requireStandaloneLine {
-                let prefix = String(characters[..<imageStart]).trimmingCharacters(in: .whitespacesAndNewlines)
-                let suffix = String(characters[(parsed.closingParenIndex + 1)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !prefix.isEmpty || !suffix.isEmpty {
-                    index = parsed.closingParenIndex + 1
-                    continue
-                }
-            }
-
-            targets.append(parsed.target)
-            index = parsed.closingParenIndex + 1
-        }
-
-        return targets
-    }
-
-    private func findClosingBracket(in characters: [Character], startingAt openingBracketIndex: Int) -> Int? {
-        guard openingBracketIndex < characters.count, characters[openingBracketIndex] == "[" else {
-            return nil
-        }
-        var index = openingBracketIndex + 1
-        var isEscaping = false
-        while index < characters.count {
-            let character = characters[index]
-            if isEscaping {
-                isEscaping = false
-                index += 1
-                continue
-            }
-            if character == "\\" {
-                isEscaping = true
-                index += 1
-                continue
-            }
-            if character == "]" {
-                return index
-            }
-            index += 1
-        }
-        return nil
-    }
-
-    private func parseMarkdownLinkTarget(
-        in characters: [Character],
-        openingParenIndex: Int
-    ) -> (target: String, closingParenIndex: Int)? {
-        guard openingParenIndex < characters.count, characters[openingParenIndex] == "(" else {
-            return nil
-        }
-        var depth = 1
-        var index = openingParenIndex + 1
-        var target = ""
-        var isEscaping = false
-        while index < characters.count {
-            let character = characters[index]
-            if isEscaping {
-                target.append(character)
-                isEscaping = false
-                index += 1
-                continue
-            }
-            if character == "\\" {
-                isEscaping = true
-                index += 1
-                continue
-            }
-            if character == "(" {
-                depth += 1
-                target.append(character)
-                index += 1
-                continue
-            }
-            if character == ")" {
-                depth -= 1
-                if depth == 0 {
-                    return (
-                        target.trimmingCharacters(in: .whitespacesAndNewlines),
-                        index
-                    )
-                }
-                target.append(character)
-                index += 1
-                continue
-            }
-            target.append(character)
-            index += 1
-        }
-        return nil
-    }
-
-    private func lineLikelyContainsPathReference(_ line: String) -> Bool {
-        let lower = line.lowercased()
-        for token in Self.pathHintTokens where lower.contains(token) {
-            return true
-        }
-        return false
-    }
-
-    private func fileReferenceCandidates(in line: String) -> [String] {
-        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return [] }
-
-        var candidates = [trimmed]
-        candidates.append(contentsOf: markdownImageTargets(in: line))
-        appendMatches(regex: Self.markdownLinkTargetRegex, in: line, captureGroup: 1, into: &candidates)
-        appendMatches(regex: Self.quotedPathRegex, in: line, captureGroup: 1, into: &candidates)
-        appendMatches(regex: Self.quotedPathRegex, in: line, captureGroup: 2, into: &candidates)
-        appendMatches(regex: Self.quotedPathRegex, in: line, captureGroup: 3, into: &candidates)
-        appendMatches(regex: Self.fileURLTokenRegex, in: line, into: &candidates)
-        appendMatches(regex: Self.absolutePathTokenRegex, in: line, captureGroup: 1, into: &candidates)
-        return candidates
-    }
-
-    private func appendMatches(
-        regex: NSRegularExpression,
-        in text: String,
-        captureGroup: Int? = nil,
-        into candidates: inout [String]
-    ) {
-        let nsText = text as NSString
-        let searchRange = NSRange(location: 0, length: nsText.length)
-        regex.enumerateMatches(in: text, options: [], range: searchRange) { match, _, _ in
-            guard let match else { return }
-            let range: NSRange
-            if let captureGroup {
-                guard match.numberOfRanges > captureGroup else { return }
-                range = match.range(at: captureGroup)
-            } else {
-                range = match.range
-            }
-            guard range.location != NSNotFound, range.length > 0 else { return }
-            candidates.append(nsText.substring(with: range))
-        }
-    }
-
-    private func fileURLFromPlainText(_ rawText: String) -> URL? {
-        let normalized = normalizedPlainTextCandidate(rawText)
-        guard !normalized.isEmpty else { return nil }
-        let unescaped = unescapePathEscapes(in: normalized)
-
-        if let fileURL = URL(string: unescaped), fileURL.isFileURL {
-            return fileURL
-        }
-
-        if unescaped.hasPrefix("file://") {
-            var pathPart = String(unescaped.dropFirst("file://".count))
-            if pathPart.hasPrefix("localhost/") {
-                pathPart = String(pathPart.dropFirst("localhost/".count))
-            }
-            if !pathPart.hasPrefix("/") {
-                pathPart = "/" + pathPart
-            }
-            let decodedPath = pathPart.removingPercentEncoding ?? pathPart
-            return URL(fileURLWithPath: decodedPath)
-        }
-
-        if unescaped.hasPrefix("file:/") {
-            let normalized = "file://" + String(unescaped.dropFirst("file:/".count))
-            if let fileURL = URL(string: normalized), fileURL.isFileURL {
-                return fileURL
-            }
-        }
-
-        guard unescaped.hasPrefix("/") || unescaped.hasPrefix("~") else { return nil }
-        let expandedPath = (unescaped as NSString).expandingTildeInPath
-        let decodedPath = expandedPath.removingPercentEncoding ?? expandedPath
-        return URL(fileURLWithPath: decodedPath)
-    }
-
-    private func normalizedPlainTextCandidate(_ rawText: String) -> String {
-        var value = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty else { return "" }
-
-        while let first = value.first, "<[({".contains(first) {
-            value.removeFirst()
-        }
-        while let last = value.last, ">)]},.;:!?".contains(last) {
-            value.removeLast()
-        }
-
-        if value.count > 1,
-           (value.hasPrefix("\"") && value.hasSuffix("\""))
-           || (value.hasPrefix("'") && value.hasSuffix("'"))
-           || (value.hasPrefix("`") && value.hasSuffix("`"))
-        {
-            value.removeFirst()
-            value.removeLast()
-        }
-
-        return value.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private func unescapePathEscapes(in value: String) -> String {
-        guard value.contains("\\") else { return value }
-        let escapable: Set<Character> = [" ", "(", ")", "[", "]", "{", "}", "!", "?", ",", ";", "\"", "'", "`"]
-        var output = ""
-        var index = value.startIndex
-        while index < value.endIndex {
-            let character = value[index]
-            if character == "\\" {
-                let nextIndex = value.index(after: index)
-                if nextIndex < value.endIndex {
-                    let next = value[nextIndex]
-                    if escapable.contains(next) {
-                        output.append(next)
-                    } else {
-                        output.append("\\")
-                        output.append(next)
-                    }
-                    index = value.index(after: nextIndex)
-                    continue
-                }
-            }
-            output.append(character)
-            index = value.index(after: index)
-        }
-        return output
-    }
-
-    private func isImageFileURL(_ url: URL) -> Bool {
-        if let type = try? url.resourceValues(forKeys: [.contentTypeKey]).contentType {
-            if type.conforms(to: .image) {
-                return true
-            }
-        }
-
-        let rawExtension = url.pathExtension.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !rawExtension.isEmpty else { return false }
-        let normalizedExtension = rawExtension.lowercased()
-        if let type = UTType(filenameExtension: normalizedExtension) {
-            if type.conforms(to: .image) {
-                return true
-            }
-        }
-        return Self.fallbackImageFileExtensions.contains(normalizedExtension)
     }
 
     private func droppedFileURL(from item: NSSecureCoding?) -> URL? {
@@ -2347,9 +644,9 @@ struct AgentImageInputAdapter {
         return nil
     }
 
-    private func deduplicated(_ prepared: [PreparedImage]) -> [PreparedImage] {
+    private func deduplicated(_ prepared: [Prepared]) -> [Prepared] {
         var seenPaths: Set<String> = []
-        var result: [PreparedImage] = []
+        var result: [Prepared] = []
         for entry in prepared {
             let path = entry.url.standardizedFileURL.path
             guard !seenPaths.contains(path) else { continue }

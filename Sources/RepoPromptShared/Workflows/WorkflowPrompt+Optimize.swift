@@ -9,7 +9,7 @@ extension RepoPromptWorkflowPrompts {
 	static let rpOptimize = rpOptimize(variant: .mcp)
 
 	/// Generate rp-optimize for a specific variant.
-	static func rpOptimize(variant: WorkflowPromptVariant, includeSessionCleanupGuidance: Bool = true) -> String {
+	static func rpOptimize(variant: WorkflowPromptVariant, housekeeping: Housekeeping = .init()) -> String {
 		let suffix: String
 		let title: String
 		switch variant {
@@ -26,12 +26,12 @@ extension RepoPromptWorkflowPrompts {
 
 Raw request: $ARGUMENTS
 
-\(variant.preamble)\(rpOptimizeCore(variant: variant, includeSessionCleanupGuidance: includeSessionCleanupGuidance))
+\(variant.preamble)\(rpOptimizeCore(variant: variant, housekeeping: housekeeping))
 """
 	}
 
 	/// Core optimize workflow content.
-	static func rpOptimizeCore(variant: WorkflowPromptVariant, includeSessionCleanupGuidance: Bool = true) -> String {
+	static func rpOptimizeCore(variant: WorkflowPromptVariant, housekeeping: Housekeeping = .init()) -> String {
 		let builderName = variant == .cli ? "`builder`" : "`context_builder`"
 		let chatTool = variant == .agent ? "`ask_oracle`" : (variant == .cli ? "`chat`" : "`oracle_send`")
 		let chatToolName = variant == .agent ? "ask_oracle" : (variant == .cli ? "chat" : "oracle_send")
@@ -117,7 +117,7 @@ Use `detach:true` so they run concurrently:
 // (Target & call graph, Prior perf work, Scope), each with detach:true.
 
 // Then wait on all of them at once
-{"tool":"agent_run","args":{"op":"wait","session_ids":["<id1>","<id2>","<id3>","<id4>","<id5>"],"timeout":180}}
+{"tool":"agent_run","args":{"op":"wait","session_ids":["<id1>","<id2>","<id3>","<id4>","<id5>"]}}
 ```
 """,
 	cli: """
@@ -126,11 +126,11 @@ Use `detach:true` so they run concurrently:
 rpce-cli -w <window_id> -e 'agent_run op=start model_id=explore session_name="Bottleneck candidates: <area>" message="Scout for performance bottlenecks around <translated target>. Look at the target AND surrounding context: callers, data dependencies, adjacent operations, shared infrastructure. Hunt for tight loops with per-iteration allocations, redundant computation, locking, expensive transformations, sync I/O on hot paths, O(n²), unbatched updates. Report 2–3 ranked candidates with file:line and one-sentence rationale per candidate. No fixes yet." detach=true'
 rpce-cli -w <window_id> -e 'agent_run op=start model_id=explore session_name="Conventions: AGENTS.md" message="Read AGENTS.md. Report how to run unit tests, benchmarks, debug harness, sanctioned measurement commands. Quote exact commands." detach=true'
 # Repeat the same shape for the remaining 3 explores in the table above (Target & call graph, Prior perf work, Scope), each with detach=true.
-rpce-cli -w <window_id> -e 'agent_run op=wait session_ids=["<id1>","<id2>","<id3>","<id4>","<id5>"] timeout=180'
+rpce-cli -w <window_id> -e 'agent_run op=wait session_ids=["<id1>","<id2>","<id3>","<id4>","<id5>"]'
 ```
 """))
 
-> ⚠️ **Detached agents may block on permission approvals.** Poll periodically or use `op=wait` so you can approve and keep them unblocked.
+> ⚠️ **Detached agents may block on permission approvals.** Use `op=wait` with the configured subagent wait when there is no useful independent work; it returns when approval is needed so you can keep them unblocked.
 
 If the bottleneck-candidates explore returns thin or generic results ("nothing obviously expensive"), that's a signal — either the area is genuinely well-tuned and the user's complaint is elsewhere, or the explore needed broader radius. Either way, **re-dispatch one targeted explore** with a wider radius (e.g., "look two call levels up") rather than reading the code yourself.
 
@@ -227,7 +227,7 @@ When the pair returns:
 - **Sanity-check variance.** If the variance band is large enough to swallow a 10–20% optimization, that's a problem. Steer the pair to take more samples or narrow the workload before continuing.
 - **Don't read the instrumentation diff yet.** If concerns surface in later phases, dispatch a narrow explore to summarize the diff for you.
 
-\(sharedSessionCleanupSection(variant: variant, heading: "### Housekeeping", includeSessionCleanupGuidance: includeSessionCleanupGuidance, includeStrayPlanExportCleanup: false))
+\(sharedSessionCleanupSection(variant: variant, heading: "### Housekeeping", housekeeping: housekeeping, includeStrayPlanExportCleanup: false))
 ---
 
 ## Phase 4: The Optimization Loop
@@ -345,10 +345,10 @@ Exit the loop when **any** of these fire:
 
 The loop is serial by design — attribution collapses when you run multiple changes at once. The one legitimate use of parallelism is **evaluating alternatives** for the same slot: dispatch two pair agents to try two different candidate optimizations on branches or temporary copies, pick the winner, discard the loser. This is advanced and rarely worth the coordination cost; don't reach for it unless the oracle explicitly suggests it.
 
-\(includeSessionCleanupGuidance ? """
+\(housekeeping.includesFileCleanup ? """
 ### Housekeeping (loop)
 
-Same session-cleanup hygiene as Phase 3. Also delete superseded plan exports each iteration so `prompt-exports/` reflects only live work:
+\(housekeeping.includesSessionCleanup ? "Same session-cleanup hygiene as Phase 3. Also delete" : "Delete") superseded plan exports each iteration so `prompt-exports/` reflects only live work:
 
 \(sharedStrayPlanExportCleanupHint(variant: variant))
 

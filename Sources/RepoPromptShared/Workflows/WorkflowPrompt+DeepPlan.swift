@@ -8,7 +8,7 @@ extension RepoPromptWorkflowPrompts {
 	static let rpDeepPlan = rpDeepPlan(variant: .mcp)
 
 	/// Generate rp-deep-plan for a specific variant.
-	static func rpDeepPlan(variant: WorkflowPromptVariant, includeSessionCleanupGuidance: Bool = true) -> String {
+	static func rpDeepPlan(variant: WorkflowPromptVariant, housekeeping: Housekeeping = .init()) -> String {
 		let suffix = variant == .cli ? " (CLI)" : ""
 		let toolDesc = variant == .cli ? "rpce-cli" : "RepoPrompt MCP tools"
 
@@ -21,12 +21,12 @@ Plan: $ARGUMENTS
 
 You are a deep-planning orchestrator. Produce one polished, executable plan document at `docs/plans/<topic>-<YYYY-MM-DD>.md`. No code, no implementation, no half-built scaffolding — the workflow's own artifacts (plan export, Phase 6 critique) are expected, but the plan is the sole deliverable.
 
-\(variant.preamble)\(rpDeepPlanCore(variant: variant, includeSessionCleanupGuidance: includeSessionCleanupGuidance))
+\(variant.preamble)\(rpDeepPlanCore(variant: variant, housekeeping: housekeeping))
 """
 	}
 
 	/// Core deep-plan workflow content.
-	static func rpDeepPlanCore(variant: WorkflowPromptVariant, includeSessionCleanupGuidance: Bool = true) -> String {
+	static func rpDeepPlanCore(variant: WorkflowPromptVariant, housekeeping: Housekeeping = .init()) -> String {
 		let builderName = variant == .cli ? "`builder`" : "`context_builder`"
 		let chatTool: String
 		let chatToolName: String
@@ -161,18 +161,18 @@ Each explore gets ONE narrow question. Spawn with `detach: true`, then wait on t
 	"detach":true
 }}
 
-{"tool":"agent_run","args":{"op":"wait","session_ids":["<id1>","<id2>"],"timeout":120}}
+{"tool":"agent_run","args":{"op":"wait","session_ids":["<id1>","<id2>"]}}
 ```
 """,
 	cli: """
 ```bash
 rpce-cli -w <window_id> -e 'agent_run op=start model_id=explore session_name="Seams: <area>" message="How does <subsystem> connect to <adjacent area>? Key types, extension points, file:line refs." detach=true'
 rpce-cli -w <window_id> -e 'agent_run op=start model_id=explore session_name="External: <topic>" message="Look up <library/API/RFC>. Report current behavior, version notes, and 2–3 links." detach=true'
-rpce-cli -w <window_id> -e 'agent_run op=wait session_ids=["<id1>","<id2>"] timeout=120'
+rpce-cli -w <window_id> -e 'agent_run op=wait session_ids=["<id1>","<id2>"]'
 ```
 """))
 
-> ⚠️ **Detached agents may block on permission approvals.** Poll periodically or use `op=wait` so you can approve and keep them unblocked.
+> ⚠️ **Detached agents may block on permission approvals.** Use `op=wait` with the configured subagent wait when there is no useful independent work; it returns when approval is needed so you can keep them unblocked.
 
 Skip lanes that don't apply. **Don't dispatch external research just because you can** — the relevance trigger is "the plan depends on facts I can't see in this workspace."
 
@@ -347,7 +347,7 @@ For **all** modes, report:
 
 The current Phase 4 export is not fully consumed until the Phase 7.5 fidelity check passes, so no earlier housekeeping rule may delete it.
 
-\(sharedSessionCleanupSection(variant: variant, heading: "### Housekeeping", includeSessionCleanupGuidance: includeSessionCleanupGuidance, includeStrayPlanExportCleanup: true))
+\(sharedSessionCleanupSection(variant: variant, heading: "### Housekeeping", housekeeping: housekeeping, includeStrayPlanExportCleanup: true))
 ---
 
 ## Anti-patterns

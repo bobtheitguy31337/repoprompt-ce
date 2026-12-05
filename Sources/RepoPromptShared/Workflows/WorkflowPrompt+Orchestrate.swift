@@ -7,7 +7,7 @@ extension RepoPromptWorkflowPrompts {
 	static let rpOrchestrate = rpOrchestrate(variant: .mcp)
 
 	/// Generate rp-orchestrate for a specific variant.
-	static func rpOrchestrate(variant: WorkflowPromptVariant, includeSessionCleanupGuidance: Bool = true) -> String {
+	static func rpOrchestrate(variant: WorkflowPromptVariant, housekeeping: Housekeeping = .init()) -> String {
 		let suffix: String
 		let title: String
 		switch variant {
@@ -24,15 +24,15 @@ extension RepoPromptWorkflowPrompts {
 
 Raw request: $ARGUMENTS
 
-\(variant.preamble)\(rpOrchestrateCore(variant: variant, includeSessionCleanupGuidance: includeSessionCleanupGuidance))
+\(variant.preamble)\(rpOrchestrateCore(variant: variant, housekeeping: housekeeping))
 """
 	}
 
 	/// Core orchestration workflow content.
-	static func rpOrchestrateCore(variant: WorkflowPromptVariant, includeSessionCleanupGuidance: Bool = true) -> String {
+	static func rpOrchestrateCore(variant: WorkflowPromptVariant, housekeeping: Housekeeping = .init()) -> String {
 		let builderName = variant == .cli ? "`builder`" : "`context_builder`"
 		let isAgent = variant == .agent
-		let cleanupQuickReferenceRow = includeSessionCleanupGuidance
+		let cleanupQuickReferenceRow = housekeeping.includesSessionCleanup
 			? "| Dismiss a completed session | `agent_manage op=cleanup_sessions session_ids=[\"...\"]` |\n"
 			: ""
 
@@ -105,7 +105,7 @@ Explore agents are cheap — spawn multiple in parallel for different areas, but
 
 Once you have a plan — whether generated via builder or provided by the user — you'll want sub-agents to see it. Use `export_response:true` to write any generated plan to a shareable file. This works on:
 - **`context_builder`** (with `response_type: "plan"`, `"question"`, or `"review"`) — exports the generated response
-- **\(isAgent ? "`ask_oracle`" : "`oracle_send`")** — exports any oracle response, including follow-ups to a context_builder chat
+- **\(isAgent ? "`ask_oracle`" : "`oracle_send`")** (when available) — exports any oracle response, including follow-ups to a context_builder chat
 
 For user-provided plan files, you already have a path — just reference it in dispatch briefs.
 
@@ -158,6 +158,22 @@ Take the plan (from \(builderName) or a user-provided plan file) and break it in
 ---
 
 ## Phase 3: Dispatch
+
+### Choose the control path before acting
+
+Child control and oversight are different authorities. `agent_run` children are the default path when oversight is unavailable. Target-bearing `agent_session_link` operations require the advertised tool and a current exact direct grant. Eligible overseer callers may bootstrap `create_lane` without an existing link when the advertised activation/full-access policy permits it; creation grants no authority over unrelated targets. Never use either path as a workaround for a denial from the other, infer transitive grants, or fall back to an implicit primary checkout.
+
+- **Managed top-level lane:** require the existing target's current exact `manage` grant in the newest inventory. Under your own user's instruction, use `agent_session_link op=steer` for initial assignments and resumes, even while idle. Idle `send` and a lane's first message also use managed task framing when exact current Manage authority is re-proved at dispatch; without it they remain bounded coordination. `create_lane` makes your own top-level lane without inherited grants; its optional `message` assigns the lane job without inheriting unrelated authority or approval. When execution-location setup is needed first, create without a message, verify the returned lane/grant and execution location, then `steer`. A lane is not an `agent_run` child.
+- **Execution-location change:** external rebinding of such a managed target requires it to be idle. A self-targeted request may schedule relocation after successful turn completion; it does not reroute the live turn, and Stop cancels that pending relocation. When external rebinding is needed and your user's scope authorizes stopping that exact managed target, inspect its current pending interaction first; never use Stop to bypass a prompt or decision gate. Stop with a fresh key, confirm the run settled and binding readiness (idle provider, no queued work or pending interaction), then use `manage_worktree` with the exact `session_id` to create/bind. Verify the durable binding, physical path, HEAD, full porcelain, and source routing before managed `steer` resumes work. Stop is not Unlink and does not delete the session. A busy or denied binding is not permission to migrate mid-run.
+- **Child alternative:** start your own child explicitly bound at creation with `agent_run op=start` plus `worktree`/`worktree_id`, or `worktree_create=true` and explicit repository/base/branch. Verify the returned binding before relying on its results. Start-only binding arguments do not belong on `steer`.
+- **Interrupted or failed creation:** inspect exact session/worktree/operation state before retrying. A durable worktree may exist despite a failed or interrupted reply. For child-start preparation failure, reconcile provider-not-started, allocated-child cleanup/no orphan, and retained worktree/binding state; reuse a surviving intended worktree rather than create duplicates. Retry only after a reconciled, retryable state change, with a bounded attempt; identical failure without change goes to the user.
+- **Read-only progress:** binding failure need not block separately authorized explicit-path immutable source or GitHub reads. Re-attest their exact checkout/HEAD and scope; do not bypass a denied mutation or use task-aware tools with untrusted routing.
+
+### Pending interactions and outcome gates
+
+Inspect the actual current `pending_interaction` via managed `poll`/`wait` (or your child's `agent_run` snapshot), not a preview. Use `respond` only for the exact current `interaction_id` and a respondable option under your user's instruction. Handle routine, scoped prompts promptly when authorized; manual-only, ambiguous, scope-expanding, destructive, or genuine user decisions belong to the user/root coordinator through an authorized reporting path. Refresh if the ID changes; never replay an approval or route around it with a message, Stop, or another agent.
+
+Status previews may be stale. Verify current child/ticket receipts and logs: queued, running, interrupted, canceled, or no-matching-tests is not a pass. Record the actual command exit and HEAD before/after a validation-only preflight; HEAD must be unchanged. Piping a preflight to `tail` can hide its failure: capture the producer's exit (or use `pipefail`), not the last pipeline command's success. Preserve explicit approval/conflict gates: when told not to approve on conflict, do not post approval while conflict remains; report it and obtain authorized resolution. Use only operations actually advertised for this caller; do not invent pin tools.
 
 ### Default: fresh agent per item
 
@@ -270,7 +286,7 @@ When questions arise during coordination, reason through them yourself. If you'r
 
 \(sharedParallelDispatchBlock(variant: variant, defaultRole: "pair"))
 
-\(sharedSessionCleanupSection(variant: variant, heading: "### Housekeeping", includeSessionCleanupGuidance: includeSessionCleanupGuidance, includeStrayPlanExportCleanup: true))
+\(sharedSessionCleanupSection(variant: variant, heading: "### Housekeeping", housekeeping: housekeeping, includeStrayPlanExportCleanup: true))
 ---
 
 ## Phase 4: Monitor and Verify
@@ -286,7 +302,7 @@ When questions arise during coordination, reason through them yourself. If you'r
 | Start a fresh agent | `agent_run op=start model_id=<role> session_name="..." message="..." detach=true/false` |
 | Steer an existing agent | `agent_run op=steer session_id="..." message="..." wait=true` |
 | Wait for an agent | `agent_run op=wait session_id="..."` |
-| Wait for first of multiple agents | `agent_run op=wait session_ids=["...", "..."] timeout=60` |
+| Wait for first of multiple agents | `agent_run op=wait session_ids=["...", "..."]` |
 | Poll without blocking | `agent_run op=poll session_id="..."` |
 | Poll multiple agents | `agent_run op=poll session_ids=["...", "..."]` |
 \(cleanupQuickReferenceRow)| Read plan/context | `read_file`, `get_file_tree`, `file_search` |
@@ -309,7 +325,7 @@ When questions arise during coordination, reason through them yourself. If you'r
 - 🚫 Writing detailed step-by-step instructions for dispatched agents — they can reason for themselves
 - 🚫 Dispatching parallel agents to overlapping files without warning them about each other
 - 🚫 Waiting idle for an agent when you could be dispatching the next independent item or preparing the next brief
-- 🚫 Forgetting to check on dispatched agents — they may block on permission approvals; poll periodically to keep them unblocked
+- 🚫 Forgetting to check on dispatched agents — they may block on permission approvals; use `op=wait` with the configured subagent wait when there is no useful independent work
 - 🚫 Creating 5 work items when the task is naturally 2 — decompose to the right granularity, not a target number
 - 🚫 Repeating project conventions from CLAUDE.md in dispatch briefs — the agents will read those themselves
 - 🚫 Forwarding user-to-orchestrator commentary (preferences, criticisms, meta-instructions about how you should operate) into a peer-agent brief — translate the actionable parts into the technical task and keep the rest between you and the user

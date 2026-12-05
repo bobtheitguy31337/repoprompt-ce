@@ -1,4 +1,8 @@
 import Foundation
+import RepoPromptAgentProviderContracts
+import RepoPromptAIContracts
+import RepoPromptSettingsCore
+import RepoPromptWorkspaceContext
 
 enum ContextBuilderRunOrigin: Equatable {
     case ui
@@ -51,150 +55,6 @@ enum ContextBuilderRunCancellationDisposition: Equatable {
     case terminal
 }
 
-enum ContextBuilderResponseDeliveryDrainOutcome: Equatable {
-    case drained
-    case peerEOFDetached
-    case detachedAfterResponseDeliveryDrained
-    case failed
-
-    var succeeded: Bool {
-        self != .failed
-    }
-
-    var transportAlreadyClosed: Bool {
-        self == .peerEOFDetached || self == .detachedAfterResponseDeliveryDrained
-    }
-}
-
-@MainActor
-enum ContextBuilderResponseDeliveryDrainResolver {
-    static func resolve(
-        initiallyDetached: Bool,
-        awaitDrain: @MainActor () async -> Bool,
-        isAuthoritativeDetached: @MainActor () -> Bool,
-        awaitTeardownPublication: @MainActor () async -> MCPServerViewModel.ContextBuilderTeardownPublicationOutcome
-    ) async -> ContextBuilderResponseDeliveryDrainOutcome {
-        if !initiallyDetached, await awaitDrain() { return .drained }
-
-        let publication = await awaitTeardownPublication()
-        guard publication.completedDiscoveryCanCommit,
-              isAuthoritativeDetached()
-        else { return .failed }
-        return publication == .peerEOFDetached
-            ? .peerEOFDetached
-            : .detachedAfterResponseDeliveryDrained
-    }
-}
-
-/// Coordinates successful child-connection finalization. Each tab-context snapshot must be
-/// positively committed before transport termination can trigger connection-backed cleanup.
-/// Termination completion is joined before connection/run mappings are removed.
-@MainActor
-enum ContextBuilderChildConnectionFinalizer {
-    typealias AwaitResponseDeliveryDrain = @MainActor (_ connectionID: UUID) async -> Bool
-    typealias RequestTermination = @MainActor (_ connectionID: UUID) -> Task<Void, Never>
-    typealias CommitContext = @MainActor (_ connectionID: UUID) async -> Bool
-    typealias BeforeTerminationRequest = @MainActor () async -> Void
-    typealias BeforeTerminationJoin = @MainActor () async -> Void
-    typealias CleanupMapping = @MainActor (_ connectionID: UUID) -> Void
-
-    static func finalize(
-        connectionIDs: [UUID],
-        awaitResponseDeliveryDrain: AwaitResponseDeliveryDrain,
-        commitContext: CommitContext,
-        beforeTerminationRequest: BeforeTerminationRequest,
-        requestTermination: RequestTermination,
-        beforeTerminationJoin: BeforeTerminationJoin,
-        cleanupMapping: CleanupMapping
-    ) async -> Bool {
-        for connectionID in connectionIDs {
-            guard await awaitResponseDeliveryDrain(connectionID) else { return false }
-            guard await commitContext(connectionID) else { return false }
-        }
-
-        await beforeTerminationRequest()
-        let terminationTasks = connectionIDs.map(requestTermination)
-        await beforeTerminationJoin()
-        for task in terminationTasks {
-            await task.value
-        }
-
-        for connectionID in connectionIDs {
-            cleanupMapping(connectionID)
-        }
-        return true
-    }
-}
-
-struct ContextBuilderResolvedRunAuthority {
-    let configuration: ContextBuilderMCPRunConfiguration
-    let agentKind: AgentProviderKind
-    let modelRaw: String
-}
-
-struct ContextBuilderRunBehavior: Equatable {
-    let tokenBudget: Int
-    let enhancementMode: PromptEnhancementMode
-    let questionTimeoutSeconds: TimeInterval
-    let allowClarifyingQuestions: Bool
-    let automaticFollowUp: ContextBuilderFollowUpType?
-
-    static func ui(
-        settings: ContextBuilderBehaviorSettings,
-        selectedFollowUp: ContextBuilderFollowUpType
-    ) -> ContextBuilderRunBehavior {
-        ContextBuilderRunBehavior(
-            tokenBudget: ContextBuilderBudgetResolver.resolveUIBudget(behaviorSettings: settings),
-            enhancementMode: settings.enhancementMode,
-            questionTimeoutSeconds: settings.questionTimeoutSeconds,
-            allowClarifyingQuestions: settings.allowUIClarifyingQuestions,
-            automaticFollowUp: settings.followUpAnalysisEnabled ? selectedFollowUp : nil
-        )
-    }
-
-    static func mcp(
-        settings: ContextBuilderBehaviorSettings,
-        wantsResponse: Bool,
-        targetIsActive: Bool
-    ) -> ContextBuilderRunBehavior {
-        ContextBuilderRunBehavior(
-            tokenBudget: ContextBuilderBudgetResolver.resolveMCPBudget(
-                wantsResponse: wantsResponse,
-                behaviorSettings: settings
-            ),
-            enhancementMode: settings.enhancementMode,
-            questionTimeoutSeconds: settings.questionTimeoutSeconds,
-            allowClarifyingQuestions: targetIsActive && settings.allowMCPClarifyingQuestions,
-            automaticFollowUp: nil
-        )
-    }
-}
-
-enum ContextBuilderRunError: LocalizedError {
-    case missingRunBehavior
-
-    var errorDescription: String? {
-        switch self {
-        case .missingRunBehavior:
-            "Context Builder run behavior was not captured at run start."
-        }
-    }
-}
-
-struct ContextBuilderMCPRunConfiguration {
-    let identity: WorkspaceSelectionIdentity
-    let nestedTabContext: MCPServerViewModel.TabContextSnapshot
-    let providerWorkspacePath: String
-    let runBehavior: ContextBuilderRunBehavior
-    let responseType: String?
-    let planningModelRaw: String?
-    let isSystemWorkspace: Bool
-
-    var effectiveTokenBudget: Int {
-        runBehavior.tokenBudget
-    }
-}
-
 @MainActor
 final class ContextBuilderRunRecord {
     enum ProviderActivity {
@@ -214,10 +74,16 @@ final class ContextBuilderRunRecord {
     let origin: ContextBuilderRunOrigin
     let agentKind: AgentProviderKind
     let modelRaw: String
+    let modelParameterSelections: [ACPModelParameterSelection]
     let progressReporter: ContextBuilderMCPProgressReporter?
     let activityReporter: ContextBuilderMCPActivityReporter?
     let workspaceContext: ContextBuilderWorkspaceContext?
     let mcpConfiguration: ContextBuilderMCPRunConfiguration?
+
+    var providerModelOverride: String? {
+        let raw = AgentModelCatalog.AgentSelectionSurface.contextBuilder.canonicalStandaloneModelRaw(modelRaw, for: agentKind)
+        return raw == AgentModel.defaultModel.rawValue ? nil : raw
+    }
 
     var output = ContextBuilderAssistantOutputAccumulator()
     var executionTask: Task<Void, Never>?
@@ -237,6 +103,7 @@ final class ContextBuilderRunRecord {
     private(set) var teardownFinishedAt: Date?
     private(set) var providerDisposalFinished = false
     private(set) var executionTaskFinished = false
+    private var teardownSettlementWaiters: [CheckedContinuation<Void, Never>] = []
     private var didBeginProviderStreamProgress = false
     private var didReportRoutingConfirmed = false
     private var didObserveProviderEventAfterRouting = false
@@ -250,6 +117,7 @@ final class ContextBuilderRunRecord {
         origin: ContextBuilderRunOrigin,
         agentKind: AgentProviderKind,
         modelRaw: String,
+        modelParameterSelections: [ACPModelParameterSelection] = [],
         workspaceContext: ContextBuilderWorkspaceContext? = nil,
         mcpConfiguration: ContextBuilderMCPRunConfiguration? = nil,
         continuation: CheckedContinuation<ContextBuilderAgentViewModel.MCPContextBuilderRunCompletion, Error>? = nil,
@@ -264,6 +132,7 @@ final class ContextBuilderRunRecord {
         self.origin = origin
         self.agentKind = agentKind
         self.modelRaw = modelRaw
+        self.modelParameterSelections = modelParameterSelections
         self.workspaceContext = workspaceContext
         self.mcpConfiguration = mcpConfiguration
         self.continuation = continuation
@@ -434,9 +303,23 @@ final class ContextBuilderRunRecord {
         finishTeardownIfReady()
     }
 
+    func awaitTeardownSettlement() async {
+        if teardownFinishedAt != nil { return }
+        await withCheckedContinuation { continuation in
+            if teardownFinishedAt != nil {
+                continuation.resume()
+            } else {
+                teardownSettlementWaiters.append(continuation)
+            }
+        }
+    }
+
     private func finishTeardownIfReady() {
         guard providerDisposalFinished, executionTaskFinished, teardownFinishedAt == nil else { return }
         teardownFinishedAt = Date()
+        let waiters = teardownSettlementWaiters
+        teardownSettlementWaiters.removeAll()
+        waiters.forEach { $0.resume() }
     }
 }
 
@@ -468,6 +351,10 @@ final class ContextBuilderRunRegistry {
 
     func records(tabID: UUID) -> [ContextBuilderRunRecord] {
         recordsByRunID.values.filter { $0.tabID == tabID }
+    }
+
+    func retainedRecordsSnapshot() -> [ContextBuilderRunRecord] {
+        Array(recordsByRunID.values)
     }
 
     func acceptsEvents(from record: ContextBuilderRunRecord, currentSession: ContextBuilderAgentViewModel.TabSession?) -> Bool {

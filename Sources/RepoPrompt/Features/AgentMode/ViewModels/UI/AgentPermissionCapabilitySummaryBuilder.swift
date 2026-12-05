@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import RepoPromptAIContracts
 
 /// Summary DTO consumed by Agent Permissions settings surfaces to render a capability
 /// row for each CLI provider.
@@ -181,11 +182,47 @@ struct AgentPermissionCapabilitySummaryBuilder {
                 providerID: providerID,
                 providerName: providerID.displayName,
                 isAvailable: isAvailable,
-                fileMutation: "Always-approve launch: \(level.launchesWithAlwaysApprove ? "on" : "off")",
+                fileMutation: level == .managedDefault
+                    ? "Always-approve launch: off; Grok's rules can still allow requests"
+                    : "Always-approve launch: on",
                 shell: "Handled by Grok Build CLI",
                 externalMCP: "Third-party MCP: managed by Grok Build",
                 search: "Managed by Grok Build CLI",
                 approvalModeDescription: level.launchesWithAlwaysApprove ? "Always-approve: on" : "Always-approve: off",
+                warnings: warnings
+            )
+        case .antigravity:
+            let level = antigravityPermissionLevel(profile: profile)
+            let warnings = level == .yolo
+                ? ["Antigravity Yolo mode runs available tools without approval prompts."]
+                : []
+            return AgentPermissionCapabilitySummary(
+                providerID: providerID,
+                providerName: providerID.displayName,
+                isAvailable: isAvailable,
+                fileMutation: "ACP mode: \(level.displayName)",
+                shell: "Handled by Antigravity ACP",
+                externalMCP: safeManaged
+                    ? "Third-party MCP: suppressed"
+                    : "Third-party MCP: managed by Antigravity ACP",
+                search: "Managed by Antigravity ACP",
+                approvalModeDescription: "ACP mode: \(level.displayName)",
+                warnings: warnings
+            )
+        case .devin:
+            let level = devinPermissionLevel(profile: profile)
+            let warnings = level.isWarning
+                ? ["Devin launches with `--permission-mode dangerous` — its tools run without approval prompts."]
+                : []
+            return AgentPermissionCapabilitySummary(
+                providerID: providerID,
+                providerName: providerID.displayName,
+                isAvailable: isAvailable,
+                fileMutation: "Permission mode: \(level.displayName)",
+                shell: "Handled by Devin CLI",
+                externalMCP: "Third-party MCP: managed by Devin CLI",
+                search: "Managed by Devin CLI",
+                approvalModeDescription: "Permission mode: \(level.displayName)",
                 warnings: warnings
             )
         }
@@ -210,6 +247,8 @@ struct AgentPermissionCapabilitySummaryBuilder {
         case .openCode: availability.openCodeAvailable
         case .cursor: availability.cursorAvailable
         case .grokBuild: availability.grokBuildAvailable
+        case .antigravity: availability.antigravityAvailable
+        case .devin: availability.devinAvailable
         }
     }
 
@@ -221,67 +260,35 @@ struct AgentPermissionCapabilitySummaryBuilder {
     }
 
     private func codexPermissionLevel(profile: AgentProviderPermissionProfile) -> CodexAgentToolPreferences.PermissionLevel {
-        switch profile {
-        case .userConfigured:
-            CodexAgentToolPreferences.permissionLevel(defaults: defaults, secureStore: securePermissions)
-        case .mcpSafeDefaults:
-            .autoReview
-        case let .providerOverride(.codex(level)):
-            level
-        case .providerOverride:
-            .defaultPermission
-        }
+        profile.codexPermissionLevel(loadUserConfigured: { CodexAgentToolPreferences.permissionLevel(defaults: defaults, secureStore: securePermissions) })
     }
 
     private func claudePermissionLevel(profile: AgentProviderPermissionProfile) -> ClaudeAgentToolPreferences.PermissionLevel {
-        switch profile {
-        case .userConfigured:
-            ClaudeAgentToolPreferences.permissionLevel(defaults: defaults, secureStore: securePermissions)
-        case .mcpSafeDefaults:
-            .requireApproval
-        case let .providerOverride(.claude(level)):
-            level
-        case .providerOverride:
-            .requireApproval
-        }
+        profile.claudePermissionLevel(loadUserConfigured: { ClaudeAgentToolPreferences.permissionLevel(defaults: defaults, secureStore: securePermissions) })
     }
 
     private func openCodePermissionLevel(profile: AgentProviderPermissionProfile) -> OpenCodeAgentToolPreferences.PermissionLevel {
-        switch profile {
-        case .userConfigured:
-            OpenCodeAgentToolPreferences.permissionLevel(defaults: defaults, secureStore: securePermissions)
-        case .mcpSafeDefaults:
-            .managedDefault
-        case let .providerOverride(.openCode(level)):
-            level
-        case .providerOverride:
-            .managedDefault
-        }
+        profile.openCodePermissionLevel(loadUserConfigured: { OpenCodeAgentToolPreferences.permissionLevel(defaults: defaults, secureStore: securePermissions) })
     }
 
     private func cursorPermissionLevel(profile: AgentProviderPermissionProfile) -> CursorAgentToolPreferences.PermissionLevel {
-        switch profile {
-        case .userConfigured:
-            CursorAgentToolPreferences.permissionLevel(defaults: defaults, secureStore: securePermissions)
-        case .mcpSafeDefaults:
-            .managedDefault
-        case let .providerOverride(.cursor(level)):
-            level
-        case .providerOverride:
-            .managedDefault
-        }
+        profile.cursorPermissionLevel(loadUserConfigured: { CursorAgentToolPreferences.permissionLevel(defaults: defaults, secureStore: securePermissions) })
     }
 
     private func grokBuildPermissionLevel(profile: AgentProviderPermissionProfile) -> GrokBuildAgentToolPreferences.PermissionLevel {
-        switch profile {
-        case .userConfigured:
-            GrokBuildAgentToolPreferences.permissionLevel(defaults: defaults, secureStore: securePermissions)
-        case .mcpSafeDefaults:
-            .managedDefault
-        case let .providerOverride(.grokBuild(level)):
-            level
-        case .providerOverride:
-            .managedDefault
-        }
+        profile.grokBuildPermissionLevel(loadUserConfigured: { GrokBuildAgentToolPreferences.permissionLevel(defaults: defaults, secureStore: securePermissions) })
+    }
+
+    private func devinPermissionLevel(profile: AgentProviderPermissionProfile) -> DevinAgentToolPreferences.PermissionLevel {
+        profile.devinPermissionLevel(
+            userConfigured: DevinAgentToolPreferences.permissionLevel(
+                defaults: defaults,
+                secureStore: securePermissions
+            )
+        )
+    }
+
+    private func antigravityPermissionLevel(profile: AgentProviderPermissionProfile) -> AntigravityAgentToolPreferences.PermissionLevel {
+        profile.antigravityPermissionLevel(loadUserConfigured: { AntigravityAgentToolPreferences.permissionLevel(defaults: defaults, secureStore: securePermissions) })
     }
 }

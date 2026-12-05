@@ -1,9 +1,18 @@
 import Foundation
 import RepoPromptAgentRuntimeCore
 import RepoPromptServiceProtocol
+import RepoPromptShared
+import RepoPromptWorkspaceRuntimeCore
 import XCTest
 
 final class ProtocolAndLifecycleTests: XCTestCase {
+    func testServerWorkflowCatalogUsesUpstreamPromptDefinitions() throws {
+        let workflows = try BuiltinWorkflowCatalog().workflows()
+        let upstream = RepoPromptWorkflowID.installOrder.filter { $0 != .reminder }
+        XCTAssertEqual(workflows.map(\.workflowID), upstream.map(\.commandName))
+        XCTAssertEqual(workflows.map(\.definition), upstream.map { RepoPromptWorkflowPrompts.render(id: $0, variant: .mcp) })
+    }
+
     func testCanonicalRequestSigningMatchesGoldenVector() throws {
         let key = Data("test-key".utf8)
         let timestamp = "2026-08-10T12:34:56.789Z"

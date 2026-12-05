@@ -294,14 +294,16 @@ final class ProjectSourceProvisioningTests: XCTestCase {
             lifecycle: lifecycle
         )
 
-        XCTAssertEqual(await waitForGitStatus(lifecycle), 23)
+        let exitStatus = await waitForGitStatus(lifecycle)
+        XCTAssertEqual(exitStatus, 23)
         let anchorPID = lifecycle.testSupervisorProcessID
         try await Task.sleep(for: .milliseconds(150))
         XCTAssertEqual(kill(anchorPID, 0), 0, "The anchor must outlive Git through final validation")
 
         XCTAssertTrue(lifecycle.releaseSupervisor())
         let commandsAfterRelease = lifecycle.testControlCommandsSent
-        XCTAssertTrue(await waitForSupervisorExit(lifecycle))
+        let supervisorExited = await waitForSupervisorExit(lifecycle)
+        XCTAssertTrue(supervisorExited)
         lifecycle.signal(SIGTERM)
         XCTAssertEqual(lifecycle.testControlCommandsSent, commandsAfterRelease, "No signal command may be sent after release")
         XCTAssertNotEqual(kill(anchorPID, 0), 0, "The released supervisor must be reaped")
@@ -322,7 +324,8 @@ final class ProjectSourceProvisioningTests: XCTestCase {
         )
         defer { lifecycle.signal(SIGKILL) }
 
-        XCTAssertEqual(await waitForGitStatus(lifecycle), 0)
+        let exitStatus = await waitForGitStatus(lifecycle)
+        XCTAssertEqual(exitStatus, 0)
         let anchorPID = lifecycle.testSupervisorProcessID
         guard kill(anchorPID, SIGSTOP) == 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
@@ -331,13 +334,14 @@ final class ProjectSourceProvisioningTests: XCTestCase {
         guard waitpid(anchorPID, &stoppedStatus, WUNTRACED) == anchorPID else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
-        XCTAssertTrue(WIFSTOPPED(stoppedStatus))
+        XCTAssertEqual(stoppedStatus & 0xFF, 0x7F)
         XCTAssertTrue(lifecycle.releaseSupervisor())
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(kill(anchorPID, 0), 0, "A stopped anchor cannot consume release yet")
 
         lifecycle.signal(SIGKILL)
-        XCTAssertTrue(await waitForSupervisorExit(lifecycle))
+        let supervisorExited = await waitForSupervisorExit(lifecycle)
+        XCTAssertTrue(supervisorExited)
         XCTAssertNotEqual(kill(anchorPID, 0), 0)
     }
 
@@ -374,7 +378,7 @@ final class ProjectSourceProvisioningTests: XCTestCase {
                 if readyPath.withCString({ access($0, F_OK) }) != 0
                     || kill(supervisorPID, SIGSTOP) != 0
                     || waitpid(supervisorPID, &stoppedStatus, WUNTRACED) != supervisorPID
-                    || !WIFSTOPPED(stoppedStatus)
+                    || stoppedStatus & 0xFF != 0x7F
                 {
                     supervisorPID = -1
                 }
@@ -483,12 +487,14 @@ final class ProjectSourceProvisioningTests: XCTestCase {
         close(inheritedDescriptor)
         inheritedDescriptor = -1
 
-        XCTAssertEqual(await waitForGitStatus(lifecycle), 0)
+        let exitStatus = await waitForGitStatus(lifecycle)
+        XCTAssertEqual(exitStatus, 0)
         XCTAssertFalse(FileManager.default.fileExists(
             atPath: fixture.directory.appendingPathComponent("inherited-fd.marker").path
         ))
         XCTAssertTrue(lifecycle.releaseSupervisor())
-        XCTAssertTrue(await waitForSupervisorExit(lifecycle))
+        let supervisorExited = await waitForSupervisorExit(lifecycle)
+        XCTAssertTrue(supervisorExited)
     }
 
     func testLinuxCloseRangeFallbackFailsClosedWhenProcFDOpenFails() async throws {
@@ -520,8 +526,10 @@ final class ProjectSourceProvisioningTests: XCTestCase {
         )
         defer { lifecycle.signal(SIGKILL) }
 
-        XCTAssertEqual(await waitForGitStatus(lifecycle), 127)
-        XCTAssertTrue(await waitForSupervisorExit(lifecycle))
+        let exitStatus = await waitForGitStatus(lifecycle)
+        XCTAssertEqual(exitStatus, 127)
+        let supervisorExited = await waitForSupervisorExit(lifecycle)
+        XCTAssertTrue(supervisorExited)
         XCTAssertFalse(FileManager.default.fileExists(
             atPath: fixture.directory.appendingPathComponent("exec.marker").path
         ))
@@ -543,15 +551,18 @@ final class ProjectSourceProvisioningTests: XCTestCase {
             lifecycle: lifecycle
         )
 
-        XCTAssertEqual(await waitForGitStatus(lifecycle), 7)
+        let exitStatus = await waitForGitStatus(lifecycle)
+        XCTAssertEqual(exitStatus, 7)
         let anchorPID = lifecycle.testSupervisorProcessID
         XCTAssertEqual(kill(anchorPID, 0), 0)
         lifecycle.signal(SIGTERM)
         try await fixture.waitForFile(named: "term.marker")
         XCTAssertEqual(kill(anchorPID, 0), 0, "TERM must run while the anchor still owns the group")
         lifecycle.signal(SIGKILL)
-        XCTAssertTrue(await waitForSupervisorExit(lifecycle))
-        XCTAssertTrue(await processIsGone(try fixture.processID(named: "child.pid")))
+        let supervisorExited = await waitForSupervisorExit(lifecycle)
+        XCTAssertTrue(supervisorExited)
+        let childIsGone = await processIsGone(try fixture.processID(named: "child.pid"))
+        XCTAssertTrue(childIsGone)
     }
 
     func testRealGitRunnerPostExitOutputFailureTerminatesDescendantProcessGroup() async throws {

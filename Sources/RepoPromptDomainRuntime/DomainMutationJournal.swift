@@ -1,7 +1,8 @@
 import Foundation
 import MCP
+import RepoPromptShared
 
-package enum DomainMutationJournalStatus: String, Codable, Sendable {
+package enum DomainMutationJournalStatus: String, Codable {
     case admitted
     case committing
     case applied
@@ -33,7 +34,7 @@ package enum DomainMutationJournalStatus: String, Codable, Sendable {
     }
 }
 
-package struct DomainMutationJournalRecord: Codable, Sendable {
+package struct DomainMutationJournalRecord: Codable {
     package let key: String
     package let operationID: String
     package let toolName: String
@@ -97,7 +98,7 @@ package struct DomainMutationJournalRecord: Codable, Sendable {
     }
 }
 
-package struct DomainMutationJournalDocument: Codable, Sendable {
+package struct DomainMutationJournalDocument: Codable {
     package static let schemaVersion = 1
 
     var version: Int
@@ -111,18 +112,18 @@ package struct DomainMutationJournalDocument: Codable, Sendable {
     }
 }
 
-package struct DomainMutationJournalTicket: Hashable, Sendable {
+package struct DomainMutationJournalTicket: Hashable {
     package let key: String
     package let fingerprint: String
     package let ownerInvocationID: UUID
 }
 
-package enum DomainMutationJournalBegin: Sendable {
+package enum DomainMutationJournalBegin {
     case execute(DomainMutationJournalTicket)
     case replay(Value)
 }
 
-package enum DomainMutationJournalError: Error, Equatable, LocalizedError, Sendable {
+package enum DomainMutationJournalError: Error, Equatable, LocalizedError {
     case corruptOrFutureJournal
     case operationIDCollision(String)
     case operationInProgress(String)
@@ -282,6 +283,17 @@ package actor DomainMutationJournal {
         }
     }
 
+    /// A backend may reserve its durable commit fence and then synchronously refuse authority
+    /// before any effect. Only that explicitly proven refusal can settle a committing ticket here.
+    package func finishRefusedBeforeEffects(_ ticket: DomainMutationJournalTicket) async throws {
+        try await transition(ticket, now: Date()) { record in
+            guard record.status == .admitted || record.status == .committing else {
+                throw DomainMutationJournalError.ownershipLost(record.operationID)
+            }
+            return record.updating(status: .failedBeforeCommit, now: Date())
+        }
+    }
+
     package func finishBeforeCommit(
         _ ticket: DomainMutationJournalTicket,
         cancelled: Bool,
@@ -421,7 +433,7 @@ package actor DomainMutationCommitState {
     }
 }
 
-package struct DomainMutationPhysicalRootMapping: Hashable, Sendable {
+package struct DomainMutationPhysicalRootMapping: Hashable {
     package let canonicalRoot: String
     package let physicalRoot: String
 
@@ -431,24 +443,28 @@ package struct DomainMutationPhysicalRootMapping: Hashable, Sendable {
     }
 }
 
-package struct DomainMutationCommitController: Sendable {
+package struct DomainMutationCommitController {
     private let admitOperation: @Sendable ([String], [DomainMutationPhysicalRootMapping]) async throws -> Void
     private let physicalGuardOperation: @Sendable () async throws -> DomainMutationPhysicalCommitGuard?
+    private let physicalCapabilityOperation: @Sendable () async throws -> DomainMutationPhysicalCapability?
     private let commitOperation: @Sendable () async throws -> Void
 
     package init(
         admitPhysicalTargets: @Sendable @escaping ([String], [DomainMutationPhysicalRootMapping]) async throws -> Void = { _, _ in },
         physicalMutationGuard: @Sendable @escaping () async throws -> DomainMutationPhysicalCommitGuard? = { nil },
+        physicalMutationCapability: @Sendable @escaping () async throws -> DomainMutationPhysicalCapability? = { nil },
         willCommit: @Sendable @escaping () async throws -> Void
     ) {
         admitOperation = admitPhysicalTargets
         physicalGuardOperation = physicalMutationGuard
+        physicalCapabilityOperation = physicalMutationCapability
         commitOperation = willCommit
     }
 
     package init(operation: @Sendable @escaping () async throws -> Void) {
         admitOperation = { _, _ in }
         physicalGuardOperation = { nil }
+        physicalCapabilityOperation = { nil }
         commitOperation = operation
     }
 
@@ -463,13 +479,35 @@ package struct DomainMutationCommitController: Sendable {
         try await physicalGuardOperation()
     }
 
+    package func physicalMutationCapability() async throws -> DomainMutationPhysicalCapability? {
+        try await physicalCapabilityOperation()
+    }
+
     package func willCommit() async throws {
         try await commitOperation()
     }
 }
 
+package struct DomainMutationRefusedBeforeEffects: LocalizedError {
+    package let underlying: Error
+    package let reply: (@Sendable () throws -> Value)?
+
+    package init(_ underlying: Error, reply: (@Sendable () throws -> Value)? = nil) {
+        self.underlying = underlying
+        self.reply = reply
+    }
+
+    package var errorDescription: String? {
+        underlying.localizedDescription
+    }
+}
+
 package enum MCPDomainMutationCommitContext {
-    @TaskLocal package static var controller: DomainMutationCommitController?
+    // Boxed: runtime-sized payloads must not use `@TaskLocal` directly (#1039).
+    package static let controllerTaskLocal = BoxedTaskLocal<DomainMutationCommitController?>(nil)
+    package static var controller: DomainMutationCommitController? {
+        controllerTaskLocal.get()
+    }
 
     package static func admitPhysicalTargets(
         _ paths: [String],
@@ -480,6 +518,10 @@ package enum MCPDomainMutationCommitContext {
 
     package static func physicalMutationGuard() async throws -> DomainMutationPhysicalCommitGuard? {
         try await controller?.physicalMutationGuard()
+    }
+
+    package static func physicalMutationCapability() async throws -> DomainMutationPhysicalCapability? {
+        try await controller?.physicalMutationCapability()
     }
 
     package static func willCommit() async throws {

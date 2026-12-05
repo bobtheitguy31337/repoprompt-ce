@@ -1,4 +1,26 @@
+import RepoPromptAIContracts
+import RepoPromptSettingsCore
 import SwiftUI
+
+extension AgentModelCatalog.TaskLabelKind {
+    var presentationIconName: String {
+        switch self {
+        case .explore: "magnifyingglass"
+        case .engineer: "hammer.fill"
+        case .pair: "person.2.fill"
+        case .design: "paintbrush.fill"
+        }
+    }
+
+    var presentationColor: Color {
+        switch self {
+        case .explore: .teal
+        case .engineer: .blue
+        case .pair: .purple
+        case .design: .orange
+        }
+    }
+}
 
 /// Popover for picking every sub-agent / role model choice in Agent Mode:
 ///
@@ -203,6 +225,36 @@ struct AgentModelsPopoverView: View {
     }
 
     private var contextBuilderPicker: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            contextBuilderModelTrigger
+            if let providerID = promptViewModel.contextBuilderAgent.acpProviderID {
+                // Captured target; `setContextBuilderModelParameter` re-checks it against live
+                // state (including the scope) before writing.
+                let expectedModelRaw = promptViewModel.contextBuilderAgentModelRaw
+                let expectedScope = editingScope
+                ACPModelParameterProbeView(
+                    modelRaw: expectedModelRaw,
+                    providerID: providerID,
+                    probeContext: .resolved(promptViewModel.activeWorkspaceRootPath),
+                    pinnedValueRaw: promptViewModel.contextBuilderThinkingParameterValueRaw
+                ) { configID, value in
+                    promptViewModel.setContextBuilderModelParameter(
+                        ACPModelParameterSelection.thinkingPin(
+                            configID: configID,
+                            valueRaw: value,
+                            providerID: providerID,
+                            modelRaw: expectedModelRaw
+                        ),
+                        expectedProviderID: providerID,
+                        expectedModelRaw: expectedModelRaw,
+                        expectedScope: expectedScope
+                    )
+                }
+            }
+        }
+    }
+
+    private var contextBuilderModelTrigger: some View {
         StableMenuButton(
             items: contextBuilderAgentModelMenuItems,
             triggerStyle: .plain
@@ -241,26 +293,21 @@ struct AgentModelsPopoverView: View {
         }
     }
 
-    private func contextBuilderAgentModelMenuItems() -> [StableMenuItem] {
+    /// Internal so behavioral tests can invoke the same menu actions as the popover.
+    func contextBuilderAgentModelMenuItems() -> [StableMenuItem] {
         var items = promptViewModel.availableAgentKinds.map { agent in
-            AgentModelStableMenuItems.agentSubmenu(
+            if agent == .cursor {
+                return StableMenuItem.submenu(agent.displayName, items: promptViewModel.cursorContextBuilderMenuItems(options: promptViewModel.contextBuilderModelOptions(for: agent)))
+            }
+            return AgentModelStableMenuItems.agentSubmenu(
                 agentKind: agent,
                 options: promptViewModel.contextBuilderModelOptions(for: agent),
                 selectedAgent: promptViewModel.contextBuilderAgent,
                 selectedModelRaw: promptViewModel.contextBuilderAgentModelRaw
             ) { selectedAgent, selectedOption in
-                let identity = currentOperationIdentity
                 promptViewModel.contextBuilderAgent = selectedAgent
                 promptViewModel.selectContextBuilderAgentModel(rawModel: selectedOption.rawValue)
                 promptViewModel.commitContextBuilderSettings()
-                DispatchQueue.main.async {
-                    guard let identity else { return }
-                    RecommendationApplyNotification.post(
-                        sourceWorkspaceID: identity.sourceWorkspaceID,
-                        agentModelsScope: identity.scope,
-                        includesPresetExposure: false
-                    )
-                }
             }
         }
         AgentProviderSettingsMenuAction.appendStableMenuItem(
@@ -333,9 +380,9 @@ struct AgentModelsPopoverView: View {
     ) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 8) {
-                Image(systemName: iconForRole(resolution.role))
+                Image(systemName: resolution.role.presentationIconName)
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 10, weight: .semibold))
-                    .foregroundColor(colorForRole(resolution.role))
+                    .foregroundColor(resolution.role.presentationColor)
                     .frame(width: fontPreset.scaledClamped(14, max: 20))
 
                 Text(resolution.roleLabel)
@@ -375,6 +422,44 @@ struct AgentModelsPopoverView: View {
                     )
                 }
                 .layoutPriority(1)
+
+                if let providerID = resolution.effective.agent.acpProviderID {
+                    // Capture the write target at render time; the closure re-checks it against
+                    // LIVE host state before writing, so a stale menu (e.g. a scope switch while
+                    // it was open) cannot write to the old scope or a changed model.
+                    let expectedScope = editingScope
+                    let expectedModelRaw = resolution.effective.modelRaw
+                    ACPModelParameterProbeView(
+                        modelRaw: expectedModelRaw,
+                        providerID: providerID,
+                        probeContext: .resolved(promptViewModel.activeWorkspaceRootPath),
+                        pinnedValueRaw: resolution.thinkingParameterValueRaw
+                    ) { configID, value in
+                        guard editingScope == expectedScope,
+                              let live = roleResolutions.first(where: { $0.role == resolution.role }),
+                              live.effective.agent.acpProviderID == providerID,
+                              ACPModelParameterIdentity.canonicalBaseModelRaw(
+                                  live.effective.modelRaw,
+                                  providerID: providerID
+                              ) == ACPModelParameterIdentity.canonicalBaseModelRaw(
+                                  expectedModelRaw,
+                                  providerID: providerID
+                              )
+                        else { return }
+                        MCPAgentRoleDefaultsService.setModelParameter(
+                            ACPModelParameterSelection.thinkingPin(
+                                configID: configID,
+                                valueRaw: value,
+                                providerID: providerID,
+                                modelRaw: live.effective.modelRaw
+                            ),
+                            for: live.role,
+                            displayed: live.effective,
+                            scope: editingScope
+                        )
+                        bumpRoleDefaults()
+                    }
+                }
             }
 
             roleDefaultPinState(for: resolution)
@@ -417,6 +502,8 @@ struct AgentModelsPopoverView: View {
     private func roleDefaultMenuItems(
         for resolution: MCPAgentRoleDefaultsService.RoleDefaultResolution
     ) -> [StableMenuItem] {
+        let expectedScope = editingScope
+        let pins = GlobalSettingsStore.shared.mcpAgentRoleModelParameters(scope: expectedScope)?[resolution.role.rawValue] ?? []
         var items = AgentModelCatalog.selectableAgents(availability: availability).map { agent in
             AgentModelStableMenuItems.agentSubmenu(
                 agentKind: agent,
@@ -425,8 +512,19 @@ struct AgentModelsPopoverView: View {
                 selectedModelRaw: resolution.effective.modelRaw,
                 includePlaceholderDefault: false,
                 flattenSingleCodexGroups: true,
-                groupOpenCode: false
+                cursorSelections: pins,
+                onSelectCursorParameter: { option, parameter in
+                    updateRoleModelParameters(resolution, modelRaw: option.rawValue, expectedScope: expectedScope) { existing in
+                        ACPModelParameterSelection.normalized(existing + [parameter])
+                    }
+                },
+                onClearCursorParameter: { option, identity in
+                    updateRoleModelParameters(resolution, modelRaw: option.rawValue, expectedScope: expectedScope) { existing in
+                        existing.filter { $0.identity != identity }
+                    }
+                }
             ) { selectedAgent, selectedOption in
+                guard editingScope == expectedScope else { return }
                 let selection = AgentModelCatalog.NormalizedAgentSelection(
                     agent: selectedAgent,
                     modelRaw: selectedOption.rawValue
@@ -453,6 +551,24 @@ struct AgentModelsPopoverView: View {
         return items
     }
 
+    private func updateRoleModelParameters(
+        _ resolution: MCPAgentRoleDefaultsService.RoleDefaultResolution,
+        modelRaw: String,
+        expectedScope: AgentModelsEditingScope,
+        transform: ([ACPModelParameterSelection]) -> [ACPModelParameterSelection]
+    ) {
+        let expected = resolution.effective
+        guard editingScope == expectedScope,
+              let live = roleResolutions.first(where: { $0.role == resolution.role }),
+              live.effective.agent == expected.agent, live.effective.modelRaw == expected.modelRaw else { return }
+        let existing = GlobalSettingsStore.shared.mcpAgentRoleModelParameters(scope: expectedScope)?[resolution.role.rawValue] ?? []
+        MCPAgentRoleDefaultsService.setModelParameter(
+            transform(existing), for: resolution.role,
+            displayed: .init(agent: .cursor, modelRaw: modelRaw), scope: expectedScope
+        )
+        bumpRoleDefaults()
+    }
+
     private func bumpRoleDefaults() {
         roleDefaultsRevision &+= 1
         DispatchQueue.main.async {
@@ -467,24 +583,6 @@ struct AgentModelsPopoverView: View {
                 object: nil,
                 userInfo: userInfo
             )
-        }
-    }
-
-    private func iconForRole(_ role: AgentModelCatalog.TaskLabelKind) -> String {
-        switch role {
-        case .explore: "magnifyingglass"
-        case .engineer: "hammer.fill"
-        case .pair: "person.2.fill"
-        case .design: "paintbrush.fill"
-        }
-    }
-
-    private func colorForRole(_ role: AgentModelCatalog.TaskLabelKind) -> Color {
-        switch role {
-        case .explore: .teal
-        case .engineer: .blue
-        case .pair: .purple
-        case .design: .orange
         }
     }
 

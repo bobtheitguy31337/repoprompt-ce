@@ -1,12 +1,30 @@
 import Foundation
 import MCP
+import RepoPromptACPProviders
+import RepoPromptAIContracts
+import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 
 @MainActor
 final class ACPIntegratedAgentModeRunner {
-    private enum TransientOperationResult {
+    let antigravityPermission: (AgentProviderPermissionProfile) -> AgentProviderRuntimePermissionBinding
+
+    enum PromptPhase { case setup, entered, providerDispatch }
+
+    enum TransientOperationResult {
         case completed
         case cancelled
+        /// Reused setup was interrupted before sending; retain the warm controller.
+        case cancelledBeforeSend
         case failed(errorText: String?)
+        /// A provider control command refused before anything reached the provider. It fails the run
+        /// like `.failed`, but the live controller it was addressed to is left in place: nothing about
+        /// that session changed, so tearing it down would only discard the target's warm session.
+        case refusedBeforeSend(errorText: String)
+        case unwrittenProviderSwitch(errorText: String)
+        /// The provider failed a dispatched turn but attests its session stayed open. The run fails,
+        /// and the warm controller is kept so the next user message reuses it; the turn is not resent.
+        case failedRetainingController(errorText: String?)
         case superseded
 
         var debugDescription: String {
@@ -15,43 +33,66 @@ final class ACPIntegratedAgentModeRunner {
                 "state=completed error=nil"
             case .cancelled:
                 "state=cancelled error=nil"
+            case .cancelledBeforeSend:
+                "state=cancelledBeforeSend error=nil"
             case let .failed(errorText):
                 "state=failed error=\(errorText ?? "nil")"
+            case let .refusedBeforeSend(errorText):
+                "state=refusedBeforeSend error=\(errorText)"
+            case let .unwrittenProviderSwitch(errorText):
+                "state=unwrittenProviderSwitch error=\(errorText)"
+            case let .failedRetainingController(errorText):
+                "state=failedRetainingController error=\(errorText ?? "nil")"
             case .superseded:
                 "state=superseded error=nil"
             }
         }
     }
 
-    private struct TransientExecutionClassification {
+    struct TransientExecutionClassification {
         let report: DomainAgentRunExecutionReport
         let errorText: String?
+        var retainsController = false
+        var attachmentDisposition: DomainAgentRunAttachmentTurnDisposition = .deleteFiles
+    }
+
+    /// Set when a provider control command's run ends without anything reaching the provider and
+    /// its controller is retained, so the deferred lease is cleaned up as after a completed turn
+    /// rather than signalling a routing failure for the run ID the retained controller keeps using.
+    private final class ProviderControlLeaseDisposition {
+        var controllerRetained = false
     }
 
     private struct ExplicitTerminalFailure: Error {
         let errorText: String?
     }
 
-    private let hooks: AgentModeRunService.Hooks
-    private let terminalCommitBarrier: AgentRunTerminalCommitBarrier
-    private let toolTrackingHooks: AgentToolTrackingHooks
-    private let providerFactory: AgentModeViewModel.ACPProviderFactory
-    private let controllerFactory: AgentModeViewModel.ACPControllerFactory
-    private var toolTrackingByTabID: [UUID: AgentToolTrackingController] = [:]
-    private var toolTrackingRunIDByTabID: [UUID: UUID] = [:]
-    private var acpProviderInvocationByTrackerInvocationIDByTabID: [UUID: [UUID: UUID]] = [:]
-    private var acpProviderPlaceholderInvocationIDsByTabID: [UUID: Set<UUID>] = [:]
+    /// A provider control command that completes in under this span with no transcript output is
+    /// treated as fire-and-forget: the provider may still be working in the background. The bound
+    /// exists to exclude a hypothetical in-turn compaction (real model work, many seconds), and is
+    /// deliberately forgiving of main-actor stalls — a missed note only loses the hint, never
+    /// misreports the outcome.
+    static let acpFireAndForgetCommandWindow: TimeInterval = 5
 
-    private func log(_ message: String, runID: UUID) {
+    /// How long a fire-and-forget ACP compaction is protected from a cancelling next prompt: the top
+    /// of the provider's observed ~60–90 s background span.
+    static let acpBackgroundCompactionSettleDuration: TimeInterval = 90
+
+    let hooks: AgentModeRunService.Hooks
+    let terminalCommitBarrier: AgentRunTerminalCommitBarrier
+    let toolTrackingHooks: AgentToolTrackingHooks
+    let toolTrackingState = ToolTrackingState()
+
+    func log(_ message: String, runID: UUID) {
         guard AgentRuntimeProviderService.enableDebugLogging else { return }
         print("[ACP-Runner] run=\(runID) \(message)")
     }
 
-    private func displayText(for error: Error) -> String {
+    func displayText(for error: Error) -> String {
         Self.displayText(for: error)
     }
 
-    private static func displayText(for error: Error) -> String {
+    static func displayText(for error: Error) -> String {
         if let providerError = error as? AIProviderError {
             switch providerError {
             case .missingOllamaURL:
@@ -92,10 +133,12 @@ final class ACPIntegratedAgentModeRunner {
         return String(describing: error)
     }
 
-    private static func executeTransientOperation(
+    static func executeTransientOperation(
         _ operation: () async throws -> TransientOperationResult
     ) async -> TransientExecutionClassification {
         var explicitFailureText: String??
+        var attachmentDisposition: DomainAgentRunAttachmentTurnDisposition = .deleteFiles
+        var retainsController = false
         let report = await DomainAgentRunExecutionCore.execute(
             failureText: { error in
                 if let failure = error as? ExplicitTerminalFailure {
@@ -109,7 +152,23 @@ final class ACPIntegratedAgentModeRunner {
                 return .completed(assistantText: nil)
             case .cancelled:
                 throw CancellationError()
+            case .cancelledBeforeSend:
+                retainsController = true
+                throw CancellationError()
             case let .failed(errorText):
+                explicitFailureText = .some(errorText)
+                throw ExplicitTerminalFailure(errorText: errorText)
+            case let .refusedBeforeSend(errorText):
+                retainsController = true
+                explicitFailureText = .some(errorText)
+                throw ExplicitTerminalFailure(errorText: errorText)
+            case let .failedRetainingController(errorText):
+                retainsController = true
+                explicitFailureText = .some(errorText)
+                throw ExplicitTerminalFailure(errorText: errorText)
+            case let .unwrittenProviderSwitch(errorText):
+                retainsController = true
+                attachmentDisposition = .keepFiles
                 explicitFailureText = .some(errorText)
                 throw ExplicitTerminalFailure(errorText: errorText)
             case .superseded:
@@ -124,243 +183,629 @@ final class ACPIntegratedAgentModeRunner {
         } else {
             nil
         }
-        return TransientExecutionClassification(report: report, errorText: errorText)
+        return TransientExecutionClassification(
+            report: report,
+            errorText: errorText,
+            retainsController: retainsController,
+            attachmentDisposition: attachmentDisposition
+        )
     }
 
     init(
         hooks: AgentModeRunService.Hooks,
         terminalCommitBarrier: AgentRunTerminalCommitBarrier,
         toolTrackingHooks: AgentToolTrackingHooks,
-        providerFactory: @escaping AgentModeViewModel.ACPProviderFactory,
-        controllerFactory: @escaping AgentModeViewModel.ACPControllerFactory
+        antigravityPermission: @escaping (AgentProviderPermissionProfile) -> AgentProviderRuntimePermissionBinding = { profile in
+            let level = profile.antigravityPermissionLevel(loadUserConfigured: { AntigravityAgentToolPreferences.permissionLevel() })
+            return .init(acpSessionModeID: level.rawValue, autoApproveAllACPToolPermissions: level == .yolo)
+        }
     ) {
+        self.antigravityPermission = antigravityPermission
         self.hooks = hooks
         self.terminalCommitBarrier = terminalCommitBarrier
         self.toolTrackingHooks = toolTrackingHooks
-        self.providerFactory = providerFactory
-        self.controllerFactory = controllerFactory
     }
 
-    func startRun(
+    enum ExistingControllerProbe {
+        case compatibility, reusability, replacementShutdown, controlCommand
+    }
+
+    enum StartupBoundary {
+        case taskEntry, toolTrackingCompleted, leaseAcquired, acquireFailureOutcome
+        case bootstrapStarting, bootstrapCompleted, resumeRecoveryStaged, configuration, routingReleased, prePromptFailure
+        case reusabilityProbed, deferredLeaseAcquired, controlPromptAdmission, controlPromptPrepared
+        case promptPrepared, promptStreamAcquired, providerInputPreparing, providerInputProved
+    }
+
+    #if DEBUG
+        var testAtStartupBoundary: ((StartupBoundary) -> Void)?
+        var testPromptConsumerCreated: (() -> Void)?
+        // Synchronous: tests invalidate ownership at a real post-await admission boundary.
+        var testAfterExistingControllerProbe: ((ExistingControllerProbe) -> Void)?
+    #endif
+
+    func prepareRun(
         tabID: UUID,
         session: AgentTabSession,
+        origin: AgentSessionRuntimeStore.Command,
+        providerLaunchInput: AgentProviderLaunchInput? = nil,
+        workspace: AgentRunWorkspaceInput,
         initialUserMessage: String,
         initialMessageForRun: String,
-        attachments: [AgentImageAttachment],
+        attachments: [AgentFileAttachment],
         runRequest: ACPRunRequest,
-        makeLease: @escaping (_ runID: UUID) -> MCPBootstrapLease
-    ) async {
-        let attachmentReservationID = hooks.attachments.reserveAttachmentsForTurn(attachments, session)
-
-        if initialMessageForRun != initialUserMessage,
-           !session.pendingNonCodexUserInputTokenQueue.isEmpty
-        {
-            session.pendingNonCodexUserInputTokenQueue[0] = hooks.usage.estimateRuntimeTokens(initialMessageForRun)
-        }
-        hooks.usage.startNonCodexTurnAccountingIfNeeded(session, initialMessageForRun)
+        startOutcome: AgentRunStartOutcomeRecorder? = nil,
+        providerControlCommand: AgentProviderControlCommand? = nil,
+        makeLease: @escaping (_ runID: UUID) -> MCPBootstrapLease,
+        stopFence: AgentRunStartStopFence? = nil,
+        localComposerCandidate: UUID? = nil,
+        initialUserItemID: UUID? = nil
+    ) async -> AgentRunResourceRequest? {
+        var candidateTransferred = false
+        defer { if !candidateTransferred, origin.writer.session === session, origin.writer.ownsPersistentClaim { session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained) } }
+        guard let receipt = AgentSessionRuntimeStore.WriterReceipt(origin),
+              origin.writer.session === session, origin.isCurrent
+        else { return nil }
+        guard session.operationAdmissionFailureMessage == nil else { return nil }
+        guard stopFence?.permitsStart(of: session) ?? true,
+              await providerLaunchInput?.validate(for: session) ?? true,
+              origin.isCurrent, providerLaunchInput?.isCurrent(for: session) != false,
+              session.operationAdmissionFailureMessage == nil,
+              stopFence?.permitsStart(of: session) ?? true else { return nil }
+        let attachmentReservationID = hooks.prepareNonCodexTurnInputs(
+            session: session, attachments: attachments,
+            initialUserMessage: initialUserMessage, initialMessageForRun: initialMessageForRun
+        )
         session.activeReasoningItemID = nil
         session.reasoningItemIDsByGroupID.removeAll()
         session.codexReasoningSegmentsByKey.removeAll()
 
+        guard stopFence?.permitsStart(of: session) ?? true else { return nil }
+        let binding = session.currentRestorationBindingToken
         let ownership = session.beginRunAttempt(source: "acp")
+        startOutcome?.recordNewAttempt(ownership)
+        session.acpWorkspaceAdmission = AgentACPWorkspaceAdmission(input: workspace, ownership: ownership, session: session)
         let runAttemptID = ownership.attemptID
         session.recordRunProgress(ownership: ownership, kind: .stageTransition, stage: .preparingRuntime)
         session.runState = .running
         hooks.presentation.setAgentRunActive(session, true)
         setRunningStatus(initialTransportStatusText(for: runRequest.agentKind), source: .transport, session: session, urgent: true)
 
+        let dedicatedNoteID = AgentSelfCompactParkedPrefix.preparedDedicatedNoteID(
+            initialMessageForRun, session: session
+        )
+        var handedToRunTask = false
+        defer {
+            if let dedicatedNoteID, !handedToRunTask, origin.writer.ownsPersistentClaim {
+                AgentSelfCompactParkedPrefix.reparkUnattemptedDedicatedNote(
+                    dedicatedNoteID, session: session
+                ) { hooks.persistence.scheduleSave(session) }
+            }
+        }
         let freshRunRequest = runRequest
+        let installAntigravityPermissionAuthority: (ACPAgentSessionController) -> Void = { controller in
+            guard runRequest.agentKind == .antigravity else { return }
+            let authority = origin.writer.scope.executableHost?.providerBindingService
+                .antigravityFullAccessAuthority(for: session.permissionProfile) ?? { false }
+            controller.updateAntigravityFullAccessAuthority(authority)
+        }
+        let admitExistingController: (ExistingControllerProbe, ACPAgentSessionController?) async -> Bool = { [self] probe, controller in
+            #if DEBUG
+                testAfterExistingControllerProbe?(probe)
+            #endif
+            let resourcesCurrent = await providerLaunchInput?.validate(for: session) ?? true
+            guard isStartupStillCurrent(session: session, runAttemptID: runAttemptID) else {
+                startOutcome?.recordStartFailure(message: nil)
+                return false
+            }
+            if resourcesCurrent, origin.isCurrent, providerLaunchInput?.isCurrent(for: session) != false,
+               session.acpController === controller { return true }
+            startOutcome?.recordStartFailure(message: nil)
+            // A lost claim cannot retire a controller or settle attachments now shared with a
+            // successor. The still-exclusive original claim can cancel this unsent attempt.
+            if origin.writer.ownsPersistentClaim, session.currentRestorationBindingToken == binding {
+                await cancelExistingControllerStartupBeforeSend(
+                    session: session, ownership: ownership, attachmentReservationID: attachmentReservationID
+                )
+            }
+            return false
+        }
+        // A provider control command acts only on the live session that advertised it. It never
+        // replaces, starts, or shuts down a controller, so it cannot fall through to a fresh one.
+        if let providerControlCommand {
+            await startProviderControlCommandRun(
+                tabID: tabID,
+                session: session,
+                ownership: ownership,
+                command: providerControlCommand,
+                runRequest: runRequest,
+                attachmentReservationID: attachmentReservationID,
+                admitExistingController: admitExistingController,
+                receipt: receipt, providerLaunchInput: providerLaunchInput,
+                makeLease: makeLease
+            )
+            return nil
+        }
+        if dedicatedNoteID != nil, session.acpController == nil {
+            await failProviderControlCommandBeforeSend(
+                session: session,
+                runAttemptID: runAttemptID,
+                attachmentReservationID: attachmentReservationID,
+                errorText: "The self-compaction note has no live ACP session, so it was not sent."
+            )
+            return nil
+        }
         if let existingController = session.acpController {
             let isCompatible = await existingController.isCompatibleWith(request: runRequest)
-            guard isStartupStillCurrent(session: session, runAttemptID: runAttemptID) else { return }
+            guard await admitExistingController(.compatibility, existingController) else { return nil }
             let hasReusableSession = isCompatible ? await existingController.hasReusableSession : false
-            guard isStartupStillCurrent(session: session, runAttemptID: runAttemptID) else { return }
+            guard await admitExistingController(.reusability, existingController) else { return nil }
+            if dedicatedNoteID != nil, !isCompatible || !hasReusableSession
+                || AgentModeProcessRunIdentity.existingProcessRunID(for: session) == nil
+            {
+                await failProviderControlCommandBeforeSend(
+                    session: session,
+                    runAttemptID: runAttemptID,
+                    attachmentReservationID: attachmentReservationID,
+                    errorText: "The self-compaction note could not reuse its live ACP session, so it was not sent."
+                )
+                return nil
+            }
             if isCompatible,
                hasReusableSession,
                let runID = AgentModeProcessRunIdentity.existingProcessRunID(for: session)
             {
-                guard isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID) else { return }
-                let deferredLease = runRequest.agentKind.requiresPrePromptAgentModeMCPRouting
-                    ? nil
-                    : makeLease(runID)
-                session.installRunAttemptTerminalResources(ownership: ownership) { [weak self] terminalState in
-                    let trackerTeardown = self?.prepareToolTrackingTeardown(for: session, matchingRunID: runID)
-                    return {
-                        await trackerTeardown?()
-                        switch terminalState {
-                        case .failed:
-                            await deferredLease?.failAndCleanup()
-                        case .cancelled:
-                            await deferredLease?.cancelAndCleanup()
-                        case .completed:
-                            await deferredLease?.cleanupDeferredRouting()
-                        default:
-                            break
-                        }
-                    }
-                }
-                session.agentTask = Task { [weak self, weak session] in
-                    guard let self, let session else { return }
-                    if let clientNameHint = runRequest.agentKind.mcpClientNameHint {
-                        await startToolTracking(for: session, runID: runID, clientNameHint: clientNameHint)
-                    }
-                    await withTaskCancellationHandler {
-                        await self.continueRun(
-                            tabID: tabID,
-                            session: session,
-                            runID: runID,
-                            runAttemptID: runAttemptID,
-                            initialMessageForRun: initialMessageForRun,
-                            attachments: attachments,
-                            controller: existingController,
-                            runRequest: runRequest,
-                            deferredLease: deferredLease,
-                            attachmentReservationID: attachmentReservationID
-                        )
-                    } onCancel: {}
-                }
-                return
+                guard isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID) else { return nil }
+                installAntigravityPermissionAuthority(existingController)
+                launchReusedSessionRun(
+                    tabID: tabID,
+                    session: session,
+                    ownership: ownership,
+                    runID: runID,
+                    initialMessageForRun: initialMessageForRun,
+                    dedicatedNoteID: dedicatedNoteID,
+                    attachments: attachments,
+                    controller: existingController,
+                    runRequest: runRequest,
+                    attachmentReservationID: attachmentReservationID,
+                    providerControlCommand: nil,
+                    receipt: receipt, providerLaunchInput: providerLaunchInput,
+                    makeLease: makeLease,
+                    startOutcome: startOutcome,
+                    localComposerCandidate: localComposerCandidate
+                )
+                candidateTransferred = true
+                handedToRunTask = true
+                if startOutcome?.recoverUnwrittenProviderSwitch != nil { startOutcome?.recordAccepted() }
+                return nil
             }
 
             session.acpController = nil
             AgentModeProcessRunIdentity.clearProcessRunID(for: session)
             await existingController.shutdown()
-            guard isStartupStillCurrent(session: session, runAttemptID: runAttemptID) else { return }
+            guard await admitExistingController(.replacementShutdown, nil) else { return nil }
+        }
+        guard origin.writer.ownsPersistentClaim else {
+            startOutcome?.recordStartFailure(message: nil)
+            return nil
         }
         let runID = AgentModeProcessRunIdentity.startFreshProcessRun(for: session)
         let lease = makeLease(runID)
-        guard isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID) else { return }
+        guard isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID) else { return nil }
 
-        let provider: any ACPAgentProvider
-        do {
-            guard let created = try await providerFactory(runRequest.agentKind, runRequest.modelString) else {
-                await failBeforeProviderSend(
-                    tabID: tabID,
-                    session: session,
-                    runID: runID,
-                    runAttemptID: runAttemptID,
-                    attachmentReservationID: attachmentReservationID,
-                    errorText: "No ACP provider is registered for \(runRequest.agentKind.displayName)."
+        let stillCurrent = { [self] in
+            origin.isCurrent && providerLaunchInput?.isCurrent(for: session) != false
+                && session.currentRestorationBindingToken == binding
+                && isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID)
+                && (stopFence?.permitsStart(of: session) ?? true)
+        }
+        // Construction owns this not-yet-acquired lease and any uninstalled controller. Losing
+        // the writer does not authorize terminal publication or attachment mutation on a new claim.
+        let abandon: (String?) async -> Void = { [self] errorText in
+            if origin.writer.ownsPersistentClaim, session.currentRestorationBindingToken == binding {
+                session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
+                await settleBeforeProviderSend(
+                    session: session, runID: runID, runAttemptID: runAttemptID,
+                    attachmentReservationID: attachmentReservationID, errorText: errorText
                 )
-                return
             }
-            provider = created
-        } catch {
-            await failBeforeProviderSend(
-                tabID: tabID,
-                session: session,
-                runID: runID,
-                runAttemptID: runAttemptID,
-                attachmentReservationID: attachmentReservationID,
-                errorText: "ACP provider construction failed: \(error.localizedDescription)"
-            )
-            return
+            startOutcome?.recordStartFailure(message: nil)
+            await lease.cancelAndCleanup()
         }
-        let support: ACPSupportResult
-        do {
-            support = try await provider.support(for: freshRunRequest)
-        } catch is CancellationError {
-            await cancelBeforeProviderSend(
-                session: session,
-                runID: runID,
-                runAttemptID: runAttemptID,
-                attachmentReservationID: attachmentReservationID
-            )
-            return
-        } catch {
-            await failBeforeProviderSend(
-                tabID: tabID,
-                session: session,
-                runID: runID,
-                runAttemptID: runAttemptID,
-                attachmentReservationID: attachmentReservationID,
-                errorText: "ACP support preflight failed: \(error.localizedDescription)"
-            )
-            return
-        }
-        guard isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID) else { return }
-        guard support == .supported else {
-            await failBeforeProviderSend(
-                tabID: tabID,
-                session: session,
-                runID: runID,
-                runAttemptID: runAttemptID,
-                attachmentReservationID: attachmentReservationID,
-                errorText: support.reason ?? "\(runRequest.agentKind.displayName) ACP is not available."
-            )
-            return
-        }
-        let controller: ACPAgentSessionController
-        do {
-            controller = try controllerFactory(provider, freshRunRequest)
-        } catch {
-            await failBeforeProviderSend(
-                tabID: tabID,
-                session: session,
-                runID: runID,
-                runAttemptID: runAttemptID,
-                attachmentReservationID: attachmentReservationID,
-                errorText: "ACP controller init failed: \(error.localizedDescription)"
-            )
-            return
-        }
+        let refuse: () async -> Void = { await abandon(nil) }
+        candidateTransferred = true
+        return .acpProvider(
+            agent: runRequest.agentKind,
+            model: runRequest.modelString,
+            preparation: AgentRunResourcePreparation(
+                isCurrent: stillCurrent,
+                refused: refuse,
+                receive: { [self, session] result in
+                    var candidateTransferred = false
+                    defer { if !candidateTransferred, origin.writer.session === session, origin.writer.ownsPersistentClaim { session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained) } }
+                    guard stillCurrent() else {
+                        await refuse()
+                        return nil
+                    }
+                    let provider: any ACPAgentProvider
+                    do {
+                        guard let created = try result.get() else {
+                            await abandon("No ACP provider is registered for \(runRequest.agentKind.displayName).")
+                            return nil
+                        }
+                        provider = created
+                    } catch {
+                        await abandon("ACP provider construction failed: \(error.localizedDescription)")
+                        return nil
+                    }
+                    let support: ACPSupportResult
+                    do {
+                        support = try await provider.support(for: freshRunRequest)
+                    } catch is CancellationError {
+                        await abandon(nil)
+                        return nil
+                    } catch {
+                        await abandon("ACP support preflight failed: \(error.localizedDescription)")
+                        return nil
+                    }
+                    guard stillCurrent() else {
+                        await refuse()
+                        return nil
+                    }
+                    guard support == .supported else {
+                        await abandon(support.reason ?? "\(runRequest.agentKind.displayName) ACP is not available.")
+                        return nil
+                    }
+                    candidateTransferred = true
+                    return .acpController(
+                        provider: provider,
+                        request: freshRunRequest,
+                        preparation: AgentRunResourcePreparation(
+                            isCurrent: stillCurrent,
+                            refused: refuse,
+                            receive: { [self, session] result in
+                                var candidateTransferred = false
+                                defer { if !candidateTransferred, origin.writer.session === session, origin.writer.ownsPersistentClaim { session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained) } }
+                                let controller: ACPAgentSessionController
+                                do {
+                                    controller = try result.get()
+                                } catch {
+                                    await abandon("ACP controller init failed: \(error.localizedDescription)")
+                                    return nil
+                                }
 
-        await controller.setExpectedMCPRunID(runID)
-        session.acpController = controller
-        let requiresPrePromptMCPRouting = runRequest.agentKind.requiresPrePromptAgentModeMCPRouting
+                                guard stillCurrent() else {
+                                    await controller.shutdown()
+                                    await refuse()
+                                    return nil
+                                }
+                                await controller.setExpectedMCPRunID(runID)
+                                guard stillCurrent() else {
+                                    await controller.shutdown()
+                                    await refuse()
+                                    return nil
+                                }
+                                installAntigravityPermissionAuthority(controller)
+                                session.acpController = controller
+                                let requiresPrePromptMCPRouting = runRequest.agentKind.requiresPrePromptAgentModeMCPRouting
+                                session.installRunAttemptTerminalResources(ownership: ownership) { [weak self] terminalState in
+                                    let trackerTeardown = self?.prepareToolTrackingTeardown(for: session, matchingRunID: runID)
+                                    return {
+                                        await trackerTeardown?()
+                                        switch terminalState {
+                                        case .failed:
+                                            if requiresPrePromptMCPRouting {
+                                                await lease.failAndRelease()
+                                            } else {
+                                                await lease.failAndCleanup()
+                                            }
+                                        case .cancelled:
+                                            await lease.cancelAndCleanup()
+                                        case .completed:
+                                            if !requiresPrePromptMCPRouting {
+                                                await lease.cleanupDeferredRouting()
+                                            }
+                                        default:
+                                            break
+                                        }
+                                    }
+                                }
+                                session.agentTask = makeTrackedRunTask(
+                                    session: session, runID: runID, runAttemptID: runAttemptID,
+                                    controller: controller, receipt: receipt, providerLaunchInput: providerLaunchInput, attachmentReservationID: attachmentReservationID,
+                                    retainsController: false,
+                                    clientNameHint: runRequest.agentKind.mcpClientNameHint, localComposerCandidate: localComposerCandidate
+                                ) { runner, session in
+                                    await runner.startFreshRun(
+                                        tabID: tabID,
+                                        session: session,
+                                        runID: runID,
+                                        runAttemptID: runAttemptID,
+                                        initialMessageForRun: initialMessageForRun,
+                                        attachments: attachments,
+                                        controller: controller,
+                                        runRequest: freshRunRequest,
+                                        lease: lease,
+                                        receipt: receipt, providerLaunchInput: providerLaunchInput,
+                                        attachmentReservationID: attachmentReservationID,
+                                        localComposerCandidate: localComposerCandidate,
+                                        initialUserItemID: initialUserItemID,
+                                        startOutcome: startOutcome
+                                    )
+                                }
+                                candidateTransferred = true
+                                startOutcome?.recordAccepted()
+                                return nil
+                            }
+                        )
+                    )
+                }
+            )
+        )
+    }
+
+    private func makeTrackedRunTask(
+        session: AgentTabSession,
+        runID: UUID,
+        runAttemptID: UUID,
+        controller: ACPAgentSessionController,
+        receipt: AgentSessionRuntimeStore.WriterReceipt,
+        providerLaunchInput: AgentProviderLaunchInput?,
+        attachmentReservationID: UUID?,
+        retainsController: Bool,
+        dedicatedNoteID: AgentSelfCompactionDispatchID? = nil,
+        clientNameHint: String?,
+        localComposerCandidate: UUID?,
+        operation: @escaping @MainActor (ACPIntegratedAgentModeRunner, AgentTabSession) async -> Void
+    ) -> Task<Void, Never> {
+        Task { [weak self, weak session] in
+            guard let session else { return }
+            defer {
+                if receipt.disposition(for: session) != .claimLost {
+                    session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
+                }
+            }
+            guard let self else { return }
+            guard await admitStartupTask(
+                .taskEntry, session: session, runID: runID, runAttemptID: runAttemptID,
+                controller: controller, receipt: receipt, providerLaunchInput: providerLaunchInput, attachmentReservationID: attachmentReservationID,
+                retainsController: retainsController, dedicatedNoteID: dedicatedNoteID
+            ) else { return }
+            if let clientNameHint {
+                await startToolTracking(for: session, runID: runID, clientNameHint: clientNameHint)
+            }
+            guard await admitStartupTask(
+                .toolTrackingCompleted, session: session, runID: runID, runAttemptID: runAttemptID,
+                controller: controller, receipt: receipt, providerLaunchInput: providerLaunchInput, attachmentReservationID: attachmentReservationID,
+                retainsController: retainsController, dedicatedNoteID: dedicatedNoteID
+            ) else { return }
+            await withTaskCancellationHandler {
+                await operation(self, session)
+            } onCancel: {}
+        }
+    }
+
+    /// Runs one turn on the session's existing, reusable controller.
+    private func launchReusedSessionRun(
+        tabID: UUID,
+        session: AgentTabSession,
+        ownership: AgentRunOwnership,
+        runID: UUID,
+        initialMessageForRun: String,
+        dedicatedNoteID: AgentSelfCompactionDispatchID?,
+        attachments: [AgentFileAttachment],
+        controller: ACPAgentSessionController,
+        runRequest: ACPRunRequest,
+        attachmentReservationID: UUID?,
+        providerControlCommand: AgentProviderControlCommand?,
+        receipt: AgentSessionRuntimeStore.WriterReceipt,
+        providerLaunchInput: AgentProviderLaunchInput?,
+        makeLease: @escaping (_ runID: UUID) -> MCPBootstrapLease,
+        startOutcome: AgentRunStartOutcomeRecorder? = nil,
+        localComposerCandidate: UUID? = nil
+    ) {
+        let runAttemptID = ownership.attemptID
+        let deferredLease = runRequest.agentKind.requiresPrePromptAgentModeMCPRouting
+            ? nil
+            : makeLease(runID)
+        let leaseDisposition = providerControlCommand == nil ? nil : ProviderControlLeaseDisposition()
         session.installRunAttemptTerminalResources(ownership: ownership) { [weak self] terminalState in
             let trackerTeardown = self?.prepareToolTrackingTeardown(for: session, matchingRunID: runID)
             return {
                 await trackerTeardown?()
                 switch terminalState {
+                case .failed where leaseDisposition?.controllerRetained == true:
+                    await deferredLease?.cleanupDeferredRouting()
                 case .failed:
-                    if requiresPrePromptMCPRouting {
-                        await lease.failAndRelease()
-                    } else {
-                        await lease.failAndCleanup()
-                    }
+                    await deferredLease?.failAndCleanup()
                 case .cancelled:
-                    await lease.cancelAndCleanup()
+                    await deferredLease?.cancelAndCleanup()
                 case .completed:
-                    if !requiresPrePromptMCPRouting {
-                        await lease.cleanupDeferredRouting()
-                    }
+                    await deferredLease?.cleanupDeferredRouting()
                 default:
                     break
                 }
             }
         }
-        session.agentTask = Task { [weak self, weak session] in
-            guard let self, let session else { return }
-            if let clientNameHint = runRequest.agentKind.mcpClientNameHint {
-                await startToolTracking(for: session, runID: runID, clientNameHint: clientNameHint)
-            }
-            await withTaskCancellationHandler {
-                await self.startFreshRun(
-                    tabID: tabID,
-                    session: session,
-                    runID: runID,
-                    runAttemptID: runAttemptID,
-                    initialMessageForRun: initialMessageForRun,
-                    attachments: attachments,
-                    controller: controller,
-                    runRequest: freshRunRequest,
-                    lease: lease,
-                    attachmentReservationID: attachmentReservationID
-                )
-            } onCancel: {}
+        session.agentTask = makeTrackedRunTask(
+            session: session, runID: runID, runAttemptID: runAttemptID,
+            controller: controller, receipt: receipt, providerLaunchInput: providerLaunchInput, attachmentReservationID: attachmentReservationID,
+            retainsController: true, dedicatedNoteID: dedicatedNoteID,
+            clientNameHint: runRequest.agentKind.mcpClientNameHint, localComposerCandidate: localComposerCandidate
+        ) { runner, session in
+            await runner.continueRun(
+                tabID: tabID,
+                session: session,
+                runID: runID,
+                runAttemptID: runAttemptID,
+                initialMessageForRun: initialMessageForRun,
+                dedicatedNoteID: dedicatedNoteID,
+                attachments: attachments,
+                controller: controller,
+                runRequest: runRequest,
+                deferredLease: deferredLease,
+                receipt: receipt, providerLaunchInput: providerLaunchInput,
+                attachmentReservationID: attachmentReservationID,
+                providerControlCommand: providerControlCommand,
+                leaseDisposition: leaseDisposition,
+                startOutcome: startOutcome,
+                localComposerCandidate: localComposerCandidate
+            )
         }
+    }
+
+    /// Starts a provider control command on the live controller that advertised it, or fails the run
+    /// without touching that controller. The command text is RepoPrompt's own (`/compact`).
+    private func startProviderControlCommandRun(
+        tabID: UUID,
+        session: AgentTabSession,
+        ownership: AgentRunOwnership,
+        command: AgentProviderControlCommand,
+        runRequest: ACPRunRequest,
+        attachmentReservationID: UUID?,
+        admitExistingController: (ExistingControllerProbe, ACPAgentSessionController?) async -> Bool,
+        receipt: AgentSessionRuntimeStore.WriterReceipt,
+        providerLaunchInput: AgentProviderLaunchInput?,
+        makeLease: @escaping (_ runID: UUID) -> MCPBootstrapLease
+    ) async {
+        let runAttemptID = ownership.attemptID
+        let displayName = runRequest.agentKind.displayName
+        // A control command never carries the staged handoff, on any path: it stays for the next
+        // ordinary turn.
+        hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
+        guard let controller = session.acpController else {
+            await failProviderControlCommandBeforeSend(
+                session: session,
+                runAttemptID: runAttemptID,
+                attachmentReservationID: attachmentReservationID,
+                errorText: "\(displayName) has no live ACP session, so the requested command was not run."
+            )
+            return
+        }
+        let isCompatible = await controller.isCompatibleWith(request: runRequest)
+        guard await admitExistingController(.compatibility, controller) else { return }
+        let hasReusableSession = await controller.hasReusableSession
+        let isRetired = hasReusableSession ? false : await controller.isRetired
+        guard await admitExistingController(.controlCommand, controller) else { return }
+        guard hasReusableSession else {
+            // A controller that can never run another turn is retired as after any failed turn; one
+            // that is merely busy is left alone.
+            await failProviderControlCommandBeforeSend(
+                session: session,
+                runAttemptID: runAttemptID,
+                attachmentReservationID: attachmentReservationID,
+                errorText: isRetired
+                    ? "\(displayName) ACP session is no longer reusable, so the requested command was not run."
+                    : "\(displayName) ACP session was busy, so the requested command was not run.",
+                retiring: isRetired ? controller : nil
+            )
+            return
+        }
+        guard isCompatible,
+              session.acpController === controller,
+              let runID = AgentModeProcessRunIdentity.existingProcessRunID(for: session)
+        else {
+            await failProviderControlCommandBeforeSend(
+                session: session,
+                runAttemptID: runAttemptID,
+                attachmentReservationID: attachmentReservationID,
+                errorText: "\(displayName) could not reuse the live ACP session the requested command was for, so it was not run."
+            )
+            return
+        }
+        // Bind before handing the run to a task. Preparation can refuse before the command's
+        // physical send seam; its terminal publication must still identify and settle this attempt.
+        if let dispatchID = command.selfCompactDispatchID, dispatchID.stage == .compact {
+            guard session.selfCompactDispatchIsCurrent?() != false,
+                  session.selfCompactNativeCompletion?.bindCompact(
+                      dispatchID, runID: runID, runAttemptID: runAttemptID
+                  ) == true
+            else {
+                await failProviderControlCommandBeforeSend(
+                    session: session, runAttemptID: runAttemptID,
+                    attachmentReservationID: attachmentReservationID,
+                    errorText: "\(displayName) did not run the requested command because self-compaction was no longer admissible."
+                )
+                return
+            }
+        }
+        launchReusedSessionRun(
+            tabID: tabID,
+            session: session,
+            ownership: ownership,
+            runID: runID,
+            initialMessageForRun: command.providerText,
+            dedicatedNoteID: nil,
+            attachments: [],
+            controller: controller,
+            runRequest: runRequest,
+            attachmentReservationID: attachmentReservationID,
+            providerControlCommand: command,
+            receipt: receipt, providerLaunchInput: providerLaunchInput,
+            makeLease: makeLease
+        )
+    }
+
+    /// Fails a provider control command's run before any provider work. The session's controller and
+    /// process-run identity stay exactly as they were, unless `retiring` names a controller that can
+    /// no longer run turns, which is detached and shut down as after any failed turn.
+    private func failProviderControlCommandBeforeSend(
+        session: AgentTabSession,
+        runAttemptID: UUID,
+        attachmentReservationID: UUID?,
+        errorText: String,
+        retiring deadController: ACPAgentSessionController? = nil
+    ) async {
+        guard isStartupStillCurrent(session: session, runAttemptID: runAttemptID),
+              let ownership = session.activeRunOwnership,
+              ownership.attemptID == runAttemptID
+        else { return }
+        await terminalCommitBarrier.commit(.init(
+            binding: hooks.bindTerminalSession(session),
+            ownership: ownership,
+            expectedRunID: session.runID,
+            terminalState: .failed,
+            source: "acp.providerControlRefused",
+            errorText: errorText,
+            attachmentReservationID: attachmentReservationID,
+            attachmentDisposition: .deleteFiles,
+            finalizeNonCodexUsage: true,
+            supportsFollowUp: false,
+            notifyTurnComplete: false,
+            prepareProviderState: {
+                guard let deadController else { return nil }
+                // Only the session's own controller and run identity are retired; a controller that
+                // replaced it meanwhile keeps both.
+                if session.acpController === deadController {
+                    session.acpController = nil
+                    AgentModeProcessRunIdentity.clearProcessRunID(for: session)
+                }
+                return { await deadController.shutdown() }
+            }
+        ))
     }
 
     func submitActivePrompt(
         session: AgentTabSession,
         messageForRun: String,
-        attachments: [AgentImageAttachment],
+        attachments: [AgentFileAttachment],
         runRequest: ACPRunRequest,
         targetRunID: UUID?,
         targetRunAttemptID: UUID?,
-        targetController: ACPAgentSessionController
+        targetController: ACPAgentSessionController,
+        writeReceipt: ACPAgentSessionController.PromptWriteReceipt? = nil,
+        inputResourcesAreCurrent validateCurrentInput: @escaping @MainActor () -> Bool = { true },
+        validateInputResources: (@MainActor () async -> Bool)? = nil
     ) async -> Bool {
+        let inputResourcesAreCurrent: @MainActor () -> Bool = { [self] in
+            guard validateCurrentInput() else { return false }
+            guard runRequest.agentKind == .antigravity, let mode = runRequest.sessionModeID else { return true }
+            let current = antigravityPermission(session.permissionProfile)
+            return current.acpSessionModeID == mode
+                && current.autoApproveAllACPToolPermissions == runRequest.autoApproveAllToolPermissions
+        }
+        guard inputResourcesAreCurrent() else { return false }
+        guard session.operationAdmissionFailureMessage == nil else { return false }
         guard runRequest.agentKind == session.selectedAgent,
               runRequest.agentKind.acpProviderID != nil,
               session.runState == .running,
@@ -375,11 +820,11 @@ final class ACPIntegratedAgentModeRunner {
             log("active prompt preflight rejected selected=\(session.selectedAgent.rawValue) request=\(runRequest.agentKind.rawValue) state=\(session.runState.rawValue) runID=\(String(describing: session.runID)) targetRunID=\(String(describing: targetRunID)) attempt=\(String(describing: session.activeRunAttemptID)) targetAttempt=\(String(describing: targetRunAttemptID)) hasController=\(session.acpController != nil) controllerMatches=\(session.acpController === targetController)", runID: diagnosticRunID)
             return false
         }
-        guard await controller.isCompatibleWith(request: runRequest) else {
+        guard await controller.isCompatibleWith(request: runRequest, forActiveSteering: true) else {
             log("active prompt preflight rejected incompatible ACP request model=\(runRequest.modelString ?? "default") workspace=\(runRequest.workspacePath ?? "nil")", runID: runID)
             return false
         }
-        guard session.runState == .running,
+        guard inputResourcesAreCurrent(), session.runState == .running,
               session.runID == runID,
               session.activeRunAttemptID == runAttemptID,
               session.acpController === controller
@@ -393,19 +838,22 @@ final class ACPIntegratedAgentModeRunner {
         // locks provider selection while a run is active, and reapplying Cursor/OpenCode
         // dynamic model aliases (notably Cursor `auto`) can fail before session/cancel.
 
-        setRunningStatus("Interrupting…", source: .transport, session: session, urgent: true)
-        log("active steering interrupt begin attempt=\(runAttemptID)", runID: runID)
-        do {
-            try await controller.interruptActivePromptForSteering()
-            log("active steering interrupt settled attempt=\(runAttemptID)", runID: runID)
-        } catch {
-            let normalized = await controller.normalizeError(error)
-            let normalizedText = displayText(for: normalized)
-            log("active steering interrupt failed attempt=\(runAttemptID) raw=\(String(describing: error)) normalized=\(normalizedText)", runID: runID)
-            return false
+        let steersWithoutCancel = controller.steersWithoutCancellingPrompt
+        if !steersWithoutCancel {
+            setRunningStatus("Interrupting…", source: .transport, session: session, urgent: true)
+            log("active steering interrupt begin attempt=\(runAttemptID)", runID: runID)
+            do {
+                try await controller.interruptActivePromptForSteering()
+                log("active steering interrupt settled attempt=\(runAttemptID)", runID: runID)
+            } catch {
+                let normalized = await controller.normalizeError(error)
+                let normalizedText = displayText(for: normalized)
+                log("active steering interrupt failed attempt=\(runAttemptID) raw=\(String(describing: error)) normalized=\(normalizedText)", runID: runID)
+                return false
+            }
         }
 
-        guard session.runState == .running,
+        guard inputResourcesAreCurrent(), session.runState == .running,
               session.runID == runID,
               session.activeRunAttemptID == runAttemptID,
               session.acpController === controller
@@ -414,16 +862,97 @@ final class ACPIntegratedAgentModeRunner {
             return false
         }
 
-        let agentMessage = hooks.providerInput.buildHeadlessAgentMessage(
-            session,
-            messageForRun,
-            runID,
-            attachments
-        )
+        var carry = AgentSelfCompactParkedPrefix.prepare(messageForRun, session: session) {
+            hooks.persistence.scheduleSave(session)
+        }
+        if let dispatchID = carry.dispatchID,
+           !session.selfCompactNoteDispatchIsCurrent(dispatchID)
+        {
+            if carry.exactNote { return false }
+            carry = .init(text: messageForRun, dispatchID: nil)
+        }
+        let agentMessage = carry.exactNote
+            ? AgentMessage(systemPrompt: "", userMessage: carry.text, resumeSessionID: session.providerSessionID)
+            : hooks.providerInput.buildHeadlessAgentMessage(
+                session,
+                carry.text,
+                runID,
+                attachments
+            )
+        // Active ACP steering is its own logical dispatch. A false return proves only that
+        // completion was not observed. The caller must consult its write receipt before
+        // requeueing: a written prompt with a lost response must never be replayed.
+        let oversightDispatch = AgentSessionLinkPromptDispatchID.acpActiveSteering(runAttemptID: runAttemptID)
+        var monitoring: AgentModeRunService.AgentSessionLinkDecoratedAgentMessage?
+        defer { withExtendedLifetime(monitoring?.quietMarkerProducerLifetime) {} }
+        var inputProof: AgentSessionLinkProviderInputRelease.Proof?
+        if !carry.exactNote {
+            let decorated = hooks.providerInput.decoratedAgentMessage(
+                agentMessage,
+                session: session,
+                dispatchID: oversightDispatch
+            )
+            guard !decorated.mustAbortDispatch else {
+                hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(
+                    session,
+                    oversightDispatch
+                )
+                return false
+            }
+            guard inputResourcesAreCurrent(), await validateInputResources?() ?? true, inputResourcesAreCurrent() else {
+                hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, oversightDispatch)
+                return false
+            }
+            guard retainPhysicalDispatchAfterProof(
+                session: session, runID: runID, runAttemptID: runAttemptID,
+                controller: controller, dispatch: oversightDispatch
+            ) else { return false }
+            inputProof = await hooks.providerInput.proveAgentSessionLinkProviderInput(session, decorated.claim)
+            guard inputResourcesAreCurrent(), retainPhysicalDispatchAfterProof(
+                session: session, runID: runID, runAttemptID: runAttemptID,
+                controller: controller, dispatch: oversightDispatch
+            ) else {
+                return false
+            }
+            guard hooks.providerInput.acquireAgentSessionLinkPhysicalDispatch(
+                session,
+                oversightDispatch
+            ) else {
+                hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(
+                    session,
+                    oversightDispatch
+                )
+                return false
+            }
+            monitoring = decorated
+        }
+        if let dispatchID = carry.dispatchID {
+            guard session.selfCompactNoteDispatchIsCurrent(dispatchID),
+                  AgentSelfCompactParkedPrefix.markAttempted(dispatchID, session: session)
+            else {
+                // The failed claim does not own an attempt marker to clear.
+                if !carry.exactNote {
+                    hooks.providerInput.recordAgentSessionLinkPhysicalDispatchFailure(session, oversightDispatch)
+                }
+                return false
+            }
+            hooks.persistence.scheduleSave(session)
+        }
 
         do {
+            guard inputResourcesAreCurrent() else { return false }
             log("active steering session/prompt begin attempt=\(runAttemptID)", runID: runID)
-            try await controller.prompt(agentMessage, request: runRequest)
+            let released = inputProof.map { hooks.providerInput.handoffAgentSessionLinkProviderInput(session, oversightDispatch, monitoring?.claim, $0) }
+            guard released?.mustAbortDispatch != true else { return false }
+            let oracle = carry.exactNote ? nil : session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
+            defer { session.oracleBackgroundAwareness.release(oracle) }
+            let outbound = released?.message(agentMessage) ?? agentMessage
+            try await controller.prompt(
+                oracle?.decorating(outbound) ?? outbound, request: runRequest,
+                writeReceipt: writeReceipt, steeringActivePrompt: steersWithoutCancel
+            )
+            session.oracleBackgroundAwareness.accept(oracle)
+            acceptPromptInput(session: session, monitoring: monitoring, claim: released?.claim, carry: carry)
             log("active steering session/prompt completed attempt=\(runAttemptID)", runID: runID)
             let identity = await controller.currentProviderSessionIdentity()
             applyProviderSessionIdentity(identity, session: session)
@@ -433,8 +962,7 @@ final class ACPIntegratedAgentModeRunner {
             // activeRunAttemptID to still be present here.
             return true
         } catch {
-            let identity = await controller.refreshProviderSessionIdentityAfterPromptInterruption()
-            applyProviderSessionIdentity(identity, session: session)
+            await recordPromptFailure(session: session, controller: controller, carry: carry, oversightDispatch: oversightDispatch)
             let normalized = await controller.normalizeError(error)
             let normalizedText = displayText(for: normalized)
             log("active steering session/prompt failed attempt=\(runAttemptID) raw=\(String(describing: error)) normalized=\(normalizedText)", runID: runID)
@@ -442,7 +970,16 @@ final class ACPIntegratedAgentModeRunner {
         }
     }
 
-    private func isStartupStillCurrent(
+    func ownsOriginalAttemptOrTerminal(_ session: AgentTabSession, runID: UUID, runAttemptID: UUID) -> Bool {
+        (session.activeRunOwnership?.attemptID == runAttemptID && session.runID == runID)
+            || (
+                session.activeRunOwnership == nil
+                    && session.lastTerminalCommitRevision?.ownership.attemptID == runAttemptID
+                    && session.lastTerminalCommitRevision?.expectedRunID == runID
+            )
+    }
+
+    func isStartupStillCurrent(
         session: AgentTabSession,
         runID: UUID? = nil,
         runAttemptID: UUID
@@ -458,13 +995,12 @@ final class ACPIntegratedAgentModeRunner {
         return true
     }
 
-    private func failBeforeProviderSend(
-        tabID _: UUID,
+    private func settleBeforeProviderSend(
         session: AgentTabSession,
         runID: UUID,
         runAttemptID: UUID,
         attachmentReservationID: UUID?,
-        errorText: String
+        errorText: String? = nil
     ) async {
         guard isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID),
               let ownership = session.activeRunOwnership,
@@ -475,8 +1011,8 @@ final class ACPIntegratedAgentModeRunner {
             binding: hooks.bindTerminalSession(session),
             ownership: ownership,
             expectedRunID: runID,
-            terminalState: .failed,
-            source: "acp.startupFailure",
+            terminalState: errorText == nil ? .cancelled : .failed,
+            source: errorText == nil ? "acp.startupCancelled" : "acp.startupFailure",
             errorText: errorText,
             attachmentReservationID: attachmentReservationID,
             attachmentDisposition: .deleteFiles,
@@ -491,34 +1027,84 @@ final class ACPIntegratedAgentModeRunner {
         ))
     }
 
-    private func cancelBeforeProviderSend(
+    /// No provider work was admitted. Keep the warm controller and process identity: cancelling
+    /// this attempt is not permission to retire a controller installed by another operation.
+    private func cancelExistingControllerStartupBeforeSend(
+        session: AgentTabSession,
+        ownership: AgentRunOwnership,
+        attachmentReservationID: UUID?
+    ) async {
+        guard isStartupStillCurrent(session: session, runAttemptID: ownership.attemptID),
+              session.activeRunOwnership == ownership else { return }
+        hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
+        await terminalCommitBarrier.commit(.init(
+            binding: hooks.bindTerminalSession(session), ownership: ownership,
+            expectedRunID: session.runID, terminalState: .cancelled,
+            source: "acp.existingControllerStartupCancelled",
+            attachmentReservationID: attachmentReservationID, attachmentDisposition: .deleteFiles,
+            finalizeNonCodexUsage: true, supportsFollowUp: false, notifyTurnComplete: false,
+            prepareProviderState: { nil }
+        ))
+    }
+
+    /// Before prompt entry, only the admitted writer may publish or advance this
+    /// attempt. Lost claims leave installed resources to the current owner's Stop path.
+    func admitStartupTask(
+        _ boundary: StartupBoundary,
         session: AgentTabSession,
         runID: UUID,
         runAttemptID: UUID,
-        attachmentReservationID: UUID?
-    ) async {
+        controller: ACPAgentSessionController,
+        receipt: AgentSessionRuntimeStore.WriterReceipt,
+        providerLaunchInput: AgentProviderLaunchInput?,
+        attachmentReservationID: UUID?,
+        retainsController: Bool,
+        dedicatedNoteID: AgentSelfCompactionDispatchID? = nil
+    ) async -> Bool {
+        #if DEBUG
+            testAtStartupBoundary?(boundary)
+        #endif
         guard isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID),
-              let ownership = session.activeRunOwnership,
-              ownership.attemptID == runAttemptID
-        else { return }
-        hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
-        await terminalCommitBarrier.commit(.init(
-            binding: hooks.bindTerminalSession(session),
-            ownership: ownership,
-            expectedRunID: runID,
-            terminalState: .cancelled,
-            source: "acp.startupCancelled",
-            attachmentReservationID: attachmentReservationID,
-            attachmentDisposition: .deleteFiles,
-            finalizeNonCodexUsage: true,
-            supportsFollowUp: false,
-            notifyTurnComplete: false,
-            prepareProviderState: {
-                session.acpController = nil
-                AgentModeProcessRunIdentity.clearProcessRunID(for: session)
-                return nil
+              session.acpController === controller
+        else { return false }
+        let resourcesCurrent = await providerLaunchInput?.validate(for: session) ?? true
+        guard isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID),
+              session.acpController === controller else { return false }
+        switch receipt.disposition(for: session) {
+        case .current where resourcesCurrent && providerLaunchInput?.isCurrent(for: session) != false:
+            return true
+        case .claimLost:
+            return false
+        case .current, .ownedSuspended:
+            hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
+            if let dedicatedNoteID {
+                AgentSelfCompactParkedPrefix.reparkUnattemptedDedicatedNote(
+                    dedicatedNoteID, session: session
+                ) { hooks.persistence.scheduleSave(session) }
             }
-        ))
+            await finalize(
+                session: session, runID: runID, runAttemptID: runAttemptID,
+                controller: controller, attachmentReservationID: attachmentReservationID,
+                terminalState: .cancelled, errorText: nil, notifyTurnComplete: false,
+                shouldShutdownController: !retainsController, retainsController: retainsController
+            )
+            return false
+        }
+    }
+
+    private func retainRoutingCleanup(from lease: MCPBootstrapLease, on controller: ACPAgentSessionController) async -> Bool {
+        guard let receipts = await lease.originatingRoutingCleanupReceipts() else { return true }
+        guard !receipts.isEmpty else {
+            await lease.cancelAndCleanup()
+            return false
+        }
+        for receipt in receipts {
+            guard await controller.retainRoutingCleanup(receipt) else {
+                await lease.cancelAndCleanup()
+                return false
+            }
+        }
+        return true
     }
 
     private func startFreshRun(
@@ -527,17 +1113,24 @@ final class ACPIntegratedAgentModeRunner {
         runID: UUID,
         runAttemptID: UUID,
         initialMessageForRun: String,
-        attachments: [AgentImageAttachment],
+        attachments: [AgentFileAttachment],
         controller: ACPAgentSessionController,
         runRequest: ACPRunRequest,
         lease: MCPBootstrapLease,
-        attachmentReservationID: UUID?
+        receipt: AgentSessionRuntimeStore.WriterReceipt,
+        providerLaunchInput: AgentProviderLaunchInput?,
+        attachmentReservationID: UUID?,
+        localComposerCandidate: UUID? = nil,
+        initialUserItemID: UUID?,
+        startOutcome: AgentRunStartOutcomeRecorder? = nil
     ) async {
+        let isPeriodic = session.oversight.pendingAutoWake?.isPeriodic == true
         let modelDescription = runRequest.modelString ?? "default"
         let resumeDescription = runRequest.resumeSessionID ?? "nil"
         let workspaceDescription = runRequest.workspacePath ?? "nil"
         log("fresh start begin model=\(modelDescription) resume=\(resumeDescription) workspace=\(workspaceDescription)", runID: runID)
-        let acquired = await lease.acquire()
+        var acquired = await lease.acquire()
+        if acquired { acquired = await retainRoutingCleanup(from: lease, on: controller) }
         guard acquired else {
             log("lease acquire failed", runID: runID)
             await handleAcquireFailure(
@@ -547,30 +1140,69 @@ final class ACPIntegratedAgentModeRunner {
                 runAttemptID: runAttemptID,
                 controller: controller,
                 lease: lease,
+                receipt: receipt, providerLaunchInput: providerLaunchInput,
                 attachmentReservationID: attachmentReservationID
             )
             return
         }
+        guard await admitStartupTask(
+            .leaseAcquired, session: session, runID: runID, runAttemptID: runAttemptID,
+            controller: controller, receipt: receipt, providerLaunchInput: providerLaunchInput, attachmentReservationID: attachmentReservationID,
+            retainsController: false
+        ) else {
+            // This lease's serialization gate is operation-local. Policy and controller cleanup
+            // remain with the installed attempt's terminal resources, not the stale task.
+            await lease.releaseGateForDeferredRouting()
+            return
+        }
 
+        let admitFresh: @MainActor (StartupBoundary) async -> Bool = { [self] boundary in
+            await admitStartupTask(
+                boundary, session: session, runID: runID, runAttemptID: runAttemptID,
+                controller: controller, receipt: receipt, providerLaunchInput: providerLaunchInput, attachmentReservationID: attachmentReservationID,
+                retainsController: false
+            )
+        }
         var providerInitializationCompleted = false
+        var phase = PromptPhase.setup
         let classification = await Self.executeTransientOperation {
             do {
                 let providerName = runRequest.agentKind.rawValue
                 await lease.providerInitializationStarted(provider: providerName)
+                guard await admitFresh(.bootstrapStarting) else { return .superseded }
                 log("bootstrap begin", runID: runID)
-                let bootstrap = try await controller.bootstrap()
+                let permitsLaunch: (@MainActor @Sendable () -> Bool)? = if runRequest.agentKind == .antigravity {
+                    { [self, session] in
+                        session.acpController === controller &&
+                            antigravityPermission(session.permissionProfile).autoApproveAllACPToolPermissions == runRequest.autoApproveAllToolPermissions
+                    }
+                } else {
+                    nil
+                }
+                let bootstrap = try await controller.bootstrap(permitsLaunch: permitsLaunch)
                 providerInitializationCompleted = true
                 await lease.providerInitializationCompleted(provider: providerName, outcome: "ready")
                 log("bootstrap completed sessionID=\(bootstrap.sessionID)", runID: runID)
-                guard session.runID == runID,
-                      session.activeRunAttemptID == runAttemptID
-                else {
-                    await controller.shutdown()
+                guard await admitFresh(.bootstrapCompleted) else {
+                    // Preserve cleanup of a late bootstrap after Stop detached this controller,
+                    // but never retire the controller still reachable by a successor attempt.
+                    if session.acpController !== controller { await controller.shutdown() }
                     return .superseded
                 }
+                guard let ingressOwner = session.activeRunOwnership,
+                      session.isCurrentRunAttemptForCurrentBinding(ingressOwner)
+                else { throw CancellationError() }
                 var initialMessageForPromptTurn = initialMessageForRun
                 if bootstrap.didFallbackToNewSessionAfterLoadFailure {
-                    await hooks.providerInput.stageResumeRecoveryHandoffIfNeeded(session)
+                    // Periodic turns preserve handoffs, so they cannot adopt a contextless replacement.
+                    // Existing cancellation cleanup retires this unprompted controller.
+                    guard !isPeriodic else { throw CancellationError() }
+
+                    let stagedRecovery = await hooks.providerInput.stageResumeRecoveryHandoffIfNeeded(session)
+                    guard await admitFresh(.resumeRecoveryStaged) else { return .superseded }
+                    guard stagedRecovery, !Task.isCancelled,
+                          session.isCurrentRunAttemptForCurrentBinding(ingressOwner, expectedRunID: runID)
+                    else { throw CancellationError() }
                     initialMessageForPromptTurn = hooks.providerInput.prependPendingHandoffIfNeeded(initialMessageForRun, session)
                 }
                 applyProviderSessionIdentity(
@@ -578,14 +1210,35 @@ final class ACPIntegratedAgentModeRunner {
                     invalidatedResumeSessionID: bootstrap.invalidatedResumeSessionID,
                     session: session
                 )
-                _ = syncACPSelectedModelFromRegistryIfNeeded(agentKind: runRequest.agentKind, session: session)
+                let previousModel = session.selectedModelRaw
+                if syncACPSelectedModelFromRegistryIfNeeded(agentKind: runRequest.agentKind, session: session),
+                   let initialUserItemID
+                {
+                    hooks.bindingObservation.providerResolvedDefaultModel(session, initialUserItemID, previousModel, ingressOwner)
+                }
                 session.isDirty = true
                 hooks.persistence.scheduleSave(session)
                 hooks.bindingObservation.updateBindings(session)
 
-                try await applyExplicitSelectedModelIfNeeded(runRequest, controller: controller, runID: runID)
-                await controller.setAutoApproveAllToolPermissions(runRequest.autoApproveAllToolPermissions)
-                try await applyRequestedSessionModeIfNeeded(runRequest.sessionModeID, controller: controller, runID: runID)
+                guard try await configureControllerForRun(
+                    session: session,
+                    runID: runID,
+                    runAttemptID: runAttemptID,
+                    controller: controller,
+                    runRequest: runRequest,
+                    admission: { [self] in
+                        #if DEBUG
+                            testAtStartupBoundary?(.configuration)
+                        #endif
+                        return receipt.disposition(for: session) == .current
+                            && isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID)
+                            && session.acpController === controller
+                    }
+                ) else {
+                    // A temporary interruption must not resume a partially applied sequence.
+                    guard await admitFresh(.configuration) else { return .superseded }
+                    throw CancellationError()
+                }
                 setRunningStatus(waitingForConnectionStatusText(for: runRequest.agentKind), source: .transport, session: session, urgent: true)
 
                 if runRequest.agentKind.requiresPrePromptAgentModeMCPRouting {
@@ -601,6 +1254,10 @@ final class ACPIntegratedAgentModeRunner {
                     log("deferred MCP routing until ACP prompt", runID: runID)
                 }
 
+                guard await admitFresh(.routingReleased) else { return .superseded }
+                let events = await controller.events
+                guard await admitFresh(.promptStreamAcquired) else { return .superseded }
+                phase = .entered
                 return await runPromptTurn(
                     session: session,
                     runID: runID,
@@ -610,7 +1267,11 @@ final class ACPIntegratedAgentModeRunner {
                     controller: controller,
                     runRequest: runRequest,
                     attachmentReservationID: attachmentReservationID,
-                    prepareControllerForNextTurn: false
+                    events: events, receipt: receipt, providerLaunchInput: providerLaunchInput, retainsControllerOnRefusal: false, phase: &phase,
+                    freshSessionID: runRequest.resumeSessionID == nil || bootstrap.didFallbackToNewSessionAfterLoadFailure
+                        ? (bootstrap.providerSessionIdentity.loadSessionID ?? bootstrap.providerSessionIdentity.runtimeSessionID) : nil,
+                    startOutcome: startOutcome,
+                    localComposerCandidate: localComposerCandidate
                 )
             } catch is CancellationError {
                 throw CancellationError()
@@ -618,6 +1279,9 @@ final class ACPIntegratedAgentModeRunner {
                 let normalized = await controller.normalizeError(error)
                 let normalizedText = displayText(for: normalized)
                 log("fresh start failed raw=\(String(describing: error)) normalized=\(normalizedText)", runID: runID)
+                #if DEBUG
+                    if phase == .setup { testAtStartupBoundary?(.prePromptFailure) }
+                #endif
                 return .failed(errorText: normalizedText)
             }
         }
@@ -633,6 +1297,18 @@ final class ACPIntegratedAgentModeRunner {
         }
         if case let .terminal(outcome) = classification.report.result, outcome.kind == .cancelled {
             log("fresh start cancelled", runID: runID)
+        }
+        // Normalize/diagnostic awaits can also lose the claim. Only this operation's gate
+        // may be released; current-owner Stop retains installed policy/controller cleanup.
+        if phase != .providerDispatch {
+            if phase == .setup {
+                if case .superseded = classification.report.result {
+                    await lease.releaseGateForDeferredRouting()
+                } else if receipt.disposition(for: session) == .claimLost {
+                    await lease.releaseGateForDeferredRouting()
+                }
+            }
+            guard receipt.disposition(for: session) != .claimLost else { return }
         }
         await settleTransientExecution(
             classification,
@@ -650,33 +1326,144 @@ final class ACPIntegratedAgentModeRunner {
         runID: UUID,
         runAttemptID: UUID,
         initialMessageForRun: String,
-        attachments: [AgentImageAttachment],
+        dedicatedNoteID: AgentSelfCompactionDispatchID?,
+        attachments: [AgentFileAttachment],
         controller: ACPAgentSessionController,
         runRequest: ACPRunRequest,
         deferredLease: MCPBootstrapLease?,
-        attachmentReservationID: UUID?
+        receipt: AgentSessionRuntimeStore.WriterReceipt,
+        providerLaunchInput: AgentProviderLaunchInput?,
+        attachmentReservationID: UUID?,
+        providerControlCommand: AgentProviderControlCommand? = nil,
+        leaseDisposition: ProviderControlLeaseDisposition? = nil,
+        startOutcome: AgentRunStartOutcomeRecorder? = nil,
+        localComposerCandidate: UUID? = nil
     ) async {
+        var phase = PromptPhase.setup
+        let admitReused: (StartupBoundary) async -> Bool = { [self] boundary in
+            await admitStartupTask(
+                boundary, session: session, runID: runID, runAttemptID: runAttemptID,
+                controller: controller, receipt: receipt, providerLaunchInput: providerLaunchInput, attachmentReservationID: attachmentReservationID,
+                retainsController: true, dedicatedNoteID: dedicatedNoteID
+            )
+        }
         let classification = await Self.executeTransientOperation {
+            defer {
+                // Stop may already have ended this attempt. Its exact terminal receipt permits
+                // re-parking, but a later attempt (even on the same writer) must remain untouched.
+                let originalAttempt = session.activeRunOwnership?.attemptID == runAttemptID
+                    || (
+                        session.activeRunOwnership == nil
+                            && session.lastTerminalCommitRevision?.ownership.attemptID == runAttemptID
+                            && session.lastTerminalCommitRevision?.expectedRunID == runID
+                    )
+                if let dedicatedNoteID, phase == .setup, originalAttempt,
+                   receipt.disposition(for: session) != .claimLost
+                {
+                    AgentSelfCompactParkedPrefix.reparkUnattemptedDedicatedNote(
+                        dedicatedNoteID, session: session
+                    ) { hooks.persistence.scheduleSave(session) }
+                }
+            }
             do {
-                guard await controller.hasReusableSession else {
-                    return .failed(errorText: "\(runRequest.agentKind.displayName) ACP session is no longer reusable.")
+                // A controller that can no longer run turns is retired as after any failed turn, even
+                // when the turn was a control command that never got as far as sending.
+                let reusable = await controller.hasReusableSession
+                let retired = !reusable && providerControlCommand != nil ? await controller.isRetired : false
+                guard await admitReused(.reusabilityProbed) else { return .superseded }
+                guard reusable else {
+                    guard providerControlCommand != nil else {
+                        return .failed(errorText: "\(runRequest.agentKind.displayName) ACP session is no longer reusable.")
+                    }
+                    return Self.controlCommandUnreusableOutcome(isRetired: retired, runRequest: runRequest)
                 }
 
-                try await applyExplicitSelectedModelIfNeeded(runRequest, controller: controller, runID: runID)
-                await controller.setAutoApproveAllToolPermissions(runRequest.autoApproveAllToolPermissions)
-                try await applyRequestedSessionModeIfNeeded(runRequest.sessionModeID, controller: controller, runID: runID)
+                // A control command runs in the session exactly as it is: applying the run's model or
+                // mode selections would be provider work the overseer never requested.
+                if providerControlCommand == nil {
+                    guard try await configureControllerForRun(
+                        session: session,
+                        runID: runID,
+                        runAttemptID: runAttemptID,
+                        controller: controller,
+                        runRequest: runRequest,
+                        admission: { [self] in
+                            #if DEBUG
+                                testAtStartupBoundary?(.configuration)
+                            #endif
+                            return isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID)
+                                && session.acpController === controller
+                                && receipt.disposition(for: session) == .current
+                        }
+                    ) else {
+                        guard await admitReused(.configuration) else { return .superseded }
+                        // Admission returned after an interrupted sequence; do not send with
+                        // partially applied configuration or discard the still-warm controller.
+                        hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
+                        return .cancelledBeforeSend
+                    }
+                }
 
                 if let deferredLease {
-                    let acquired = await deferredLease.acquire()
+                    var acquired = await deferredLease.acquire()
+                    if acquired { acquired = await retainRoutingCleanup(from: deferredLease, on: controller) }
+                    guard await admitReused(.deferredLeaseAcquired) else { return .superseded }
                     guard acquired else {
-                        return .failed(
-                            errorText: "RepoPrompt MCP routing policy could not be prepared before \(runRequest.agentKind.displayName) ACP prompt submission."
-                        )
+                        let errorText = "RepoPrompt MCP routing policy could not be prepared before \(runRequest.agentKind.displayName) ACP prompt submission."
+                        return providerControlCommand == nil
+                            ? .failed(errorText: errorText)
+                            : .refusedBeforeSend(errorText: errorText)
                     }
                     await deferredLease.releaseGateForDeferredRouting()
                     log("deferred MCP routing until ACP follow-up prompt", runID: runID)
                 }
 
+                let originatingHost = receipt.currentExecutableHost(for: session)
+                let retainedProcess = if originatingHost?.route.identity.kind == .independent {
+                    await controller.routingProcessRegistration()
+                } else {
+                    nil as MCPRunRoutingProcessRegistration?
+                }
+                guard await admitReused(.routingReleased) else { return .superseded }
+                if let originatingHost, originatingHost.route.identity.kind == .independent,
+                   originatingHost.route.runRouteBindings.connectionID(forRunID: runID) != nil
+                {
+                    // Reuse keeps the process and run ID, not the previous attempt's tool
+                    // admission. The controller's exact cleanup receipt is the only renewal.
+                    guard receipt.currentExecutableHost(for: session) === originatingHost,
+                          let retainedProcess, let command = try? originatingHost.scope.admit(session: session),
+                          originatingHost.route.renewAdoptedProviderAttempt(
+                              runID: runID, tabID: session.tabID, writer: command.identity,
+                              attemptID: runAttemptID, receipts: [retainedProcess.receipt]
+                          )
+                    else {
+                        let message = "The retained ACP process no longer owns its RepoPrompt MCP route."
+                        return providerControlCommand == nil ? .failed(errorText: message) : .refusedBeforeSend(errorText: message)
+                    }
+                }
+                if let providerControlCommand {
+                    phase = .entered
+                    return await runProviderControlCommandTurn(
+                        session: session, runID: runID, runAttemptID: runAttemptID,
+                        command: providerControlCommand, controller: controller, runRequest: runRequest,
+                        receipt: receipt, providerLaunchInput: providerLaunchInput, attachmentReservationID: attachmentReservationID, phase: &phase
+                    )
+                }
+                let prepared = await controller.prepareForNextTurn()
+                // Check the origin even on refusal: neither failure publication nor handoff
+                // repair belongs to a writer that replaced the caller during preparation.
+                guard await admitStartupTask(
+                    .promptPrepared, session: session, runID: runID, runAttemptID: runAttemptID,
+                    controller: controller, receipt: receipt, providerLaunchInput: providerLaunchInput, attachmentReservationID: attachmentReservationID,
+                    retainsController: prepared, dedicatedNoteID: dedicatedNoteID
+                ) else { return .superseded }
+                guard prepared else {
+                    hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
+                    return .failed(errorText: "\(runRequest.agentKind.displayName) ACP session is no longer reusable.")
+                }
+                let events = await controller.events
+                guard await admitReused(.promptStreamAcquired) else { return .superseded }
+                phase = .entered
                 return await runPromptTurn(
                     session: session,
                     runID: runID,
@@ -686,7 +1473,10 @@ final class ACPIntegratedAgentModeRunner {
                     controller: controller,
                     runRequest: runRequest,
                     attachmentReservationID: attachmentReservationID,
-                    prepareControllerForNextTurn: true
+                    events: events, receipt: receipt, providerLaunchInput: providerLaunchInput, retainsControllerOnRefusal: true, phase: &phase,
+                    dedicatedNoteID: dedicatedNoteID,
+                    startOutcome: startOutcome,
+                    localComposerCandidate: localComposerCandidate
                 )
             } catch is CancellationError {
                 throw CancellationError()
@@ -694,10 +1484,23 @@ final class ACPIntegratedAgentModeRunner {
                 let normalized = await controller.normalizeError(error)
                 let normalizedText = displayText(for: normalized)
                 log("continue failed raw=\(String(describing: error)) normalized=\(normalizedText)", runID: runID)
+                #if DEBUG
+                    if phase == .setup { testAtStartupBoundary?(.prePromptFailure) }
+                #endif
                 return .failed(errorText: normalizedText)
             }
         }
 
+        if phase != .providerDispatch {
+            let superseded = if case .superseded = classification.report.result { true } else { false }
+            if phase == .setup, superseded || receipt.disposition(for: session) == .claimLost {
+                await deferredLease?.releaseGateForDeferredRouting()
+            }
+            guard receipt.disposition(for: session) != .claimLost else { return }
+        }
+        if case .terminal = classification.report.result {
+            leaseDisposition?.controllerRetained = classification.retainsController
+        }
         await settleTransientExecution(
             classification,
             session: session,
@@ -706,1184 +1509,5 @@ final class ACPIntegratedAgentModeRunner {
             controller: controller,
             attachmentReservationID: attachmentReservationID
         )
-    }
-
-    private func runPromptTurn(
-        session: AgentTabSession,
-        runID: UUID,
-        runAttemptID: UUID,
-        initialMessageForRun: String,
-        attachments: [AgentImageAttachment],
-        controller: ACPAgentSessionController,
-        runRequest: ACPRunRequest,
-        attachmentReservationID: UUID?,
-        prepareControllerForNextTurn: Bool
-    ) async -> TransientOperationResult {
-        log("prompt turn begin prepare=\(prepareControllerForNextTurn)", runID: runID)
-        setRunningStatus("Thinking…", source: .transport, session: session, urgent: true)
-        let agentMessage = hooks.providerInput.buildHeadlessAgentMessage(
-            session,
-            initialMessageForRun,
-            runID,
-            attachments
-        )
-        hooks.providerInput.recordPendingHandoffSendOutcome(session, true)
-        hooks.attachments.stageConsumedAttachmentFilesForDeferredCleanup(attachments, session)
-        hooks.attachments.markAttachmentsConsumed(session, attachmentReservationID)
-
-        if prepareControllerForNextTurn {
-            let prepared = await controller.prepareForNextTurn()
-            guard prepared else {
-                return .failed(errorText: "\(runRequest.agentKind.displayName) ACP session is no longer reusable.")
-            }
-        }
-        let events = await controller.events
-        let consumeTask = Task { @MainActor [weak self, weak session] in
-            guard let self, let session else {
-                return TransientOperationResult.failed(errorText: "ACP event consumer deallocated.")
-            }
-            return await consumeEvents(
-                events,
-                session: session,
-                runID: runID,
-                runAttemptID: runAttemptID
-            )
-        }
-
-        do {
-            log("controller.prompt begin", runID: runID)
-            try await controller.prompt(agentMessage, request: runRequest)
-            let identity = await controller.currentProviderSessionIdentity()
-            applyProviderSessionIdentity(identity, session: session)
-            log("controller.prompt returned; awaiting event consumer", runID: runID)
-        } catch {
-            let identity = await controller.refreshProviderSessionIdentityAfterPromptInterruption()
-            applyProviderSessionIdentity(identity, session: session)
-            let normalizedError = await controller.normalizeError(error)
-            let normalizedText = displayText(for: normalizedError)
-            log("controller.prompt failed raw=\(String(describing: error)) normalized=\(normalizedText)", runID: runID)
-            let outcome = await consumeTask.value
-            return .failed(errorText: promptFailureErrorText(outcome: outcome, fallback: normalizedText))
-        }
-
-        let outcome = await consumeTask.value
-        log("event consumer completed \(outcome.debugDescription)", runID: runID)
-        return outcome
-    }
-
-    private func applyProviderSessionIdentity(
-        _ identity: ACPProviderSessionIdentity,
-        invalidatedResumeSessionID: String? = nil,
-        session: AgentTabSession
-    ) {
-        let providerSessionID = identity.loadSessionID ?? identity.runtimeSessionID
-        var changed = false
-        let invalidated = invalidatedResumeSessionID?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let invalidated,
-           !invalidated.isEmpty,
-           session.providerSessionID?.trimmingCharacters(in: .whitespacesAndNewlines) == invalidated,
-           providerSessionID != invalidated
-        {
-            session.providerSessionID = nil
-            session.providerCleanupHandle = nil
-            changed = true
-        }
-        if session.providerSessionID != providerSessionID {
-            session.providerSessionID = providerSessionID
-            session.providerCleanupHandle = ProviderConversationCleanupHandle.resolved(
-                provider: session.selectedAgent.rawValue,
-                explicit: nil,
-                providerSessionID: providerSessionID,
-                codexConversationID: session.codexConversationID,
-                codexRolloutPath: session.codexRolloutPath
-            )
-            changed = true
-        }
-        guard changed else { return }
-        session.isDirty = true
-        hooks.persistence.scheduleSave(session)
-        hooks.bindingObservation.updateBindings(session)
-    }
-
-    private func applyRequestedSessionModeIfNeeded(
-        _ requestedMode: String?,
-        controller: ACPAgentSessionController,
-        runID: UUID
-    ) async throws {
-        if let requestedMode = requestedMode?.trimmingCharacters(in: .whitespacesAndNewlines), !requestedMode.isEmpty {
-            try await controller.setSessionMode(requestedMode)
-        }
-    }
-
-    private func applyExplicitSelectedModelIfNeeded(
-        _ runRequest: ACPRunRequest,
-        controller: ACPAgentSessionController,
-        runID: UUID
-    ) async throws {
-        guard runRequest.agentKind == .openCode || runRequest.agentKind == .cursor || runRequest.agentKind == .grokBuild else { return }
-        guard let model = runRequest.modelString?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !model.isEmpty,
-              model.caseInsensitiveCompare(AgentModel.defaultModel.rawValue) != .orderedSame
-        else {
-            return
-        }
-        if runRequest.agentKind == .cursor,
-           model.caseInsensitiveCompare(AgentModel.cursorAuto.rawValue) != .orderedSame,
-           AgentACPModelRegistry.shared.resolvedSnapshot(for: .cursor)?.contains(rawModel: model) != true
-        {
-            return
-        }
-        if runRequest.agentKind == .grokBuild,
-           AgentACPModelRegistry.shared.resolvedSnapshot(for: .grokBuild)?.contains(rawModel: model) != true
-        {
-            // Grok has no provider-side alias surface: an unknown concrete model fails the
-            // run instead of silently running Grok's current default.
-            throw AIProviderError.invalidConfiguration(
-                detail: "Grok Build model `\(model)` is not in the discovered model set. Refresh Grok Build models and retry."
-            )
-        }
-        log("applying \(runRequest.agentKind.displayName) selected model=\(model)", runID: runID)
-        try await controller.setSessionModel(model)
-    }
-
-    private func promptFailureErrorText(
-        outcome: TransientOperationResult,
-        fallback: String
-    ) -> String {
-        let unexpectedStreamEnd = "ACP events stream ended unexpectedly."
-        let trimmedFallback = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
-        let outcomeError: String? = if case let .failed(errorText) = outcome {
-            errorText?.trimmingCharacters(in: .whitespacesAndNewlines)
-        } else {
-            nil
-        }
-        guard let outcomeError,
-              !outcomeError.isEmpty,
-              outcomeError != unexpectedStreamEnd
-        else {
-            return trimmedFallback.isEmpty ? unexpectedStreamEnd : trimmedFallback
-        }
-        return outcomeError
-    }
-
-    private func consumeEvents(
-        _ events: AsyncStream<NormalizedAgentRuntimeEvent>,
-        session: AgentTabSession,
-        runID: UUID,
-        runAttemptID: UUID
-    ) async -> TransientOperationResult {
-        if let ownership = session.activeRunOwnership, ownership.attemptID == runAttemptID {
-            session.recordRunProgress(ownership: ownership, kind: .stageTransition, stage: .running)
-        }
-        for await event in events {
-            guard session.runID == runID,
-                  session.activeRunAttemptID == runAttemptID
-            else {
-                return .superseded
-            }
-
-            if let ownership = session.activeRunOwnership, ownership.attemptID == runAttemptID {
-                session.recordRunProgress(ownership: ownership, kind: .providerEvent, stage: .running)
-            }
-            switch event {
-            case let .stream(result):
-                await hooks.transcript.handleHeadlessStreamResult(result, session, runID, runAttemptID)
-            case let .approvalRequested(request):
-                session.pendingApproval = request
-                session.runState = .waitingForApproval
-                setRunningStatus(nil, source: nil, session: session, urgent: true)
-            case let .approvalCancelled(requestID):
-                if session.pendingApproval?.requestID == requestID {
-                    session.pendingApproval = nil
-                    if session.runState == .waitingForApproval {
-                        session.runState = .running
-                        setRunningStatus("Thinking…", source: .transport, session: session, urgent: true)
-                    } else {
-                        hooks.bindingObservation.updateBindings(session)
-                    }
-                }
-            case let .terminal(state, errorText):
-                if session.pendingSupersedingTurnCompletions > 0 {
-                    session.pendingSupersedingTurnCompletions -= 1
-                    if session.runState.isActive {
-                        session.runState = .running
-                        setRunningStatus("Thinking…", source: .transport, session: session, urgent: true)
-                    }
-                    continue
-                }
-                switch state {
-                case .completed:
-                    return .completed
-                case .cancelled:
-                    return .cancelled
-                case .failed:
-                    return .failed(errorText: errorText)
-                default:
-                    assertionFailure("ACP terminal event must carry a terminal run state")
-                    return .failed(errorText: errorText)
-                }
-            }
-        }
-
-        return .failed(errorText: "ACP events stream ended unexpectedly.")
-    }
-
-    private func handleAcquireFailure(
-        tabID _: UUID,
-        session: AgentTabSession,
-        runID: UUID,
-        runAttemptID: UUID,
-        controller: ACPAgentSessionController,
-        lease _: MCPBootstrapLease,
-        attachmentReservationID: UUID?
-    ) async {
-        guard let ownership = session.activeRunOwnership,
-              ownership.attemptID == runAttemptID
-        else { return }
-        hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
-        await terminalCommitBarrier.commit(.init(
-            binding: hooks.bindTerminalSession(session),
-            ownership: ownership,
-            expectedRunID: runID,
-            terminalState: .cancelled,
-            source: "acp.acquireFailure",
-            attachmentReservationID: attachmentReservationID,
-            attachmentDisposition: .deleteFiles,
-            finalizeNonCodexUsage: true,
-            supportsFollowUp: false,
-            notifyTurnComplete: false,
-            prepareProviderState: {
-                if session.acpController === controller {
-                    session.acpController = nil
-                }
-                AgentModeProcessRunIdentity.clearProcessRunID(for: session)
-                return { await controller.shutdown() }
-            }
-        ))
-    }
-
-    private func settleTransientExecution(
-        _ classification: TransientExecutionClassification,
-        session: AgentTabSession,
-        runID: UUID,
-        runAttemptID: UUID,
-        controller: ACPAgentSessionController,
-        attachmentReservationID: UUID?
-    ) async {
-        guard case let .terminal(outcome) = classification.report.result else { return }
-        let terminalState: AgentSessionRunState = switch outcome.kind {
-        case .completed:
-            .completed
-        case .cancelled:
-            .cancelled
-        case .failed:
-            .failed
-        }
-        await finalize(
-            session: session,
-            runID: runID,
-            runAttemptID: runAttemptID,
-            controller: controller,
-            attachmentReservationID: attachmentReservationID,
-            terminalState: terminalState,
-            errorText: classification.errorText,
-            notifyTurnComplete: terminalState == .completed,
-            shouldShutdownController: terminalState != .completed
-        )
-    }
-
-    private func finalize(
-        session: AgentTabSession,
-        runID: UUID,
-        runAttemptID: UUID,
-        controller: ACPAgentSessionController?,
-        attachmentReservationID: UUID?,
-        terminalState: AgentSessionRunState,
-        errorText: String?,
-        notifyTurnComplete: Bool,
-        shouldShutdownController: Bool
-    ) async {
-        let finalizeErrorDescription = errorText ?? "nil"
-        log("finalize requested state=\(terminalState.rawValue) error=\(finalizeErrorDescription)", runID: runID)
-        guard let ownership = session.activeRunOwnership,
-              ownership.attemptID == runAttemptID
-        else {
-            log("finalize ignored; session no longer owns run", runID: runID)
-            return
-        }
-        let supportsSessionResume = terminalState == .completed && controller != nil
-        await terminalCommitBarrier.commit(.init(
-            binding: hooks.bindTerminalSession(session),
-            ownership: ownership,
-            expectedRunID: runID,
-            terminalState: terminalState,
-            source: "acp.finalize",
-            errorText: errorText,
-            attachmentReservationID: attachmentReservationID,
-            attachmentDisposition: .deleteFiles,
-            finalizeNonCodexUsage: true,
-            supportsFollowUp: supportsSessionResume,
-            notifyTurnComplete: notifyTurnComplete,
-            prepareProviderState: {
-                session.pendingSupersedingTurnCompletions = 0
-                if terminalState != .completed {
-                    if let controller, session.acpController === controller {
-                        session.acpController = nil
-                    }
-                    AgentModeProcessRunIdentity.clearProcessRunID(for: session)
-                } else if session.acpController == nil {
-                    AgentModeProcessRunIdentity.clearProcessRunID(for: session)
-                }
-                return {
-                    if shouldShutdownController, let controller {
-                        await controller.shutdown()
-                    }
-                }
-            }
-        ))
-    }
-
-    // MARK: - Tool Tracking (per-tab, using shared AgentToolTrackingController)
-
-    private func startToolTracking(
-        for session: AgentTabSession,
-        runID: UUID,
-        clientNameHint: String
-    ) async {
-        guard session.runID == runID, session.runState.isActive else { return }
-        #if DEBUG
-            print("[ACPAgentRunToolTracking] ACP startToolTracking session=\(session.activeAgentSessionID?.uuidString ?? "nil") tab=\(session.tabID.uuidString) agent=\(session.selectedAgent.rawValue) runID=\(runID.uuidString) clientHint=\(clientNameHint)")
-        #endif
-        resetACPToolCorrelation(for: session.tabID)
-        toolTrackingRunIDByTabID[session.tabID] = runID
-        let controller = toolTrackingByTabID[session.tabID] ?? {
-            let c = AgentToolTrackingController()
-            toolTrackingByTabID[session.tabID] = c
-            return c
-        }()
-        await controller.startTracking(
-            runID: runID,
-            clientNameHint: clientNameHint,
-            onCalled: { [weak self, weak session] invocationID, toolName, args in
-                guard let self, let session else { return }
-                handleTrackerToolCall(invocationID: invocationID, toolName: toolName, args: args, session: session)
-            },
-            onCompleted: { [weak self, weak session] invocationID, toolName, args, resultJSON, isError in
-                guard let self, let session else { return }
-                handleTrackerToolResult(invocationID: invocationID, toolName: toolName, args: args, resultJSON: resultJSON, isError: isError, session: session)
-            }
-        )
-    }
-
-    private func prepareToolTrackingTeardown(
-        for session: AgentTabSession,
-        matchingRunID: UUID? = nil
-    ) -> AgentRunAttemptTerminalResources.Teardown? {
-        if let matchingRunID, toolTrackingRunIDByTabID[session.tabID] != matchingRunID {
-            return nil
-        }
-        toolTrackingRunIDByTabID.removeValue(forKey: session.tabID)
-        guard let controller = toolTrackingByTabID.removeValue(forKey: session.tabID) else { return nil }
-        resetACPToolCorrelation(for: session.tabID)
-        return { await controller.stopTracking() }
-    }
-
-    private func setRunningStatus(
-        _ text: String?,
-        source: AgentTabSession.RunningStatusSource?,
-        session: AgentTabSession,
-        urgent: Bool = false
-    ) {
-        let normalized = text?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let value = (normalized?.isEmpty == false) ? normalized : nil
-        let normalizedSource = value == nil ? nil : source
-        guard session.runningStatusText != value || session.runningStatusSource != normalizedSource else {
-            if urgent {
-                hooks.bindingObservation.updateBindings(session)
-                hooks.presentation.requestUIRefresh(session.tabID, true)
-            }
-            return
-        }
-        session.runningStatusText = value
-        session.runningStatusSource = normalizedSource
-        hooks.bindingObservation.updateBindings(session)
-        hooks.presentation.requestUIRefresh(session.tabID, urgent)
-    }
-
-    private func initialTransportStatusText(for _: AgentProviderKind) -> String {
-        "Preparing…"
-    }
-
-    private func waitingForConnectionStatusText(for _: AgentProviderKind) -> String {
-        "Waiting for connection…"
-    }
-
-    // MARK: - Tracker Callbacks
-
-    private func handleTrackerToolCall(
-        invocationID: UUID,
-        toolName: String,
-        args: [String: Value]?,
-        session: AgentTabSession
-    ) {
-        guard AgentToolTrackingSupport.isRepoPromptTool(toolName) else { return }
-        guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(toolName) else { return }
-        #if DEBUG
-            if MCPIntegrationHelper.normalizedRepoPromptToolName(toolName) == "agent_run" {
-                print("[ACPAgentRunToolTracking] ACP tracker call session=\(session.activeAgentSessionID?.uuidString ?? "nil") invocation=\(invocationID.uuidString) tool=\(toolName) itemCountBefore=\(session.items.count)")
-            }
-        #endif
-        toolTrackingHooks.flushPendingAssistantDelta(session)
-        toolTrackingHooks.endActiveAssistantSegment(session)
-        toolTrackingHooks.endActiveReasoningSegment(session)
-        let argsJSON = AgentToolTrackingController.encodeArgsToJSON(args)
-        let storedToolName = MCPIntegrationHelper.canonicalRepoPromptToolName(toolName) ?? toolName
-        if let index = correlatedToolCallItemIndex(
-            in: session,
-            storedToolName: storedToolName,
-            invocationID: invocationID,
-            argsJSON: argsJSON,
-            allowNameOnlyFallback: false
-        ) {
-            var updated = session.items[index]
-            let hadArgs = hasAccountableToolPayload(updated.toolArgsJSON)
-            if let existingInvocationID = updated.toolInvocationID,
-               existingInvocationID != invocationID
-            {
-                recordProviderInvocation(existingInvocationID, forTrackerInvocationID: invocationID, tabID: session.tabID)
-                removeProviderPlaceholderInvocation(existingInvocationID, tabID: session.tabID)
-            } else {
-                updated.toolInvocationID = invocationID
-            }
-            updated.toolName = storedToolName
-            updated.toolArgsJSON = argsJSON ?? updated.toolArgsJSON
-            if updated.kind == .toolCall {
-                updated.text = argsJSON ?? ""
-            }
-            if !hadArgs, hasAccountableToolPayload(argsJSON) {
-                toolTrackingHooks.addToolInputTokens(argsJSON, session)
-            }
-            session.replaceItem(at: index, with: updated)
-        } else if let index = correlatedToolResultItemIndex(
-            in: session,
-            storedToolName: storedToolName,
-            invocationID: invocationID,
-            argsJSON: argsJSON,
-            allowNameOnlyFallback: false
-        ) {
-            var updated = session.items[index]
-            let hadArgs = hasAccountableToolPayload(updated.toolArgsJSON)
-            if let existingInvocationID = updated.toolInvocationID,
-               existingInvocationID != invocationID
-            {
-                recordProviderInvocation(existingInvocationID, forTrackerInvocationID: invocationID, tabID: session.tabID)
-                removeProviderPlaceholderInvocation(existingInvocationID, tabID: session.tabID)
-            } else {
-                updated.toolInvocationID = invocationID
-            }
-            updated.toolName = storedToolName
-            updated.toolArgsJSON = argsJSON ?? updated.toolArgsJSON
-            if !hadArgs, hasAccountableToolPayload(argsJSON) {
-                toolTrackingHooks.addToolInputTokens(argsJSON, session)
-            }
-            session.replaceItem(at: index, with: updated)
-        } else {
-            if hasAccountableToolPayload(argsJSON) {
-                toolTrackingHooks.addToolInputTokens(argsJSON, session)
-            }
-            let toolItem = AgentChatItem.toolCall(
-                name: storedToolName,
-                invocationID: invocationID,
-                argsJSON: argsJSON,
-                sequenceIndex: session.nextSequenceIndex
-            )
-            session.appendItem(toolItem)
-        }
-        toolTrackingHooks.requestUIRefresh(session.tabID, false)
-        toolTrackingHooks.scheduleSave(session.tabID)
-    }
-
-    private func handleTrackerToolResult(
-        invocationID: UUID,
-        toolName: String,
-        args: [String: Value]?,
-        resultJSON: String,
-        isError: Bool,
-        session: AgentTabSession
-    ) {
-        guard AgentToolTrackingSupport.isRepoPromptTool(toolName) else { return }
-        guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(toolName) else { return }
-        #if DEBUG
-            if MCPIntegrationHelper.normalizedRepoPromptToolName(toolName) == "agent_run" {
-                print("[ACPAgentRunToolTracking] ACP tracker result session=\(session.activeAgentSessionID?.uuidString ?? "nil") invocation=\(invocationID.uuidString) tool=\(toolName) isError=\(isError) resultChars=\(resultJSON.count) itemCountBefore=\(session.items.count)")
-            }
-        #endif
-        toolTrackingHooks.flushPendingAssistantDelta(session)
-        toolTrackingHooks.endActiveAssistantSegment(session)
-        toolTrackingHooks.endActiveReasoningSegment(session)
-        let argsJSON = AgentToolTrackingController.encodeArgsToJSON(args)
-        let storedToolName = MCPIntegrationHelper.canonicalRepoPromptToolName(toolName) ?? toolName
-        let resolvedInvocationID = consumeProviderInvocation(forTrackerInvocationID: invocationID, tabID: session.tabID) ?? invocationID
-        if let index = correlatedToolResultItemIndex(
-            in: session,
-            storedToolName: storedToolName,
-            invocationID: resolvedInvocationID,
-            argsJSON: argsJSON,
-            allowNameOnlyFallback: true
-        ) {
-            var updated = session.items[index]
-            let hadResult = hasNonEmptyPayload(updated.toolResultJSON)
-            updated.kind = .toolResult
-            if let existingInvocationID = updated.toolInvocationID,
-               existingInvocationID != resolvedInvocationID
-            {
-                recordProviderInvocation(existingInvocationID, forTrackerInvocationID: invocationID, tabID: session.tabID)
-            } else {
-                updated.toolInvocationID = resolvedInvocationID
-            }
-            updated.toolName = storedToolName
-            updated.toolResultJSON = resultJSON
-            updated.toolArgsJSON = argsJSON ?? updated.toolArgsJSON
-            updated.toolIsError = isError
-            updated.text = resultJSON
-            if !hadResult, hasNonEmptyPayload(resultJSON) {
-                toolTrackingHooks.addToolOutputTokens(resultJSON, session)
-            }
-            session.replaceItem(at: index, with: updated)
-        } else {
-            if hasNonEmptyPayload(resultJSON) {
-                toolTrackingHooks.addToolOutputTokens(resultJSON, session)
-            }
-            var toolResultItem = AgentChatItem.toolResult(
-                name: storedToolName,
-                invocationID: resolvedInvocationID,
-                resultJSON: resultJSON,
-                isError: isError,
-                sequenceIndex: session.nextSequenceIndex
-            )
-            toolResultItem.toolArgsJSON = argsJSON
-            session.appendItem(toolResultItem)
-        }
-        toolTrackingHooks.requestUIRefresh(session.tabID, false)
-        toolTrackingHooks.scheduleSave(session.tabID)
-    }
-
-    private func indexedThenActiveTurnToolCandidates(
-        indexedIndices: [Int],
-        session: AgentTabSession,
-        where predicate: (AgentChatItem) -> Bool
-    ) -> (indices: [Int], inspectedItemCount: Int, usedFallbackScan: Bool) {
-        let indexedMatches = indexedIndices.filter { predicate(session.items[$0]) }
-        if !indexedMatches.isEmpty || !indexedIndices.isEmpty {
-            return (indexedMatches, indexedIndices.count, false)
-        }
-        let fallback = session.activeTurnToolItemIndices(where: predicate)
-        return (
-            fallback.indices,
-            indexedIndices.count + fallback.scannedItemCount,
-            !fallback.indices.isEmpty
-        )
-    }
-
-    private func correlatedToolCallItemIndex(
-        in session: AgentTabSession,
-        storedToolName: String,
-        invocationID: UUID?,
-        argsJSON: String?,
-        allowNameOnlyFallback: Bool
-    ) -> Int? {
-        var inspectedItemCount = 0
-        if let invocationID {
-            let candidates = indexedThenActiveTurnToolCandidates(
-                indexedIndices: session.indexedToolItemIndices(invocationID: invocationID),
-                session: session,
-                where: {
-                    $0.kind == .toolCall
-                        && $0.toolInvocationID == invocationID
-                        && self.shouldUpdateExistingToolCall(
-                            $0,
-                            storedToolName: storedToolName,
-                            argsJSON: argsJSON,
-                            tabID: session.tabID
-                        )
-                }
-            )
-            inspectedItemCount += candidates.inspectedItemCount
-            if let index = candidates.indices.last {
-                MCPToolObserverAttributionContext.record(
-                    correlationPath: candidates.usedFallbackScan ? "invocation_id_active_turn_scan" : "invocation_id",
-                    scannedItemCount: inspectedItemCount
-                )
-                return index
-            }
-        }
-        if let argsJSON {
-            let signature = toolInvocationSignature(toolName: storedToolName, argsJSON: argsJSON)
-            let candidates = indexedThenActiveTurnToolCandidates(
-                indexedIndices: session.indexedToolItemIndices(
-                    signature: signature,
-                    pendingCallsOnly: true
-                ),
-                session: session,
-                where: {
-                    $0.kind == .toolCall
-                        && self.toolInvocationSignature(toolName: $0.toolName, argsJSON: $0.toolArgsJSON) == signature
-                }
-            )
-            inspectedItemCount += candidates.inspectedItemCount
-            if let index = candidates.indices.last {
-                MCPToolObserverAttributionContext.record(
-                    correlationPath: candidates.usedFallbackScan ? "signature_active_turn_scan" : "signature",
-                    scannedItemCount: inspectedItemCount
-                )
-                return index
-            }
-        }
-        if let argsJSON,
-           hasAccountableToolPayload(argsJSON)
-        {
-            let normalizedToolName = AgentTabSession.normalizedToolCorrelationName(storedToolName)
-            let placeholderCandidates = session.activeTurnToolItemIndices(where: { item in
-                item.kind == .toolCall
-                    && self.isProviderPlaceholderInvocation(item.toolInvocationID, tabID: session.tabID)
-                    && self.isPlaceholderToolArgs(item.toolArgsJSON)
-                    && AgentTabSession.normalizedToolCorrelationName(item.toolName) == normalizedToolName
-            })
-            inspectedItemCount += placeholderCandidates.scannedItemCount
-            if placeholderCandidates.indices.count == 1 {
-                MCPToolObserverAttributionContext.record(
-                    correlationPath: "placeholder_active_turn_scan",
-                    scannedItemCount: inspectedItemCount
-                )
-                return placeholderCandidates.indices[0]
-            }
-        }
-        if allowNameOnlyFallback {
-            let normalizedToolName = AgentTabSession.normalizedToolCorrelationName(storedToolName)
-            let fallback = session.activeTurnToolItemIndices(where: {
-                $0.kind == .toolCall
-                    && AgentTabSession.normalizedToolCorrelationName($0.toolName) == normalizedToolName
-            })
-            inspectedItemCount += fallback.scannedItemCount
-            MCPToolObserverAttributionContext.record(
-                correlationPath: fallback.lastIndex == nil ? "none" : "name_active_turn_scan",
-                scannedItemCount: inspectedItemCount
-            )
-            return fallback.lastIndex
-        }
-        MCPToolObserverAttributionContext.record(
-            correlationPath: "none",
-            scannedItemCount: inspectedItemCount
-        )
-        return nil
-    }
-
-    private func correlatedToolResultItemIndex(
-        in session: AgentTabSession,
-        storedToolName: String,
-        invocationID: UUID?,
-        argsJSON: String?,
-        allowNameOnlyFallback: Bool
-    ) -> Int? {
-        var inspectedItemCount = 0
-        if let invocationID {
-            let callCandidates = indexedThenActiveTurnToolCandidates(
-                indexedIndices: session.indexedToolItemIndices(invocationID: invocationID),
-                session: session,
-                where: {
-                    $0.kind == .toolCall
-                        && $0.toolInvocationID == invocationID
-                        && self.shouldUpdateExistingToolCall(
-                            $0,
-                            storedToolName: storedToolName,
-                            argsJSON: argsJSON,
-                            tabID: session.tabID
-                        )
-                }
-            )
-            inspectedItemCount += callCandidates.inspectedItemCount
-            if let index = callCandidates.indices.last {
-                MCPToolObserverAttributionContext.record(
-                    correlationPath: callCandidates.usedFallbackScan
-                        ? "invocation_id_call_active_turn_scan"
-                        : "invocation_id_call",
-                    scannedItemCount: inspectedItemCount
-                )
-                return index
-            }
-            let resultCandidates = indexedThenActiveTurnToolCandidates(
-                indexedIndices: session.indexedToolItemIndices(invocationID: invocationID),
-                session: session,
-                where: {
-                    $0.kind == .toolResult
-                        && $0.toolInvocationID == invocationID
-                        && self.shouldUpdateExistingToolResult(
-                            $0,
-                            storedToolName: storedToolName,
-                            argsJSON: argsJSON,
-                            tabID: session.tabID
-                        )
-                }
-            )
-            inspectedItemCount += resultCandidates.inspectedItemCount
-            if let index = resultCandidates.indices.last {
-                MCPToolObserverAttributionContext.record(
-                    correlationPath: resultCandidates.usedFallbackScan
-                        ? "invocation_id_result_active_turn_scan"
-                        : "invocation_id_result",
-                    scannedItemCount: inspectedItemCount
-                )
-                return index
-            }
-        }
-        let signature = toolInvocationSignature(toolName: storedToolName, argsJSON: argsJSON)
-        if argsJSON != nil {
-            let signatureIndices = session.indexedToolItemIndices(signature: signature)
-            let callCandidates = indexedThenActiveTurnToolCandidates(
-                indexedIndices: signatureIndices,
-                session: session,
-                where: {
-                    $0.kind == .toolCall
-                        && self.toolInvocationSignature(toolName: $0.toolName, argsJSON: $0.toolArgsJSON) == signature
-                }
-            )
-            inspectedItemCount += callCandidates.inspectedItemCount
-            if let index = callCandidates.indices.last {
-                MCPToolObserverAttributionContext.record(
-                    correlationPath: callCandidates.usedFallbackScan
-                        ? "signature_call_active_turn_scan"
-                        : "signature_call",
-                    scannedItemCount: inspectedItemCount
-                )
-                return index
-            }
-            let resultCandidates = indexedThenActiveTurnToolCandidates(
-                indexedIndices: signatureIndices,
-                session: session,
-                where: {
-                    $0.kind == .toolResult
-                        && self.toolInvocationSignature(toolName: $0.toolName, argsJSON: $0.toolArgsJSON) == signature
-                }
-            )
-            inspectedItemCount += resultCandidates.inspectedItemCount
-            if let index = resultCandidates.indices.last {
-                MCPToolObserverAttributionContext.record(
-                    correlationPath: resultCandidates.usedFallbackScan
-                        ? "signature_result_active_turn_scan"
-                        : "signature_result",
-                    scannedItemCount: inspectedItemCount
-                )
-                return index
-            }
-        }
-        if allowNameOnlyFallback {
-            let normalizedToolName = AgentTabSession.normalizedToolCorrelationName(storedToolName)
-            let fallback = session.activeTurnToolItemIndices(where: {
-                $0.kind == .toolCall
-                    && AgentTabSession.normalizedToolCorrelationName($0.toolName) == normalizedToolName
-            })
-            inspectedItemCount += fallback.scannedItemCount
-            MCPToolObserverAttributionContext.record(
-                correlationPath: fallback.lastIndex == nil ? "none" : "name_active_turn_scan",
-                scannedItemCount: inspectedItemCount
-            )
-            return fallback.lastIndex
-        }
-        MCPToolObserverAttributionContext.record(
-            correlationPath: "none",
-            scannedItemCount: inspectedItemCount
-        )
-        return nil
-    }
-
-    private func shouldUpdateExistingToolCall(
-        _ item: AgentChatItem,
-        storedToolName: String,
-        argsJSON: String?,
-        tabID: UUID
-    ) -> Bool {
-        guard item.kind == .toolCall else { return false }
-        return hasExactToolInvocationSignature(item, storedToolName: storedToolName, argsJSON: argsJSON)
-            || hasSameNormalizedToolName(item.toolName, storedToolName)
-            || isKnownProviderPlaceholder(item, tabID: tabID)
-    }
-
-    private func shouldUpdateExistingToolResult(
-        _ item: AgentChatItem,
-        storedToolName: String,
-        argsJSON: String?,
-        tabID: UUID
-    ) -> Bool {
-        guard item.kind == .toolResult else { return false }
-        if hasExactToolInvocationSignature(item, storedToolName: storedToolName, argsJSON: argsJSON) {
-            return true
-        }
-        switch AgentTranscriptToolNormalizer.status(for: item) {
-        case .pending, .running:
-            return hasSameNormalizedToolName(item.toolName, storedToolName)
-                || isKnownProviderPlaceholder(item, tabID: tabID)
-        case .success, .warning, .failed, .cancelled, .unknown:
-            return false
-        }
-    }
-
-    private func hasExactToolInvocationSignature(
-        _ item: AgentChatItem,
-        storedToolName: String,
-        argsJSON: String?
-    ) -> Bool {
-        toolInvocationSignature(toolName: item.toolName, argsJSON: item.toolArgsJSON)
-            == toolInvocationSignature(toolName: storedToolName, argsJSON: argsJSON)
-    }
-
-    private func hasSameNormalizedToolName(_ existingToolName: String?, _ incomingToolName: String) -> Bool {
-        let existing = MCPIntegrationHelper.normalizedRepoPromptToolName(existingToolName ?? "")
-        let incoming = MCPIntegrationHelper.normalizedRepoPromptToolName(incomingToolName)
-        return !existing.isEmpty && existing == incoming
-    }
-
-    private func isKnownProviderPlaceholder(_ item: AgentChatItem, tabID: UUID) -> Bool {
-        isProviderPlaceholderInvocation(item.toolInvocationID, tabID: tabID)
-            && isPlaceholderToolArgs(item.toolArgsJSON)
-    }
-
-    private func recordProviderInvocation(_ providerInvocationID: UUID, forTrackerInvocationID trackerInvocationID: UUID, tabID: UUID) {
-        var mappings = acpProviderInvocationByTrackerInvocationIDByTabID[tabID, default: [:]]
-        mappings[trackerInvocationID] = providerInvocationID
-        acpProviderInvocationByTrackerInvocationIDByTabID[tabID] = mappings
-    }
-
-    private func recordProviderPlaceholderInvocationIfNeeded(_ invocationID: UUID?, argsJSON: String?, tabID: UUID) {
-        guard let invocationID, isPlaceholderToolArgs(argsJSON) else { return }
-        var placeholders = acpProviderPlaceholderInvocationIDsByTabID[tabID, default: []]
-        placeholders.insert(invocationID)
-        acpProviderPlaceholderInvocationIDsByTabID[tabID] = placeholders
-    }
-
-    private func removeProviderPlaceholderInvocation(_ invocationID: UUID?, tabID: UUID) {
-        guard let invocationID,
-              var placeholders = acpProviderPlaceholderInvocationIDsByTabID[tabID] else { return }
-        placeholders.remove(invocationID)
-        acpProviderPlaceholderInvocationIDsByTabID[tabID] = placeholders.isEmpty ? nil : placeholders
-    }
-
-    private func isProviderPlaceholderInvocation(_ invocationID: UUID?, tabID: UUID) -> Bool {
-        guard let invocationID else { return false }
-        return acpProviderPlaceholderInvocationIDsByTabID[tabID]?.contains(invocationID) == true
-    }
-
-    private func consumeProviderInvocation(forTrackerInvocationID trackerInvocationID: UUID, tabID: UUID) -> UUID? {
-        guard var mappings = acpProviderInvocationByTrackerInvocationIDByTabID[tabID] else { return nil }
-        let providerInvocationID = mappings.removeValue(forKey: trackerInvocationID)
-        acpProviderInvocationByTrackerInvocationIDByTabID[tabID] = mappings.isEmpty ? nil : mappings
-        return providerInvocationID
-    }
-
-    private func resetACPToolCorrelation(for tabID: UUID) {
-        acpProviderInvocationByTrackerInvocationIDByTabID[tabID] = nil
-        acpProviderPlaceholderInvocationIDsByTabID[tabID] = nil
-    }
-
-    private func toolInvocationSignature(toolName: String?, argsJSON: String?) -> String {
-        AgentTabSession.canonicalToolInvocationSignature(
-            toolName: toolName,
-            argsJSON: argsJSON
-        )
-    }
-
-    private func hasNonEmptyPayload(_ payload: String?) -> Bool {
-        payload?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-    }
-
-    private func hasAccountableToolPayload(_ payload: String?) -> Bool {
-        hasNonEmptyPayload(payload) && !isPlaceholderToolArgs(payload)
-    }
-
-    private func isPlaceholderToolArgs(_ payload: String?) -> Bool {
-        guard let payload = payload?.trimmingCharacters(in: .whitespacesAndNewlines), !payload.isEmpty else {
-            return true
-        }
-        return canonicalizedJSON(payload) == "{}"
-    }
-
-    private func canonicalizedJSON(_ raw: String?) -> String? {
-        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
-              let data = raw.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data)
-        else {
-            return raw?.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-
-        guard JSONSerialization.isValidJSONObject(object),
-              let canonicalData = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
-              let canonical = String(data: canonicalData, encoding: .utf8)
-        else {
-            return raw
-        }
-        return canonical
-    }
-
-    #if DEBUG
-        func testHandleTrackerToolCall(
-            invocationID: UUID,
-            toolName: String,
-            args: [String: Value]?,
-            session: AgentTabSession
-        ) {
-            handleTrackerToolCall(invocationID: invocationID, toolName: toolName, args: args, session: session)
-        }
-
-        func testHandleTrackerToolResult(
-            invocationID: UUID,
-            toolName: String,
-            args: [String: Value]?,
-            resultJSON: String,
-            isError: Bool,
-            session: AgentTabSession
-        ) {
-            handleTrackerToolResult(
-                invocationID: invocationID,
-                toolName: toolName,
-                args: args,
-                resultJSON: resultJSON,
-                isError: isError,
-                session: session
-            )
-        }
-
-        func testSyncACPSelectedModelFromRegistryIfNeeded(
-            agentKind: AgentProviderKind,
-            session: AgentTabSession
-        ) -> Bool {
-            syncACPSelectedModelFromRegistryIfNeeded(agentKind: agentKind, session: session)
-        }
-
-        static func testClassifyTransientTerminal(
-            state: AgentSessionRunState,
-            errorText: String?
-        ) async -> (
-            result: DomainAgentRunExecutionResult,
-            errorText: String?,
-            trace: [DomainAgentRunExecutionTraceEvent]
-        ) {
-            let operationResult: TransientOperationResult = switch state {
-            case .completed:
-                .completed
-            case .cancelled:
-                .cancelled
-            case .failed:
-                .failed(errorText: errorText)
-            default:
-                fatalError("Test requires a terminal ACP state")
-            }
-            let classification = await executeTransientOperation { operationResult }
-            return (
-                classification.report.result,
-                classification.errorText,
-                classification.report.trace
-            )
-        }
-
-        static func testClassifyTransientSupersession() async -> (
-            result: DomainAgentRunExecutionResult,
-            errorText: String?,
-            trace: [DomainAgentRunExecutionTraceEvent]
-        ) {
-            let classification = await executeTransientOperation { .superseded }
-            return (
-                classification.report.result,
-                classification.errorText,
-                classification.report.trace
-            )
-        }
-    #endif
-
-    // MARK: - Provider Stream Tool Event Handling
-
-    private func syncACPSelectedModelFromRegistryIfNeeded(
-        agentKind: AgentProviderKind,
-        session: AgentTabSession
-    ) -> Bool {
-        guard let providerID = agentKind.acpProviderID,
-              let snapshot = AgentACPModelRegistry.shared.resolvedSnapshot(for: providerID)
-        else {
-            return false
-        }
-        let selectedModelRaw = session.selectedModelRaw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let selectedIsDefault = selectedModelRaw.isEmpty
-            || selectedModelRaw.caseInsensitiveCompare(AgentModel.defaultModel.rawValue) == .orderedSame
-        let selectedOption = snapshot.option(matching: selectedModelRaw)
-        let selectedIsPlaceholder = selectedIsDefault || selectedOption?.isPlaceholderDefault == true
-        guard selectedIsPlaceholder else { return false }
-        if let preferredModelRaw = snapshot.preferredModelRaw,
-           session.selectedModelRaw.caseInsensitiveCompare(preferredModelRaw) != .orderedSame
-        {
-            session.selectedModelRaw = preferredModelRaw
-            return true
-        }
-        if !snapshot.contains(rawModel: session.selectedModelRaw) {
-            session.selectedModelRaw = AgentModelCatalog.defaultModelRaw(for: agentKind)
-            return true
-        }
-        return false
-    }
-
-    @discardableResult
-    func handleToolStreamEvent(
-        _ event: AgentToolStreamEvent,
-        session: AgentTabSession
-    ) -> Bool {
-        // ACP provider events carry the provider's tool invocation IDs, while the
-        // MCP tracker sees RepoPrompt's internal invocation IDs. Render explicit
-        // RepoPrompt tool cards here so AgentModeViewModel can remain provider-neutral.
-        switch event {
-        case let .toolCall(call):
-            guard AgentToolTrackingSupport.isRepoPromptTool(call.toolName) else { return false }
-            guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(call.toolName) else { return true }
-            #if DEBUG
-                if MCPIntegrationHelper.normalizedRepoPromptToolName(call.toolName) == "agent_run" {
-                    print("[ACPAgentRunToolTracking] ACP provider tool_call session=\(session.activeAgentSessionID?.uuidString ?? "nil") invocation=\(call.invocationID?.uuidString ?? "nil") tool=\(call.toolName) argsChars=\(call.argsJSON?.count ?? 0) itemCountBefore=\(session.items.count)")
-                }
-            #endif
-            toolTrackingHooks.flushPendingAssistantDelta(session)
-            toolTrackingHooks.endActiveAssistantSegment(session)
-            toolTrackingHooks.endActiveReasoningSegment(session)
-            let storedToolName = MCPIntegrationHelper.canonicalRepoPromptToolName(call.toolName) ?? call.toolName
-            if let index = correlatedToolCallItemIndex(
-                in: session,
-                storedToolName: storedToolName,
-                invocationID: call.invocationID,
-                argsJSON: call.argsJSON,
-                allowNameOnlyFallback: false
-            ) {
-                var updated = session.items[index]
-                let hadArgs = hasAccountableToolPayload(updated.toolArgsJSON)
-                if let trackerInvocationID = updated.toolInvocationID,
-                   let providerInvocationID = call.invocationID,
-                   trackerInvocationID != providerInvocationID
-                {
-                    recordProviderInvocation(providerInvocationID, forTrackerInvocationID: trackerInvocationID, tabID: session.tabID)
-                    updated.toolInvocationID = providerInvocationID
-                } else {
-                    updated.toolInvocationID = updated.toolInvocationID ?? call.invocationID
-                }
-                updated.toolName = storedToolName
-                updated.toolArgsJSON = call.argsJSON ?? updated.toolArgsJSON
-                if updated.kind == .toolCall {
-                    updated.text = call.argsJSON ?? ""
-                }
-                if !hadArgs, hasAccountableToolPayload(call.argsJSON) {
-                    toolTrackingHooks.addToolInputTokens(call.argsJSON, session)
-                }
-                session.replaceItem(at: index, with: updated)
-            } else if let index = correlatedToolResultItemIndex(
-                in: session,
-                storedToolName: storedToolName,
-                invocationID: call.invocationID,
-                argsJSON: call.argsJSON,
-                allowNameOnlyFallback: false
-            ) {
-                var updated = session.items[index]
-                let hadArgs = hasAccountableToolPayload(updated.toolArgsJSON)
-                if let trackerInvocationID = updated.toolInvocationID,
-                   let providerInvocationID = call.invocationID,
-                   trackerInvocationID != providerInvocationID
-                {
-                    recordProviderInvocation(providerInvocationID, forTrackerInvocationID: trackerInvocationID, tabID: session.tabID)
-                    updated.toolInvocationID = providerInvocationID
-                } else {
-                    updated.toolInvocationID = updated.toolInvocationID ?? call.invocationID
-                }
-                updated.toolName = storedToolName
-                updated.toolArgsJSON = call.argsJSON ?? updated.toolArgsJSON
-                if !hadArgs, hasAccountableToolPayload(call.argsJSON) {
-                    toolTrackingHooks.addToolInputTokens(call.argsJSON, session)
-                }
-                session.replaceItem(at: index, with: updated)
-            } else {
-                if hasAccountableToolPayload(call.argsJSON) {
-                    toolTrackingHooks.addToolInputTokens(call.argsJSON, session)
-                }
-                let toolItem = AgentChatItem.toolCall(
-                    name: storedToolName,
-                    invocationID: call.invocationID,
-                    argsJSON: call.argsJSON,
-                    sequenceIndex: session.nextSequenceIndex
-                )
-                session.appendItem(toolItem)
-                recordProviderPlaceholderInvocationIfNeeded(call.invocationID, argsJSON: call.argsJSON, tabID: session.tabID)
-            }
-            toolTrackingHooks.requestUIRefresh(session.tabID, false)
-            toolTrackingHooks.scheduleSave(session.tabID)
-            return true
-
-        case let .toolResult(result):
-            guard AgentToolTrackingSupport.isRepoPromptTool(result.toolName) else { return false }
-            guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(result.toolName) else { return true }
-            #if DEBUG
-                if MCPIntegrationHelper.normalizedRepoPromptToolName(result.toolName) == "agent_run" {
-                    print("[ACPAgentRunToolTracking] ACP provider tool_result session=\(session.activeAgentSessionID?.uuidString ?? "nil") invocation=\(result.invocationID?.uuidString ?? "nil") tool=\(result.toolName) isError=\(result.isError) resultChars=\(result.resultJSON.count) itemCountBefore=\(session.items.count)")
-                }
-            #endif
-            toolTrackingHooks.flushPendingAssistantDelta(session)
-            toolTrackingHooks.endActiveAssistantSegment(session)
-            toolTrackingHooks.endActiveReasoningSegment(session)
-            removeProviderPlaceholderInvocation(result.invocationID, tabID: session.tabID)
-            let storedToolName = MCPIntegrationHelper.canonicalRepoPromptToolName(result.toolName) ?? result.toolName
-            if let index = correlatedToolResultItemIndex(
-                in: session,
-                storedToolName: storedToolName,
-                invocationID: result.invocationID,
-                argsJSON: result.argsJSON,
-                allowNameOnlyFallback: true
-            ) {
-                var updated = session.items[index]
-                let hadResult = hasNonEmptyPayload(updated.toolResultJSON)
-                updated.kind = .toolResult
-                updated.toolName = storedToolName
-                updated.toolInvocationID = updated.toolInvocationID ?? result.invocationID
-                updated.toolResultJSON = result.resultJSON
-                updated.toolArgsJSON = result.argsJSON ?? updated.toolArgsJSON
-                updated.toolIsError = result.isError
-                updated.text = result.resultJSON
-                if !hadResult, hasNonEmptyPayload(result.resultJSON) {
-                    toolTrackingHooks.addToolOutputTokens(result.resultJSON, session)
-                }
-                session.replaceItem(at: index, with: updated)
-            } else {
-                if hasNonEmptyPayload(result.resultJSON) {
-                    toolTrackingHooks.addToolOutputTokens(result.resultJSON, session)
-                }
-                var toolResultItem = AgentChatItem.toolResult(
-                    name: storedToolName,
-                    invocationID: result.invocationID,
-                    resultJSON: result.resultJSON,
-                    isError: result.isError,
-                    sequenceIndex: session.nextSequenceIndex
-                )
-                toolResultItem.toolArgsJSON = result.argsJSON
-                session.appendItem(toolResultItem)
-            }
-            toolTrackingHooks.requestUIRefresh(session.tabID, false)
-            toolTrackingHooks.scheduleSave(session.tabID)
-            return true
-
-        case let .legacyEvent(legacy):
-            guard AgentToolTrackingSupport.isRepoPromptTool(legacy.toolName) else { return false }
-            guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(legacy.toolName) else { return true }
-            toolTrackingHooks.flushPendingAssistantDelta(session)
-            toolTrackingHooks.endActiveAssistantSegment(session)
-            toolTrackingHooks.endActiveReasoningSegment(session)
-            let storedToolName = MCPIntegrationHelper.canonicalRepoPromptToolName(legacy.toolName) ?? legacy.toolName
-            let toolItem = AgentChatItem.toolCall(
-                name: storedToolName,
-                argsJSON: nil,
-                sequenceIndex: session.nextSequenceIndex
-            )
-            session.appendItem(toolItem)
-            toolTrackingHooks.requestUIRefresh(session.tabID, false)
-            toolTrackingHooks.scheduleSave(session.tabID)
-            return true
-        }
     }
 }

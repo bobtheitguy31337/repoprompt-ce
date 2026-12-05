@@ -19,12 +19,40 @@ The generated bundle is the upstream authority. It is never checked in or hand-e
 contract at `Scripts/Fixtures/codex-app-server-contract.json` records only the fields RPCE sends or
 consumes at its current integration boundary.
 
+## Local rollout storage
+
+The bundled app-server starts with `-c features.local_thread_store_compression=true`,
+without rewriting `config.toml`. The [Codex 0.137.0 release](https://github.com/openai/codex/releases/tag/rust-v0.137.0)
+added `.jsonl.zst` reads, materialization before append, and cold-rollout compression.
+The 0.170.0 pin has this feature off by default.
+
+Codex’s [native worker](https://github.com/openai/codex/blob/rust-v0.170.0/codex-rs/rollout/src/compression.rs)
+processes existing and future cold rollouts in `sessions` and `archived_sessions` (at
+least seven days old). It coordinates same-home workers, skips active Codex writers,
+checks the source for changes, and verifies and syncs a same-directory temp file
+before atomic, no-clobber publication. It removes the original only after
+publication. An open read-only descriptor can still read its original inode.
+Debug and Release use separate managed homes. Do not use a pre-lock or other
+noncooperating writer in a home where compression is enabled.
+
+Codex owns listing, resume, and append. RepoPrompt's read-only command-status
+reconciliation handles either representation, preferring plain JSONL if both
+exist. This does not touch `~/.codex`, the native `session_index.jsonl` append
+log, Agent Mode session persistence, or debugging exports. Custom runtime
+compression settings are not changed.
+
 ## Version contract
 
-- The contract floor is **Codex CLI 0.147.0**.
-- Local validation accepts 0.147.0 or newer so a developer can detect drift before CI moves.
-- CI installs exactly `@openai/codex@0.147.0`, making the required check deterministic.
+- The contract floor is **Codex CLI 0.170.0**.
+- Local validation accepts 0.170.0 or newer so a developer can detect drift before CI moves.
+- CI installs exactly `@openai/codex@0.170.0`, making the required check deterministic.
 - The gate fails before generation when the installed CLI is older than the floor.
+
+This schema baseline and exact CI pin are distinct from
+`CodexRuntimeAuthority.minimumExternalVersion`, the compatibility floor for an explicitly selected
+custom executable. The external floor is 0.155.0 because custom executables share the managed
+rollout store and need to participate in the same writer lock as native compression. This is a
+storage compatibility requirement, not a change to the app-server schema baseline.
 
 When advancing Codex, install the intended version, run the gate, reconcile RPCE with the generated
 schema, then update the CI pin and contract floor together. Do not copy the complete generated
@@ -35,8 +63,9 @@ requirement.
 
 The initial projection covers:
 
-- the client requests RPCE sends for initialization, model discovery, thread lifecycle, goals,
-  turns, interruption, steering, compaction, and the optional memory-mode setting;
+- the client requests RPCE sends for initialization, model discovery, hook discovery, hook-trust
+  config writes, the effective-config read that preserves configured developer instructions, thread
+  lifecycle, goals, turns, interruption, steering, compaction, and the optional memory-mode setting;
 - request fields RPCE always or conditionally emits, including nested initialize metadata, turn-input
   variants, sandbox-policy variants, and detection of newly required upstream fields;
 - incoming parameter and response paths RPCE reads, with explicit required, optional, conditional,
@@ -52,7 +81,14 @@ The versioned contract is fail-closed: missing or unknown keys are errors. Metho
 local `$ref`, `allOf`, `oneOf`, and `anyOf` composition and accepts both single-value `enum`
 and `const` discriminators, so upstream organizational refactors do not create false removals.
 
-The hardened 0.147.0 baseline checks 42 methods, 186 parameter paths, and 78 response paths. A failure names
+For `config/batchWrite`, the generated `ConfigEdit.value` schema is unconstrained (`true`), so the
+gate declares the closest available projection, `edits[].value`; the dynamic
+hook-key → `{trusted_hash}` object shape cannot be expressed by the current checker.
+
+After a trust write, the post-write `hooks/list` result is the semantic success authority;
+`config/batchWrite.status` alone is not.
+
+The current 0.170.0 baseline checks 48 methods, 230 parameter paths, and 143 response paths. A failure names
 the union, method, and exact missing field, required field, response path, or enum value.
 
 This is intentionally not a complete protocol mirror. New upstream methods do not fail the gate
@@ -73,7 +109,7 @@ differences:
    eligibility, but resume config does not reconcile an existing stored thread's persisted mode. RPCE
    therefore calls experimental `thread/memoryMode/set` with `enabled` or `disabled` before
    `thread/resume` so resumed startup observes the requested mode. It does not issue a redundant
-   post-start request. The 0.147.0 runtime floor and `experimentalApi` initialization capability make
+   post-start request. The 0.156.1 schema floor and `experimentalApi` initialization capability make
    resume reconciliation a required contract rather than an optional compatibility fallback.
 6. The generated `goal.status` enum includes `blocked` and `usageLimited`, while RPCE previously
    rejected both as invalid responses. The same six-value enum is also declared for
@@ -133,6 +169,107 @@ The bounded comparison also recorded these explicit gaps rather than hiding them
 - `item/tool/call` is recognized but deliberately rejected with a JSON-RPC error because RPCE does
   not implement dynamic client-side tool execution; therefore the success response is not part of
   this contract.
+
+## 0.149.0 rotation findings (2026-08-21)
+
+The repository candidate flow verified both official `rust-v0.149.0` macOS packages, including
+their complete layouts, architectures, OpenAI signing identities, and trusted timestamps. The
+pinned CLI passes the bounded app-server projection. Upstream changed a hook `command` from
+optional and nullable to conditionally present but non-null when present; RepoPrompt's decoder
+already accepts that bounded shape.
+
+Codex 0.149.0 also changes upstream app and plugin availability. RepoPrompt does not inherit those
+runtime defaults: `features.apps`, `features.plugins`, `features.tool_call_mcp_elicitation`, and
+`features.tool_suggest` are explicitly false on every Codex launch/config surface by default. Four
+independent, human-owned settings can enable these capabilities separately for directly started
+native Agent Mode app-server sessions. Each setting is absent/default false and is intentionally
+absent from the MCP `app_settings` catalog. Standard chat, headless exec, and every MCP-related
+Agent Mode session force all four false for the session lifetime, including after live control ends.
+
+## 0.156.0 rotation findings (2026-09-23)
+
+The repository candidate flow found and intentionally reviewed one package-policy change:
+both official `rust-v0.156.0` macOS packages add the same native voice runtime under
+`codex-resources/voice/`. The reviewed manifest pins its complete 52-entry tree, all 30
+thin Mach-Os per target, official archive/checksum digests, normalized payload hashes, and
+OpenAI signing metadata. Release re-signing preserves audio input only for the voice host;
+all other new voice libraries and plugins receive no entitlements.
+
+The exact 0.156.0 CLI passes the bounded experimental projection unchanged at 45 methods,
+193 parameter paths, and 93 response paths. No new outgoing request requires 0.156.0, so
+explicit custom runtimes from the separately proven 0.149.0 compatibility floor remain
+supported. The schema contract and CI pin move to 0.156.0 to keep deterministic validation
+aligned with the bundled runtime, without adding a version adapter or weakening checks.
+
+Upstream `LICENSE` and `NOTICE` remain byte-identical to the previous copies. The new voice
+runtime ships its own notice, source provenance, and licences for GStreamer, GLib, Opus,
+PCRE2/SLJIT, libffi, proxy-libintl, and zlib; exact copies are included in the flat Codex
+legal inventory and covered by its `SHA256SUMS`.
+
+## 0.156.1 patch rotation findings (2026-09-23)
+
+The official `rust-v0.156.1` macOS packages preserve the 52-entry layout, 30-Mach-O
+inventory, signing identities, and closed-world entitlement profile of 0.156.0.
+The bounded experimental app-server projection remains unchanged at 45 methods,
+193 parameter paths, and 93 response paths. The exact schema/CI pin advances to
+0.156.1; the separately proven external-runtime compatibility floor remains 0.149.0.
+
+Upstream `LICENSE` and `NOTICE` and the packaged voice notice, source manifest, and
+licences are byte-identical to 0.156.0. The patch release adds GPT-6 Sol and Luna to
+Codex's model catalog; model availability remains runtime-discovered rather than
+hard-coded by RepoPrompt.
+
+## 0.159.0 rotation findings (2026-09-29)
+
+The official `rust-v0.159.0` macOS packages preserve the 52-entry layout, 30-Mach-O
+inventory, signing identities, and closed-world entitlement profile of 0.156.1.
+The exact official arm64 CLI passes the unchanged experimental app-server projection
+at 45 methods, 193 parameter paths, and 93 response paths. The bundle, schema floor,
+and exact CI pin advance together; the external-runtime floor remains 0.149.0 because
+no newly consumed protocol requirement was identified.
+
+Upstream `LICENSE` and `NOTICE` and the packaged voice notice, source manifest, and
+licences remain byte-identical to 0.156.1. A direct CLI comparison with the same
+eligible ChatGPT account established GPT-6.1 Sol discovery and execution with 0.159.0,
+while 0.156.1 omitted the model and rejected its explicit request. Model availability
+and reasoning efforts continue to come from runtime discovery. The earliest compatible
+CLI version was not established, and these artifact/schema checks alone do not prove
+upgraded-app behavior.
+
+## 0.164.0 rotation findings (2026-10-26)
+
+The exact official arm64 CLI passes the unchanged experimental app-server projection
+at 47 methods, 217 parameter paths, and 125 response paths. The bundle, schema floor,
+and exact CI installer advance together. The external-runtime floor stays at 0.149.0:
+this rotation introduces no new consumed request or compatibility shim.
+
+Both official macOS packages remove the three Zsh layout entries and its executable
+from the Mach-O inventory. This is a manually reviewed artifact-policy change, not a
+relaxation of the candidate tool's layout-drift gate. The remaining paths, executable
+modes, architecture policy, OpenAI signing identities, and closed-world entitlement
+profiles remain enforced. Upstream `LICENSE`/`NOTICE` and the packaged voice legal
+inventory remain unchanged; the obsolete Zsh licence is removed.
+
+The release includes [upstream PR #55991](https://github.com/openai/codex/pull/55991),
+correcting retained reasoning being counted again in Responses Lite usage and
+triggering premature compaction. This does not establish the social-media post's
+numeric example or a universal context-window size. Artifact and schema checks alone
+do not demonstrate long-context behavioral improvement.
+
+## 0.170.0 rotation findings (2026-11-18)
+
+The official arm64 CLI passes the experimental projection at 48 methods,
+230 parameter paths, and 143 response paths. The bounded MCP import schema
+matches the new upstream config schema after removing descriptions and defaults.
+The bundled pin, schema floor, and exact CI installer advance together.
+The external runtime floor stays at 0.149.0.
+
+Both official macOS packages add a signed `bin/codex-exec-server`. Its
+release-signing entitlement profile is empty. The voice source inventory
+now identifies PCRE2 10.48.
+
+GPT-6.2 Sol and Astra are discovered through `model/list`, including
+the reasoning efforts and account-specific speed tiers the server advertises.
 
 ## Files and tests
 

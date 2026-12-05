@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import RepoPromptAIContracts
 import RepoPromptHeadlessRuntime
 import RepoPromptServiceProtocol
 
@@ -21,12 +22,15 @@ final class AgentModeAuthorityAdapter {
     private init() {}
 
     func ensureSession(
-        _ session: AgentModeViewModel.TabSession,
+        _ session: AgentTabSession,
         workspace: WorkspaceModel,
         excludingCurrentUserMessage: String? = nil
     ) async throws -> AuthoritySessionSnapshot {
         guard let sessionID = session.activeAgentSessionID else {
             throw ServiceAPIError(code: .invalidRequest, message: "Agent tab has no persistent session identity")
+        }
+        guard let provider = Self.providerKind(session.selectedAgent) else {
+            throw ServiceAPIError(code: .invalidRequest, message: "Provider unavailable to the portable Agent authority")
         }
         let authority = try await AppAgentAuthorityComposition.shared.authority()
         let rootSessionID: UUID = if let parentSessionID = session.parentSessionID {
@@ -73,7 +77,7 @@ final class AgentModeAuthorityAdapter {
             parentSessionID: session.parentSessionID,
             rootSessionID: rootSessionID,
             creator: actor,
-            provider: Self.providerKind(session.selectedAgent),
+            provider: provider,
             model: session.selectedModelRaw == AgentModel.defaultModel.rawValue ? nil : session.selectedModelRaw,
             visibility: .privateSession,
             transcript: Self.transcriptEntries(legacyItems, actor: actor),
@@ -86,7 +90,7 @@ final class AgentModeAuthorityAdapter {
     }
 
     func startProviderRun(
-        _ session: AgentModeViewModel.TabSession,
+        _ session: AgentTabSession,
         workspace: WorkspaceModel,
         userMessage: String,
         providerPrompt: String
@@ -121,7 +125,7 @@ final class AgentModeAuthorityAdapter {
     }
 
     func steerProviderRun(
-        _ session: AgentModeViewModel.TabSession,
+        _ session: AgentTabSession,
         text: String
     ) async throws -> AuthoritySessionSnapshot {
         guard let sessionID = session.activeAgentSessionID,
@@ -143,7 +147,7 @@ final class AgentModeAuthorityAdapter {
     }
 
     func cancelProviderRun(
-        _ session: AgentModeViewModel.TabSession
+        _ session: AgentTabSession
     ) async throws -> AuthoritySessionSnapshot {
         guard let sessionID = session.activeAgentSessionID,
               let binding = session.authorityRunBinding
@@ -163,7 +167,7 @@ final class AgentModeAuthorityAdapter {
     }
 
     func updatePermissions(
-        _ session: AgentModeViewModel.TabSession
+        _ session: AgentTabSession
     ) async throws -> ExecutionPermissionSnapshot {
         guard let sessionID = session.activeAgentSessionID else {
             throw ServiceAPIError(code: .notFound, message: "Session is not bound")
@@ -182,7 +186,7 @@ final class AgentModeAuthorityAdapter {
     }
 
     func answerInteraction(
-        _ session: AgentModeViewModel.TabSession,
+        _ session: AgentTabSession,
         interaction: InteractionSnapshot,
         payload: Data
     ) async throws -> InteractionSnapshot {
@@ -207,7 +211,7 @@ final class AgentModeAuthorityAdapter {
     }
 
     func replaceWorktrees(
-        _ session: AgentModeViewModel.TabSession,
+        _ session: AgentTabSession,
         workspace: WorkspaceModel,
         bindings: [AgentSessionWorktreeBinding]
     ) async throws -> AuthoritySessionSnapshot {
@@ -239,7 +243,7 @@ final class AgentModeAuthorityAdapter {
         return snapshot
     }
 
-    func startObserving(_ session: AgentModeViewModel.TabSession) {
+    func startObserving(_ session: AgentTabSession) {
         guard session.authorityProjectionTask == nil,
               let sessionID = session.activeAgentSessionID
         else { return }
@@ -265,7 +269,7 @@ final class AgentModeAuthorityAdapter {
     }
 
     func reloadAuthoritativeSnapshot(
-        _ session: AgentModeViewModel.TabSession,
+        _ session: AgentTabSession,
         after error: Error
     ) async {
         session.recordAuthorityFailure(error)
@@ -286,7 +290,7 @@ final class AgentModeAuthorityAdapter {
     /// mutation closure and cannot influence lifecycle settlement.
     private func applyAuthoritySnapshot(
         _ snapshot: AuthoritySessionSnapshot,
-        to session: AgentModeViewModel.TabSession
+        to session: AgentTabSession
     ) async {
         session.applyAuthoritySnapshot(snapshot)
         guard var context = session.mcpControlContext else { return }
@@ -395,13 +399,14 @@ final class AgentModeAuthorityAdapter {
         )
     }
 
-    private static func providerKind(_ value: AgentProviderKind) -> ProviderKind {
+    static func providerKind(_ value: AgentProviderKind) -> ProviderKind? {
         switch value {
         case .codexExec: .codex
         case .claudeCode, .claudeCodeGLM, .kimiCode, .customClaudeCompatible: .claudeCompatible
         case .openCode: .openCodeACP
         case .cursor: .cursorACP
         case .grokBuild: .grokBuildACP
+        case .antigravity, .devin: nil
         }
     }
 
@@ -443,7 +448,7 @@ final class AgentModeAuthorityAdapter {
     }
 
     private static func presentationPayloadForLatestHumanItem(
-        in session: AgentModeViewModel.TabSession,
+        in session: AgentTabSession,
         matching message: String
     ) -> Data? {
         guard let item = authoritativeItems(session).last(where: {
@@ -455,7 +460,7 @@ final class AgentModeAuthorityAdapter {
     }
 
     private static func authoritativeItems(
-        _ session: AgentModeViewModel.TabSession
+        _ session: AgentTabSession
     ) -> [AgentChatItem] {
         var rowsByID: [UUID: AgentChatItem] = [:]
         for item in AgentTranscriptIO.flattenFullTranscript(session.transcript) {

@@ -57,7 +57,7 @@ make dev-run    # coordinated build, package, stop existing RepoPrompt, and laun
 
 `make dev-run` routes through the developer daemon (see "Developer daemon / coordinated validation") and remains the ordinary FIFO coordinated launch path. For a user-directed newest lifecycle action, use `./conductor app relaunch`; the Finder launcher uses that operation when `python3` is available. The uncoordinated equivalents are `make run` or `./Scripts/run.sh`.
 
-Debug packaging may auto-detect an Apple Development signing identity for a valid local app signature, but auto-detected debug signing still uses ephemeral in-memory secure storage to avoid macOS Keychain prompts. Set an explicit `SIGN_IDENTITY="Apple Development: ..."` to opt in to persistent debug Keychain storage; `DEBUG_SECURE_STORAGE_BACKEND=keychain` is also supported for explicit debug storage opt-in when the signed app has a TeamIdentifier. If no stable identity is available, set `ALLOW_ADHOC_SIGNING=1` to build an ad-hoc debug app; ad-hoc debug builds use ephemeral in-memory secure storage, so API keys and secure permission changes do not persist across launches. Release packaging requires `SIGN_IDENTITY` and continues to use real Keychain storage.
+Debug packaging may auto-detect an Apple Development signing identity for a valid local app signature and persistent, team-isolated Keychain storage. Set `DEBUG_SECURE_STORAGE_BACKEND=alternate-in-memory` to opt out of persistence for a signed debug build. If no stable identity is available, set `ALLOW_ADHOC_SIGNING=1` to build an ad-hoc debug app; ad-hoc debug builds use ephemeral in-memory secure storage, so API keys and secure permission changes do not persist across launches. Release packaging requires `SIGN_IDENTITY` and continues to use real Keychain storage.
 
 ## Debug
 
@@ -98,17 +98,16 @@ authoritative.
 ```bash
 make xcode                  # generate and open
 make xcode-generate         # generate without opening
-make xcode-generator-test   # deterministic generator contract tests (default CI)
 make xcode-validate         # explicit full validation with xcodebuild -list
 make xcode-clean            # remove generated workspace metadata
 ```
 
-Default CI runs `make xcode-generator-test`; full `make xcode-validate` is explicit and runs through local `pr-ready` for Xcode workspace boundary changes or the dedicated `Xcode Workspace Validation` workflow.
+`make xcode-validate` is the canonical generated-workspace check and runs through local `pr-ready` for Xcode workspace boundary changes or the dedicated `Xcode Workspace Validation` workflow.
 
 Xcode 26.3 exposes the native `RepoPrompt` and `repoprompt-mcp` product schemes.
 Use `RepoPrompt CE App` and `RepoPrompt CE MCP` for conductor-coordinated debug
-products. `RepoPrompt CE Tests` delegates to conductor because `RepoPromptMCP`
-is executable-only and cannot back a native Xcode unit-test dependency. Do not
+products. `RepoPrompt CE Tests` delegates to conductor, which owns the sandboxed
+test environment the root suites require. Do not
 edit or commit `.build/xcode`, use these schemes for release/archive work, or
 assume canceling Xcode cancels a queued conductor job; inspect
 `./conductor job list` after cancellation. See
@@ -203,6 +202,48 @@ make dev-codex-schema-check                         # unlaned generated-schema c
 
 Lane detail: the mutating `format` daemon job also claims `build` (it rewrites files the compiler reads); non-mutating `format-check` and `lint` use only `style`; read-only `format-tools-status` is intentionally unlaned so it never queues behind a build.
 
+Conductor retains terminal job artifacts for up to 24 hours, with a target of
+200 terminal jobs per daemon after a one-hour grace period. Queued, running,
+and actively awaited jobs are not subject to these limits. Each new job log
+is capped at 16 MiB; when full it keeps the first 4 MiB and recent output, with
+an omission marker. The normal job result and timing receipt remain separate.
+
+An updated daemon checks storage at startup and roughly hourly, including when
+idle. `./conductor status` shows what it reclaimed. `./conductor storage report`
+is a read-only JSON estimate: it does not start or contact a daemon and does not
+purge the real store. It counts only files it can prove safe offline, not all
+bytes in the directory. Disk estimates are not guarantees of freed APFS blocks.
+State folders are keyed by resolved checkout path, not by job. An idle sibling
+bucket must pass its startup-lock and daemon-evidence checks before cleanup.
+Legacy buckets without checkout provenance, and buckets for still-existing
+checkouts, are eligible only for exact, expired artifacts with a matching terminal
+receipt. Missing checkouts with recorded provenance can also lose old incomplete
+logs after a clean stop. Evidence of a running daemon, a crash with stale process
+markers, unsafe paths, and unknown files is left alone. Tiny lock inodes and
+checkout records remain so older clients cannot acquire a different lock inode.
+A state-directory override opts out of sibling discovery. Socket overrides do
+not determine the storage path or bypass the daemon-evidence checks.
+
+The selected BuildCache store expires known seeds unused for 14 days and targets
+4 GiB across legacy and current entries. Set
+`REPOPROMPT_DEV_BUILD_CACHE_LIMIT_BYTES` in the daemon's startup environment;
+use the same setting for daemons sharing a cache. Active key holders defer
+eviction; unknown data is not counted as garbage. A queued build does not reserve
+a seed: it may take a cold build if the seed expires before it starts. The sweep
+removes known legacy seeds, seeds for missing checkouts, and seeds whose recorded
+source commit is missing locally or more than 100 commits behind the checkout's
+HEAD. An inconclusive Git probe does not establish obsolescence. Under budget
+pressure, prefer the newest seed per active checkout, then keep recently used
+seeds within the remaining budget. Seeds larger than the budget are not published.
+New seeds live
+under `checkout-v2/` (including in custom stores) so older sweepers cannot remove
+them; their keys include the resolved checkout path, since SwiftPM products can
+contain absolute paths. The eviction rename prevents even an interrupted sweep
+from exposing a partial seed. Cache locks and generation metadata are kept;
+repo `.build` directories, the debug app, and worktrees are not retention targets.
+An existing compatible daemon can keep serving old and new clients; the new
+policy takes effect when a daemon running the updated script starts normally.
+
 Daemon lanes coordinate daemon-submitted operations only; they do not freeze source files against editor changes, direct commands, or edits from another agent. Avoid starting a coordinated build or relaunch while another actor is editing the same checkout. If compilation fails because an input file was modified during the build, wait for edits/builds to settle before retrying; for stable compiler errors, fix them and retry. A compile/rebuild failure is not lifecycle supersession.
 
 Async/reconnectable jobs (so work survives reconnects and is shareable by key):
@@ -240,14 +281,14 @@ These do not claim daemon lanes or lifecycle supersession, so when multiple agen
 
 ## Source placement rules
 
-See `docs/architecture/source-layout.md` for the full ownership map and documented exceptions, and `docs/architecture/provider-plugins.md` for the Agent Mode provider plugin seam (Claude-compatible package, bridge/adapter layout, "add a new provider" recipe). In short:
+See `docs/architecture/source-layout.md` for the full ownership map and documented exceptions, and `docs/architecture/provider-plugins.md` for the Agent Mode provider plugin seam (Claude-compatible package, bridge/adapter layout, "add a new provider" recipe). Before changing Agent Mode cross-session oversight, read [`docs/architecture/agent-session-oversight-auto-wake.md`](docs/architecture/agent-session-oversight-auto-wake.md): it records the four disjoint owners, why a snooze suppresses admission but never delivery, and why the `.cancelledBeforeDispatch` tombstone is a transport fence whose dependency lives in a different file. In short:
 
 - The shipped `RepoPrompt` executable target lives under `Sources/RepoPromptExecutable` and must remain a one-file entry shell over the internal `RepoPromptApp` target; do not add implementation code there.
 - Product-flow code goes under `Sources/RepoPrompt/Features/<FeatureName>`.
 - App lifecycle, launch/configuration, command, and composition-root wiring stays under `Sources/RepoPrompt/App` in the `RepoPromptApp` target.
 - Cross-cutting service/platform substrate stays under `Sources/RepoPrompt/Infrastructure/<Area>` in the `RepoPromptApp` target.
 - App-wide notification names and root app views/view models belong under `Sources/RepoPrompt/App`.
-- Bridging-header-sensitive support stays under `Sources/RepoPrompt/Support` and is owned by `RepoPromptApp` unless `Package.swift` is updated in the same change.
+- No first-party target uses an Objective-C bridging header. C declarations live in a C target (for example `Sources/RepoPromptC/include`) and Swift files `import` that module explicitly.
 - Reusable UI, diffing, regex, networking, process, security, and utility substrate should use the narrowest `Sources/RepoPrompt/Infrastructure/<Area>` owner.
 - App-integrated diagnostics belong under `Sources/RepoPrompt/Features/Diagnostics` and need a documented entry point/purpose.
 - App/CLI protocol code shared by both products belongs under `Sources/RepoPromptShared`.

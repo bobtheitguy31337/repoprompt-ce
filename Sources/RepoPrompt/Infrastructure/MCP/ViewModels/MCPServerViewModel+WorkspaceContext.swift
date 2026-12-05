@@ -1,9 +1,10 @@
 import Foundation
+import RepoPromptWorkspaceContext
 
 extension MCPServerViewModel {
     @MainActor
     func buildTabWorkspaceContext(
-        context: TabContextSnapshot,
+        context: MCPTabContextSnapshot,
         include: Set<String>,
         display: FilePathDisplay,
         copyPresetOverride: CopyPreset? = nil,
@@ -199,11 +200,13 @@ extension MCPServerViewModel {
 
     @MainActor
     private func resolvedContextForExportSelectedFiles(
-        _ resolvedContext: ResolvedTabContextSnapshot?
-    ) async throws -> ResolvedTabContextSnapshot? {
+        route routeResources: MCPHostRouteResources,
+        _ resolvedContext: MCPResolvedTabContextSnapshot?
+    ) async throws -> MCPResolvedTabContextSnapshot? {
         if let resolvedContext { return resolvedContext }
         let metadata = await captureRequestMetadata()
         return try resolveTabContextSnapshot(
+            route: routeResources,
             from: metadata,
             toolName: "export_selected_files"
         )
@@ -211,17 +214,21 @@ extension MCPServerViewModel {
 
     @MainActor
     func buildExportSelectedFileInfos(
-        resolvedContext: ResolvedTabContextSnapshot? = nil,
+        route routeResources: MCPHostRouteResources,
+        resolvedContext: MCPResolvedTabContextSnapshot? = nil,
         cfg: PromptContextResolved,
         selectionOverride: StoredSelection? = nil,
-        display: FilePathDisplay
+        display: FilePathDisplay,
+        lookupContextOverride: WorkspaceLookupContext? = nil
     ) async throws -> [ToolResultDTOs.SelectedFileInfo] {
         guard cfg.includeFiles else { return [] }
         let tokens = TokenServices(owner: self)
         let effectiveCodeMapUsage = effectiveMCPCodeMapUsage(cfg.codeMapUsage)
-        let resolved = try await resolvedContextForExportSelectedFiles(resolvedContext)
+        let resolved = try await resolvedContextForExportSelectedFiles(route: routeResources, resolvedContext)
 
-        let lookupContext = if let snapshot = resolved?.snapshot {
+        let lookupContext = if let lookupContextOverride {
+            lookupContextOverride
+        } else if let snapshot = resolved?.snapshot {
             await lookupContext(for: snapshot)
         } else {
             WorkspaceLookupContext.visibleWorkspace
@@ -277,12 +284,17 @@ extension MCPServerViewModel {
     @MainActor
     func buildTabClipboardContent(
         cfg: PromptContextResolved,
-        context: TabContextSnapshot
-    ) async -> String {
+        context: MCPTabContextSnapshot,
+        lookupContextOverride: WorkspaceLookupContext? = nil
+    ) async throws -> String {
         // Use the resolved tab-scoped context directly.
         // Run-bound sessions and explicitly bound tabs should export from their bound tab
         // state, not from whichever compose tab happens to be active in the UI.
-        let lookupContext = await lookupContext(for: context)
+        let lookupContext = if let lookupContextOverride {
+            lookupContextOverride
+        } else {
+            await lookupContext(for: context)
+        }
         let effectivePromptText = context.promptText
         let store = promptVM.workspaceFileContextStore
         let reviewGitContext = await promptVM.freezePromptGitReviewContext(
@@ -320,32 +332,28 @@ extension MCPServerViewModel {
         )
         let includeMetaBlock = !combinedMeta.isEmpty
 
-        do {
-            return try await PromptContextPreAssemblyService.withResolved(
-                preAssemblyRequest
-            ) { preAssembly in
-                await PromptPackagingService.generateClipboardContent(
-                    metaInstructions: combinedMeta,
-                    userInstructions: cfg.includeUserPrompt ? effectivePromptText : "",
-                    files: preAssembly.entries,
-                    fileTreeContent: preAssembly.fileTreeContent,
-                    gitDiff: preAssembly.gitDiff,
-                    includeSavedPrompts: includeMetaBlock,
-                    includeFiles: cfg.includeFiles,
-                    includeUserPrompt: cfg.includeUserPrompt,
-                    filePathDisplay: self.promptVM.filePathDisplayOption,
-                    codemapPresentation: preAssembly.codemapPresentation,
-                    includeDatetimeInUserInstructions: self.promptVM.includeDatetimeInUserInstructions,
-                    promptSectionsOrder: self.promptVM.promptSectionsOrder,
-                    disabledPromptSections: self.promptVM.disabledPromptSections,
-                    duplicateUserInstructionsAtTop: self.promptVM.duplicateUserInstructionsAtTop,
-                    displayPathResolver: { entry in
-                        preAssembly.displayPath(for: entry)
-                    }
-                )
-            }
-        } catch {
-            return ""
+        return try await PromptContextPreAssemblyService.withResolved(
+            preAssemblyRequest
+        ) { preAssembly in
+            await PromptPackagingService.generateClipboardContent(
+                metaInstructions: combinedMeta,
+                userInstructions: cfg.includeUserPrompt ? effectivePromptText : "",
+                files: preAssembly.entries,
+                fileTreeContent: preAssembly.fileTreeContent,
+                gitDiff: preAssembly.gitDiff,
+                includeSavedPrompts: includeMetaBlock,
+                includeFiles: cfg.includeFiles,
+                includeUserPrompt: cfg.includeUserPrompt,
+                filePathDisplay: self.promptVM.filePathDisplayOption,
+                codemapPresentation: preAssembly.codemapPresentation,
+                includeDatetimeInUserInstructions: self.promptVM.includeDatetimeInUserInstructions,
+                promptSectionsOrder: self.promptVM.promptSectionsOrder,
+                disabledPromptSections: self.promptVM.disabledPromptSections,
+                duplicateUserInstructionsAtTop: self.promptVM.duplicateUserInstructionsAtTop,
+                displayPathResolver: { entry in
+                    preAssembly.displayPath(for: entry)
+                }
+            )
         }
     }
 }

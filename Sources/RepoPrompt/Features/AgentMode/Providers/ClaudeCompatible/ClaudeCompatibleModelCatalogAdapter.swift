@@ -1,4 +1,7 @@
 import Foundation
+import RepoPromptAgentProviderContracts
+import RepoPromptAIContracts
+import RepoPromptClaudeProvider
 
 /// Model-catalog seam for the Claude-compatible plugin path.
 ///
@@ -47,11 +50,30 @@ enum ClaudeCompatibleModelCatalogAdapter {
         availability: AgentModelCatalog.AvailabilityContext = .current,
         includeClaudeEffortVariants: Bool = true
     ) -> [AgentModelOption]? {
-        catalogSnapshot(
+        guard let snapshot = catalogSnapshot(
             for: agentKind,
             availability: availability,
             includeClaudeEffortVariants: includeClaudeEffortVariants
-        ).map { modelOptions(from: $0.options, for: agentKind) }
+        ) else { return nil }
+        let baseOptions = includeClaudeEffortVariants
+            ? catalogSnapshot(for: agentKind, availability: availability, includeClaudeEffortVariants: false)?.options ?? []
+            : []
+        return snapshot.options.map { option in
+            let parsed = ClaudeModelSpecifier(raw: option.rawValue)
+            let base = baseOptions.first { candidate in
+                candidate.rawValue == parsed.baseModel
+                    && candidate.supportedEffortLevels.contains(parsed.effortLevel?.rawValue ?? "")
+            }
+            let effort = parsed.effortLevel.flatMap { CodexReasoningEffort.parse($0.rawValue) }
+            return modelOption(
+                from: option,
+                for: agentKind,
+                effortVariant: base.flatMap { base in
+                    effort.map { AgentModelEffortVariant(baseModelRaw: base.rawValue, reasoningEffort: $0) }
+                },
+                supportedEffortRawValues: base?.supportedEffortLevels ?? option.supportedEffortLevels
+            )
+        }
     }
 
     static func modelOptions(
@@ -59,17 +81,6 @@ enum ClaudeCompatibleModelCatalogAdapter {
         for agentKind: AgentProviderKind
     ) -> [AgentModelOption] {
         pluginOptions.map { modelOption(from: $0, for: agentKind) }
-    }
-
-    static func pluginModelOption(from option: AgentModelOption) -> ClaudeCompatiblePluginModelOption {
-        ClaudeCompatiblePluginModelOption(
-            rawValue: option.rawValue,
-            displayName: option.displayName,
-            description: option.description,
-            isPlaceholderDefault: option.isPlaceholderDefault,
-            isProviderDefault: option.isProviderDefault,
-            supportedEffortLevels: []
-        )
     }
 
     static func compatibleBackendModelBehavior(
@@ -96,8 +107,11 @@ enum ClaudeCompatibleModelCatalogAdapter {
         forRequestedModelRaw rawModel: String?,
         agentKind: AgentProviderKind
     ) -> Int? {
-        guard let config = compatibleBackendConfig(for: agentKind),
-              let baseRaw = canonicalCompatibleBackendBaseRaw(rawModel, for: agentKind) else { return nil }
+        guard let config = compatibleBackendConfig(for: agentKind) else { return nil }
+        if let window = config.contextWindowTokens, ClaudeCompatibleBackendLimits.contextWindowTokens.contains(window) {
+            return window
+        }
+        guard let baseRaw = canonicalCompatibleBackendBaseRaw(rawModel, for: agentKind) else { return nil }
         let backendModelID = directBackendModelID(forCanonicalBaseRaw: baseRaw, agentKind: agentKind)
             ?? backendModelID(forCanonicalSlotRaw: baseRaw, config: config)
         return ClaudeCompatibleProviderRuntimeBridge.contextWindowTokens(forGLMBackendModelID: backendModelID)
@@ -243,14 +257,20 @@ enum ClaudeCompatibleModelCatalogAdapter {
         )
     }
 
-    private static func modelOption(from option: ClaudeCompatiblePluginModelOption, for agentKind: AgentProviderKind) -> AgentModelOption {
+    private static func modelOption(
+        from option: ClaudeCompatiblePluginModelOption,
+        for agentKind: AgentProviderKind,
+        effortVariant: AgentModelEffortVariant? = nil,
+        supportedEffortRawValues: [String]? = nil
+    ) -> AgentModelOption {
         AgentModelOption(
             rawValue: canonicalModelRaw(option.rawValue, for: agentKind),
             displayName: option.displayName,
             description: option.description,
             isPlaceholderDefault: option.isPlaceholderDefault,
             isProviderDefault: option.isProviderDefault,
-            supportedReasoningEfforts: option.supportedEffortLevels.compactMap(CodexReasoningEffort.parse)
+            supportedReasoningEffortRawValues: supportedEffortRawValues ?? option.supportedEffortLevels,
+            effortVariant: effortVariant
         )
     }
 
@@ -355,7 +375,7 @@ enum ClaudeCompatibleModelCatalogAdapter {
         }
     }
 
-    private static func compatibleBackendID(for agentKind: AgentProviderKind) -> ClaudeCodeCompatibleBackendID? {
+    static func compatibleBackendID(for agentKind: AgentProviderKind) -> ClaudeCodeCompatibleBackendID? {
         switch agentKind {
         case .claudeCodeGLM:
             .glmZAI
@@ -363,7 +383,7 @@ enum ClaudeCompatibleModelCatalogAdapter {
             .kimi
         case .customClaudeCompatible:
             .custom
-        case .claudeCode, .codexExec, .openCode, .cursor, .grokBuild:
+        case .claudeCode, .codexExec, .openCode, .cursor, .grokBuild, .antigravity, .devin:
             nil
         }
     }
@@ -376,7 +396,7 @@ enum ClaudeCompatibleModelCatalogAdapter {
         ClaudeCompatibleProviderRuntimeBridge.noModelRawValue(for: id)
     }
 
-    private static func normalizedRawModel(_ rawValue: String?) -> String? {
+    static func normalizedRawModel(_ rawValue: String?) -> String? {
         guard let rawValue else { return nil }
         let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -385,10 +405,16 @@ enum ClaudeCompatibleModelCatalogAdapter {
 
     /// Base model raw values (lowercased) that support the XHigh effort tier.
     private static let claudeXHighEligibleBaseRaws: Set<String> = [
+        AgentModel.claudeFable.rawValue.lowercased(),
+        AgentModel.claudeFable52.rawValue.lowercased(),
+        AgentModel.claudeFable51.rawValue.lowercased(),
         AgentModel.claudeFable5.rawValue.lowercased(),
+        AgentModel.claudeMythos51.rawValue.lowercased(),
+        AgentModel.claudeSonnet55.rawValue.lowercased(),
         AgentModel.claudeSonnet5.rawValue.lowercased(),
         AgentModel.claudeOpus.rawValue.lowercased(),
         AgentModel.claudeOpus1m.rawValue.lowercased(),
+        AgentModel.claudeOpus55.rawValue.lowercased(),
         AgentModel.claudeOpus5.rawValue.lowercased(),
         AgentModel.claudeOpus48.rawValue.lowercased(),
         AgentModel.claudeOpus47.rawValue.lowercased(),

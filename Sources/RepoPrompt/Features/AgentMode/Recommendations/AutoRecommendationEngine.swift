@@ -1,4 +1,6 @@
 import Foundation
+import RepoPromptAIContracts
+import RepoPromptSettingsCore
 
 // Import AIModel for type-safe model references
 
@@ -123,10 +125,17 @@ final class AutoRecommendationEngine {
     // MARK: - Chat Model Recommendation
 
     private func computeChatModelRecommendation(status: ProviderStatusSnapshot) -> ChatModelRecommendation? {
-        let inAppPlanning = BestPracticeProfiles.bestInAppPlanningReview
         let bestPlanning = BestPracticeProfiles.bestPlanning
-        let apiPlanningModelString = AIModel.gpt54Pro.rawValue
-        let apiPlanningModelLabel = AIModel.gpt54Pro.displayName
+        let codexPlanningRaw = Self.preferredCodexFamilyModelRaw(
+            "sol",
+            effort: .high,
+            fallback: .gpt61SolHigh
+        )
+        let codexPlanningModel = AIModel.codexCustom(name: codexPlanningRaw)
+        let codexPlanningLabel = AgentModelCatalog.displayName(for: codexPlanningRaw, agentKind: .codexExec)
+        let apiPlanningModel = AIModel.gpt61SolHigh
+        let apiPlanningModelString = apiPlanningModel.rawValue
+        let apiPlanningModelLabel = apiPlanningModel.displayName
 
         // Build available options
         var codexOption: ChatBackendOption?
@@ -138,8 +147,8 @@ final class AutoRecommendationEngine {
             codexOption = ChatBackendOption(
                 kind: .codex,
                 displayName: "Codex CLI (Recommended)",
-                modelString: inAppPlanning.modelString,
-                description: "\(inAppPlanning.modelLabel) – strong reasoning with practical limits",
+                modelString: codexPlanningModel.rawValue,
+                description: "\(codexPlanningLabel) – strong reasoning with practical limits",
                 tradeoffs: [
                     "• Strong reasoning without extended wait times",
                     "• Won't exhaust weekly usage limits quickly",
@@ -148,8 +157,7 @@ final class AutoRecommendationEngine {
             )
         }
 
-        // OpenAI API option - shows reasoning but higher cost. GPT-5.6 Sol is ChatGPT Pro export/planning guidance,
-        // not an OpenAI API model in RepoPrompt's guidance.
+        // OpenAI API option - use the current Sol model with explicit high reasoning.
         if status.openAI == .ready {
             openAIOption = ChatBackendOption(
                 kind: .openAI,
@@ -159,7 +167,7 @@ final class AutoRecommendationEngine {
                 tradeoffs: [
                     "• API-backed planning and review when Codex CLI is unavailable",
                     "• Visible reasoning traces",
-                    "• GPT-5.6 Sol is Codex CLI / ChatGPT Pro guidance, not an API availability claim"
+                    "• GPT-6.1 Sol is available through the OpenAI Responses API"
                 ]
             )
         }
@@ -179,23 +187,41 @@ final class AutoRecommendationEngine {
             )
         }
 
+        let antigravityOption: ChatBackendOption? = if status.antigravityCLI == .ready,
+                                                       let raw = AgentModelCatalogRuntime.shared.acpRegistry
+                                                       .resolvedSnapshot(for: .antigravity)?.preferredModelRaw
+        {
+            ChatBackendOption(
+                kind: .antigravity,
+                displayName: "Google Antigravity",
+                modelString: AIModel.antigravityCustom(name: raw).rawValue,
+                description: AIModel.antigravityCustom(name: raw).displayName,
+                tradeoffs: ["Uses the Google account signed in to agy."]
+            )
+        } else {
+            nil
+        }
+
         // Determine default backend and upgrade hint
-        // Priority for CHAT: Codex CLI > OpenAI API > Claude Code
+        // Priority for CHAT: Codex CLI > OpenAI API > Claude Code > Google Antigravity
         let defaultBackend: ChatBackendKind
         var priorityPath: [String] = []
         var upgradeHint: String? = nil
 
         if codexOption != nil {
             defaultBackend = .codex
-            priorityPath = ["Codex CLI (\(inAppPlanning.modelLabel))", "OpenAI API", "Claude Code"]
+            priorityPath = ["Codex CLI (\(codexPlanningLabel))", "OpenAI API", "Claude Code"]
         } else if openAIOption != nil {
             defaultBackend = .openAI
             priorityPath = ["OpenAI API (\(apiPlanningModelLabel))", "Claude Code"]
-            upgradeHint = "Connect Codex CLI for \(inAppPlanning.modelLabel) – strong reasoning with practical usage limits (requires OpenAI Plus/Pro)."
+            upgradeHint = "Connect Codex CLI for \(codexPlanningLabel) – strong reasoning with practical usage limits (requires OpenAI Plus/Pro)."
         } else if claudeCodeOption != nil {
             defaultBackend = .claudeCode
             priorityPath = ["Claude Code"]
-            upgradeHint = "For best chat experience, connect Codex CLI (requires OpenAI Plus/Pro) for \(inAppPlanning.modelLabel) – balances quality with usage limits."
+            upgradeHint = "For best chat experience, connect Codex CLI (requires OpenAI Plus/Pro) for \(codexPlanningLabel) – balances quality with usage limits."
+        } else if antigravityOption != nil {
+            defaultBackend = .antigravity
+            priorityPath = ["Google Antigravity"]
         } else {
             return nil
         }
@@ -206,7 +232,8 @@ final class AutoRecommendationEngine {
             openAIOption: openAIOption,
             claudeCodeOption: claudeCodeOption,
             priorityPath: priorityPath,
-            upgradeHint: upgradeHint
+            upgradeHint: upgradeHint,
+            antigravityOption: antigravityOption
         )
     }
 
@@ -236,11 +263,12 @@ final class AutoRecommendationEngine {
 
         // Priority 2: Codex CLI
         if status.codexCLI == .ready {
+            let modelRaw = Self.preferredCodexFamilyModelRaw("sol", effort: .medium, fallback: .gpt61SolMedium)
             codexOption = ChatBackendOption(
                 kind: .codex,
                 displayName: "Codex CLI",
-                modelString: AIModel.codexCliGpt56SolMedium.rawValue,
-                description: "GPT-5.6 Sol Medium via Codex CLI",
+                modelString: AIModel.codexCustom(name: modelRaw).rawValue,
+                description: "\(AgentModelCatalog.displayName(for: modelRaw, agentKind: .codexExec)) via Codex CLI",
                 tradeoffs: [
                     "• Superior reasoning capabilities",
                     "• Excellent for complex tasks",
@@ -254,8 +282,8 @@ final class AutoRecommendationEngine {
             openAIOption = ChatBackendOption(
                 kind: .openAI,
                 displayName: "OpenAI API",
-                modelString: AIModel.gpt54.rawValue,
-                description: "GPT-5.4 via OpenAI API",
+                modelString: AIModel.gpt61Sol.rawValue,
+                description: "GPT-6.1 Sol via OpenAI API",
                 tradeoffs: [
                     "• Superior reasoning capabilities",
                     "• Pay-per-use pricing",
@@ -292,6 +320,14 @@ final class AutoRecommendationEngine {
         )
     }
 
+    private static func preferredCodexFamilyModelRaw(
+        _ family: String,
+        effort: CodexReasoningEffort,
+        fallback: AgentModel
+    ) -> String {
+        AgentModelCatalog.preferredCodexFamilyModelRaw(family, effort: effort) ?? fallback.rawValue
+    }
+
     // MARK: - Context Builder Recommendation
 
     private func computeContextBuilderRecommendation(
@@ -309,9 +345,11 @@ final class AutoRecommendationEngine {
         // Cursor is a fallback only; it does not take priority over existing recommended providers.
         // Note: codexExec agent requires Codex CLI specifically, not just OpenAI API key
         if status.codexCLI == .ready {
+            let modelRaw = preferredCodexFamilyModelRaw("luna", effort: .low, fallback: .gpt6LunaLow)
+            let model = AgentModel.resolvedModel(forRaw: modelRaw, agentKind: .codexExec) ?? .gpt6LunaLow
             return ContextBuilderRecommendation(
                 recommendedAgent: .codexExec,
-                recommendedModel: .gpt56SolLow,
+                recommendedModel: model,
                 rationale: BestPracticeProfiles.contextBuilderRationale
             )
         } else if status.claudeCodeCLI == .ready {
@@ -319,22 +357,22 @@ final class AutoRecommendationEngine {
                 recommendedAgent: .claudeCode,
                 recommendedModel: .claudeSonnet,
                 rationale: "Claude Code with Sonnet provides strong context building with good balance of speed and quality.",
-                upgradeHint: "For best context building, connect Codex CLI with GPT-5.6 Sol Low. Requires OpenAI Plus/Pro subscription."
+                upgradeHint: "For best context building, connect Codex CLI with GPT-6 Luna Low. Requires OpenAI Plus/Pro subscription."
             )
         } else if status.cursorCLI == .ready {
             return ContextBuilderRecommendation(
                 recommendedAgent: .cursor,
                 recommendedModel: .cursorComposer2,
                 rationale: "Cursor CLI with Composer 2 can handle context building when the preferred Codex or Claude Code providers are not configured.",
-                upgradeHint: "For best context building, connect Codex CLI with GPT-5.6 Sol Low or Claude Code with Sonnet."
+                upgradeHint: "For best context building, connect Codex CLI with GPT-6 Luna Low or Claude Code with Sonnet."
             )
         }
 
         return nil
     }
 
-    /// Restores a saved Context Builder selection only when both provider and model are currently usable.
-    /// Invalid or unavailable persisted values fall back through the same recommendation ranking as the wizard.
+    /// Restores a usable saved Context Builder agent, using its catalog default when the saved model is absent or blank.
+    /// Invalid nonempty models or unavailable agents fall back through the same recommendation ranking as the wizard.
     static func resolveContextBuilderSelection(
         persistedAgentRaw: String?,
         persistedModelRaw: String?,
@@ -342,16 +380,14 @@ final class AutoRecommendationEngine {
         enabledRecommendationProviders: Set<RecommendationProviderKind> = Set(RecommendationProviderKind.allCases)
     ) -> AgentModelCatalog.NormalizedAgentSelection? {
         if let agentRaw = persistedAgentRaw?.trimmingCharacters(in: .whitespacesAndNewlines),
-           let modelRaw = persistedModelRaw?.trimmingCharacters(in: .whitespacesAndNewlines),
            let agent = AgentProviderKind(rawValue: agentRaw),
-           !modelRaw.isEmpty,
-           AgentModelCatalog.isAgentAvailable(agent, availability: availability),
-           isValidPersistedContextBuilderModel(modelRaw, for: agent, availability: availability)
+           contextBuilderSavedSelectionIssue(agentRaw: agentRaw, modelRaw: persistedModelRaw, availability: availability) == nil
         {
             return AgentModelCatalog.normalizeSelection(
                 agentRaw: agent.rawValue,
-                modelRaw: modelRaw,
-                availability: availability
+                modelRaw: persistedModelRaw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                availability: availability,
+                surface: .contextBuilder
             )
         }
 
@@ -366,11 +402,15 @@ final class AutoRecommendationEngine {
             return AgentModelCatalog.normalizeSelection(
                 agentRaw: recommendation.recommendedAgent.rawValue,
                 modelRaw: recommendation.recommendedModel.rawValue,
-                availability: availability
+                availability: availability,
+                surface: .contextBuilder
             )
         }
 
-        guard let availableAgent = AgentModelCatalog.selectableAgents(availability: availability).first(where: {
+        guard let availableAgent = AgentModelCatalog.selectableAgents(
+            availability: availability,
+            surface: .contextBuilder
+        ).first(where: {
             switch $0 {
             case .claudeCode:
                 enabledRecommendationProviders.contains(.claudeCode)
@@ -382,6 +422,8 @@ final class AutoRecommendationEngine {
                 enabledRecommendationProviders.contains(.grokBuild)
             case .openCode, .claudeCodeGLM, .kimiCode, .customClaudeCompatible:
                 true
+            case .antigravity, .devin:
+                false
             }
         }) else {
             return nil
@@ -391,6 +433,25 @@ final class AutoRecommendationEngine {
             modelRaw: nil,
             availability: availability
         )
+    }
+
+    static func contextBuilderSavedSelectionIssue(
+        agentRaw: String?,
+        modelRaw: String?,
+        availability: AgentModelCatalog.AvailabilityContext
+    ) -> String? {
+        guard let raw = agentRaw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        guard let agent = AgentProviderKind(rawValue: raw) else { return "Unknown provider: \(raw)." }
+        switch AgentModelCatalog.AgentSelectionSurface.contextBuilder.eligibility(for: agent, availability: availability) {
+        case .unsupportedOperation:
+            return "\(agent.displayName) does not support Context Builder discovery."
+        case .unavailableModel:
+            return "\(agent.displayName) is not connected."
+        case .eligible:
+            let model = modelRaw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return model.isEmpty || isValidPersistedContextBuilderModel(model, for: agent, availability: availability)
+                ? nil : "The saved \(agent.displayName) model (\(model)) is unavailable."
+        }
     }
 
     private static func isValidPersistedContextBuilderModel(
@@ -404,7 +465,7 @@ final class AutoRecommendationEngine {
         {
             return true
         }
-        return AgentModelCatalog.isValid(rawModel: rawModel, for: agent, availability: availability)
+        return AgentModelCatalog.isValid(rawModel: rawModel, for: agent, availability: availability, surface: .contextBuilder)
     }
 
     // MARK: - MCP Preset Exposure Recommendation
@@ -436,14 +497,20 @@ final class AutoRecommendationEngine {
 
     // MARK: - MCP Agent Defaults Recommendation
 
-    /// Build a connection-aware availability context from provider status.
-    private func mcpAgentAvailabilityContext(from status: ProviderStatusSnapshot) -> AgentModelCatalog.AvailabilityContext {
+    /// Keep CLI readiness/filtering separate from providers whose availability is runtime-owned.
+    func mcpAgentAvailabilityContext(
+        from status: ProviderStatusSnapshot,
+        runtimeAvailability: AgentModelCatalog.AvailabilityContext
+    ) -> AgentModelCatalog.AvailabilityContext {
         let backendStore = ClaudeCodeCompatibleBackendStore.shared
         return AgentModelCatalog.AvailabilityContext(
             claudeCodeAvailable: status.claudeCodeCLI == .ready,
             codexAvailable: status.codexCLI == .ready,
             openCodeAvailable: false,
             cursorAvailable: status.cursorCLI == .ready,
+            grokBuildAvailable: status.grokBuildCLI == .ready,
+            antigravityAvailable: runtimeAvailability.antigravityAvailable,
+            devinAvailable: runtimeAvailability.devinAvailable,
             zaiConfigured: backendStore.isConfigured(.glmZAI) && backendStore.config(for: .glmZAI).isEnabled && backendStore.config(for: .glmZAI).isValid,
             kimiConfigured: backendStore.isConfigured(.kimi) && backendStore.config(for: .kimi).isEnabled && backendStore.config(for: .kimi).isValid,
             customClaudeCompatibleConfigured: backendStore.isConfigured(.custom) && backendStore.config(for: .custom).isEnabled && backendStore.config(for: .custom).isValid
@@ -455,8 +522,9 @@ final class AutoRecommendationEngine {
         actualStatus: ProviderStatusSnapshot,
         recommendedStatus: ProviderStatusSnapshot
     ) -> MCPAgentDefaultsRecommendation? {
-        let availability = mcpAgentAvailabilityContext(from: actualStatus)
-        let recommendedAvailability = mcpAgentAvailabilityContext(from: recommendedStatus)
+        let runtimeAvailability = apiSettingsViewModel?.agentModeAvailabilityContext ?? .none
+        let availability = mcpAgentAvailabilityContext(from: actualStatus, runtimeAvailability: runtimeAvailability)
+        let recommendedAvailability = mcpAgentAvailabilityContext(from: recommendedStatus, runtimeAvailability: runtimeAvailability)
         let profileStore = AgentModelsProfileRoleDefaultsStore(
             overrides: profile(for: scope).mcpAgentRoleOverrides
         )
@@ -503,7 +571,7 @@ final class AutoRecommendationEngine {
         // Suggest upgrade if only some CLIs are available
         let upgradeHint: String? = {
             if recommendedStatus.codexCLI != .ready {
-                return "Connect Codex CLI for GPT-5.6 Sol Low (explore/discovery), GPT-5.6 Sol Medium (engineer and design fallback), and GPT-5.6 Sol High (pair/Oracle)."
+                return "Connect Codex CLI for GPT-6 Luna Low (explore/discovery), GPT-6.1 Sol Medium (engineer and design fallback), and GPT-6.1 Sol High (pair/Oracle)."
             }
             if recommendedStatus.claudeCodeCLI != .ready {
                 return "Connect Claude Code for Claude Opus (design/pair). Best for architecture and creative work."
@@ -606,9 +674,15 @@ final class AutoRecommendationEngine {
         case .claudeCode:
             rec.claudeCodeOption?.modelString ?? AIModel.claudeCodeOpus.rawValue
         case .codex:
-            rec.codexOption?.modelString ?? AIModel.codexCliGpt56SolHigh.rawValue
+            rec.codexOption?.modelString ?? AIModel.codexCustom(
+                name: Self.preferredCodexFamilyModelRaw("sol", effort: .high, fallback: .gpt61SolHigh)
+            ).rawValue
         case .openAI:
-            rec.openAIOption?.modelString ?? AIModel.gpt54Pro.rawValue
+            rec.openAIOption?.modelString
+                ?? AIModel.gpt61SolHigh.rawValue
+        case .antigravity:
+            rec.antigravityOption?.modelString
+                ?? ""
         }
         let trimmedModel = modelString.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmedModel.isEmpty ? nil : trimmedModel

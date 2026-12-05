@@ -555,7 +555,8 @@ final class ProviderSupervisorTests: XCTestCase {
             let reaped = try await port.inspect(pid: identity.pid)
             XCTAssertNil(reaped)
             for member in providerMembers {
-                XCTAssertNil(try await port.inspect(pid: member.pid))
+                let remainingMember = try await port.inspect(pid: member.pid)
+                XCTAssertNil(remainingMember)
             }
         }
     #endif

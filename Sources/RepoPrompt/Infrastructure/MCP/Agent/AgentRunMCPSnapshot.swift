@@ -25,6 +25,23 @@ extension DomainAgentRunSnapshot.WorktreeBinding {
     }
 }
 
+extension DomainAgentRunSnapshot.HookGate {
+    init(audit: AgentCodexHookGateAudit) {
+        let status: Status = switch audit.status {
+        case .approvedAll: .approvedAll
+        case .approvedSelected: .approvedSelected
+        case .continuedWithoutHooks: .continuedWithoutHooks
+        case .resolvedExternally: .resolvedExternally
+        }
+        self.init(
+            status: status,
+            approvedHookCount: audit.approvedCount,
+            skippedHookCount: audit.skippedCount,
+            resolvedAt: audit.resolvedAt
+        )
+    }
+}
+
 extension DomainAgentRunSnapshot {
     init(
         sessionID: UUID,
@@ -35,16 +52,21 @@ extension DomainAgentRunSnapshot {
         agentDisplayName: String?,
         modelRaw: String?,
         reasoningEffortRaw: String?,
+        modelParameterSelections: [ModelParameterSelection] = [],
         status: Status,
         statusText: String?,
         latestAssistantPreview: String?,
+        latestAssistantPreviewTotalCharacters: Int? = nil,
         interaction: Interaction?,
+        hookGate: HookGate? = nil,
         transcriptItemCount: Int,
         updatedAt: Date,
         parentSessionID: UUID?,
         failureReason: FailureReason?,
         worktreeBindings: [WorktreeBinding],
-        appActiveWorktreeMerges: [AgentSessionWorktreeMergeSummary]
+        appActiveWorktreeMerges: [AgentSessionWorktreeMergeSummary],
+        worktreeBindingState: WorktreeBindingState? = nil,
+        parentIsWorktreeBound: Bool? = nil
     ) {
         self.init(
             sessionID: sessionID,
@@ -55,10 +77,13 @@ extension DomainAgentRunSnapshot {
             agentDisplayName: agentDisplayName,
             modelRaw: modelRaw,
             reasoningEffortRaw: reasoningEffortRaw,
+            modelParameterSelections: modelParameterSelections,
             status: status,
             statusText: statusText,
             latestAssistantPreview: latestAssistantPreview,
+            latestAssistantPreviewTotalCharacters: latestAssistantPreviewTotalCharacters,
             interaction: interaction,
+            hookGate: hookGate,
             transcriptItemCount: transcriptItemCount,
             updatedAt: updatedAt,
             parentSessionID: parentSessionID,
@@ -81,7 +106,9 @@ extension DomainAgentRunSnapshot {
                     conflictFileCount: $0.conflictFileCount,
                     updatedAt: $0.updatedAt
                 )
-            }
+            },
+            worktreeBindingState: worktreeBindingState,
+            parentIsWorktreeBound: parentIsWorktreeBound
         )
     }
 }
@@ -125,6 +152,16 @@ extension DomainAgentRunSnapshot.FailureReason {
             "Timeout"
         case .agentError:
             "Agent Error"
+        case .resumeTimedOut:
+            "Resume Timed Out"
+        case .resumeHistoryTooLarge:
+            "Resume History Too Large"
+        case .contextExhausted:
+            "Context Exhausted"
+        case .requestTooLarge:
+            "Request Too Large"
+        case .outputLimitReached:
+            "Output Limit Reached"
         case .cancelled:
             "Cancelled"
         }
@@ -136,6 +173,8 @@ extension DomainAgentRunSnapshot.Interaction.Kind {
         switch self {
         case .approval:
             "approval needed"
+        case .hookApproval:
+            "project hook approval"
         case .question:
             "question"
         case .instruction:

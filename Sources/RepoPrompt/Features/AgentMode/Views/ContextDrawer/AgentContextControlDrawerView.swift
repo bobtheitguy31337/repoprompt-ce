@@ -1,3 +1,4 @@
+import RepoPromptWorkspaceContext
 import SwiftUI
 
 private struct AgentContextDrawerSwitchKey: Equatable {
@@ -6,12 +7,69 @@ private struct AgentContextDrawerSwitchKey: Equatable {
 }
 
 @MainActor
-@discardableResult
-func refreshSelectedFilesModelAfterTokenMetricsCompletion(
-    request: AgentSelectedFilesModelRequest,
-    coordinator: AgentSelectedFilesModelCoordinator
-) -> AgentSelectedFilesRefreshOutcome? {
-    coordinator.refreshAfterTokenMetricsCompletion(request)
+protocol AgentContextDrawerModelRefreshing: View {
+    var modelCoordinator: AgentSelectedFilesModelCoordinator { get }
+    var exportContext: AgentContextExportViewContext { get }
+    var isContextModelRefreshBlanked: Bool { get }
+}
+
+extension AgentContextDrawerModelRefreshing {
+    func refreshIfNeeded(force: Bool = false, preserveDisplayedModel: Bool = false) {
+        guard !isContextModelRefreshBlanked else { return }
+        guard !exportContext.promptManager.isSwitchingComposeTab else { return }
+        modelCoordinator.refreshIfNeeded(
+            exportContext.makeModelRequest(flushPendingUI: true),
+            force: force,
+            preserveDisplayedModel: preserveDisplayedModel
+        )
+    }
+
+    func resetOrRefresh(isVisible: Bool) {
+        guard !isContextModelRefreshBlanked else { return }
+        guard !exportContext.promptManager.isSwitchingComposeTab else { return }
+        modelCoordinator.invalidate()
+        if isVisible {
+            refreshIfNeeded()
+        }
+    }
+
+    func handleSelectionChange(_ change: WorkspaceSelectionCoordinator.Change, isVisible: Bool) {
+        guard exportContext.tabMatchesSelectionChange(change) else { return }
+        if isVisible {
+            refreshIfNeeded(force: true, preserveDisplayedModel: true)
+        } else {
+            modelCoordinator.invalidate()
+        }
+    }
+}
+
+extension View {
+    func agentContextDrawerTextInputSurface() -> some View {
+        background(Color(NSColor.textBackgroundColor).opacity(0.65))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(Color.secondary.opacity(0.18), lineWidth: 0.5)
+            )
+    }
+}
+
+@MainActor
+func agentContextDrawerEmptyState(fontPreset: FontScalePreset, icon: String, title: String, subtitle: String) -> some View {
+    VStack(spacing: 10) {
+        Image(systemName: icon)
+            .font(.system(size: 34))
+            .foregroundStyle(.secondary.opacity(0.45))
+        Text(title)
+            .font(fontPreset.standardFont.weight(.semibold))
+            .foregroundStyle(.secondary)
+        Text(subtitle)
+            .font(fontPreset.captionFont)
+            .foregroundStyle(.tertiary)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: 320)
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
 }
 
 struct AgentContextControlDrawerView: View {
@@ -29,6 +87,7 @@ struct AgentContextControlDrawerView: View {
     let activeAgentSessionID: UUID?
     let worktreeBindingsProvider: @MainActor (UUID, UUID?) -> [AgentSessionWorktreeBinding]
 
+    @Environment(\.agentModePerfRecorder) private var perfRecorder
     @StateObject private var modelCoordinator = AgentSelectedFilesModelCoordinator()
     @State private var hoveredTab: AgentContextDrawerUIStore.Tab?
     @State private var observedSwitchKey: AgentContextDrawerSwitchKey?
@@ -48,10 +107,6 @@ struct AgentContextControlDrawerView: View {
             activeAgentSessionID: activeAgentSessionID,
             worktreeBindingsProvider: worktreeBindingsProvider
         )
-    }
-
-    private var selectionSummary: AgentContextSelectionSummary {
-        exportContext.selectionSummary
     }
 
     private var currentSwitchKey: AgentContextDrawerSwitchKey {
@@ -74,16 +129,23 @@ struct AgentContextControlDrawerView: View {
         tokenBlankingSelection != nil
     }
 
-    private var resolvedFileCodemapCountSummary: AgentContextFileCodemapCountSummary? {
-        modelCoordinator.loadedFileCodemapCountSummary(for: exportContext.modelRequestIdentity)
+    private func resolvedFileCodemapCountSummary(
+        for renderSnapshot: AgentContextExportRenderSnapshot
+    ) -> AgentContextFileCodemapCountSummary? {
+        modelCoordinator.loadedFileCodemapCountSummary(for: renderSnapshot.modelRequestIdentity)
     }
 
-    private var fileCodemapCountSummary: AgentContextFileCodemapCountSummary {
-        resolvedFileCodemapCountSummary ?? AgentContextFileCodemapCountSummary.intent(from: selectionSummary)
+    private func fileCodemapCountSummary(
+        for renderSnapshot: AgentContextExportRenderSnapshot
+    ) -> AgentContextFileCodemapCountSummary {
+        resolvedFileCodemapCountSummary(for: renderSnapshot)
+            ?? AgentContextFileCodemapCountSummary.intent(from: renderSnapshot.selectionSummary)
     }
 
-    private var fileCodemapCountReadiness: AgentContextFileCodemapCountReadiness {
-        let identity = exportContext.modelRequestIdentity
+    private func fileCodemapCountReadiness(
+        for renderSnapshot: AgentContextExportRenderSnapshot
+    ) -> AgentContextFileCodemapCountReadiness {
+        let identity = renderSnapshot.modelRequestIdentity
         if hasPendingSwitchKeyChange { return unknownFileCodemapCountReadiness }
         if selectedFilesBlankingIdentity == identity {
             return modelCoordinator.displayedFileCodemapCountReadiness(for: identity) ?? unknownFileCodemapCountReadiness
@@ -93,7 +155,7 @@ struct AgentContextControlDrawerView: View {
         }
         return AgentSelectedFilesModelCoordinator.unresolvedFileCodemapCountReadiness(
             for: identity,
-            summary: fileCodemapCountSummary
+            summary: fileCodemapCountSummary(for: renderSnapshot)
         )
     }
 
@@ -102,18 +164,21 @@ struct AgentContextControlDrawerView: View {
     }
 
     var body: some View {
+        let renderSnapshot = exportContext.makeRenderSnapshot()
+
         VStack(spacing: 0) {
             header
             Divider()
-            topTabs
+            topTabs(renderSnapshot)
             Divider()
-            tabContent
+            tabContent(renderSnapshot)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(NSColor.windowBackgroundColor))
         .clipped()
         .onAppear {
+            modelCoordinator.perfRecorder = perfRecorder
             if observedSwitchKey == nil {
                 observedSwitchKey = currentSwitchKey
             }
@@ -135,7 +200,7 @@ struct AgentContextControlDrawerView: View {
             guard exportContext.tabMatchesSelectionChange(change) else { return }
             updateBlankingTargetsIfNeeded()
         }
-        .onChange(of: exportContext.modelRequestIdentity) { _, _ in
+        .onChange(of: renderSnapshot.modelRequestIdentity) { _, _ in
             updateBlankingTargetsIfNeeded()
         }
         .onChange(of: modelCoordinator.isLoading) { _, _ in
@@ -149,10 +214,10 @@ struct AgentContextControlDrawerView: View {
         }
     }
 
-    private var topTabs: some View {
+    private func topTabs(_ renderSnapshot: AgentContextExportRenderSnapshot) -> some View {
         HStack(spacing: 0) {
             topTabButton(tab: .files, title: "Selections") {
-                selectionCountPill
+                selectionCountPill(renderSnapshot)
             }
             topTabButton(tab: .prompt, title: "Prompt") {
                 Image(systemName: "wand.and.stars")
@@ -170,8 +235,8 @@ struct AgentContextControlDrawerView: View {
 
     /// Compact `files | codemaps` count pill shown before the Selections tab label.
     /// Resolved models use materialized row counts so this matches the Files/Codemaps subtabs.
-    private var selectionCountPill: some View {
-        let readiness = fileCodemapCountReadiness
+    private func selectionCountPill(_ renderSnapshot: AgentContextExportRenderSnapshot) -> some View {
+        let readiness = fileCodemapCountReadiness(for: renderSnapshot)
         return HStack(spacing: 4) {
             countText(readiness.file)
                 .foregroundColor(countForegroundColor(readiness.file))
@@ -284,6 +349,7 @@ struct AgentContextControlDrawerView: View {
         modelCoordinator.cancelLoading(keepLoadedModel: false)
         selectedFilesBlankingIdentity = request.identity
         captureTokenBlankingSelection()
+        modelCoordinator.perfRecorder = perfRecorder
         modelCoordinator.refreshIfNeeded(request, force: true, preserveDisplayedModel: false)
         observedSwitchKey = newKey
         clearCompletedSelectedFilesBlankingIfNeeded(currentIdentity: request.identity)
@@ -307,6 +373,7 @@ struct AgentContextControlDrawerView: View {
         selectedFilesBlankingIdentity = request.identity
         captureTokenBlankingSelection()
         if shouldRefreshTarget {
+            modelCoordinator.perfRecorder = perfRecorder
             modelCoordinator.refreshIfNeeded(request, force: true, preserveDisplayedModel: false)
         }
         clearCompletedSelectedFilesBlankingIfNeeded(currentIdentity: request.identity)
@@ -337,10 +404,7 @@ struct AgentContextControlDrawerView: View {
         clearCompletedTokenBlankingIfNeeded()
         guard isPresented else { return }
         let request = exportContext.makeModelRequest(flushPendingUI: false)
-        refreshSelectedFilesModelAfterTokenMetricsCompletion(
-            request: request,
-            coordinator: modelCoordinator
-        )
+        modelCoordinator.refreshAfterTokenMetricsCompletion(request)
     }
 
     private func clearCompletedTokenBlankingIfNeeded() {
@@ -379,13 +443,14 @@ struct AgentContextControlDrawerView: View {
     }
 
     @ViewBuilder
-    private var tabContent: some View {
+    private func tabContent(_ renderSnapshot: AgentContextExportRenderSnapshot) -> some View {
         switch detailStore.activeTab {
         case .files:
             AgentContextDrawerFilesTab(
                 detailStore: detailStore,
                 modelCoordinator: modelCoordinator,
                 exportContext: exportContext,
+                renderSnapshot: renderSnapshot,
                 isSwitchBlankingRows: isSwitchBlankingSelectedFiles,
                 browseModel: fileBrowseModel
             )
@@ -400,6 +465,7 @@ struct AgentContextControlDrawerView: View {
                 promptManager: promptManager,
                 modelCoordinator: modelCoordinator,
                 exportContext: exportContext,
+                renderSnapshot: renderSnapshot,
                 isSwitchBlankingSelectedFiles: isSwitchBlankingSelectedFiles
             )
         }

@@ -1,3 +1,8 @@
+import RepoPromptDomainRuntime
+import RepoPromptFileSystem
+import RepoPromptVCS
+import RepoPromptWorkspaceContext
+
 // MARK: - DEBUG MCP Read/Search Latency Diagnostics
 
 import Foundation
@@ -47,6 +52,7 @@ import RepoPromptShared
                 "ok": true,
                 "op": op,
                 "capture": snapshot.payload(includeTimeline: includeTimeline),
+                "host_resources": hostResourcePayload(),
                 "delivery_events": MCPResponseDeliveryTracer.debugEventSnapshot().map(\.payload)
             ])
         }
@@ -266,7 +272,12 @@ import RepoPromptShared
                 return debugDiagnosticsResult(readFileAutoSelectionStaleProbePayload(op: op, entry: entry))
             }
             let settleElapsedMS = Self.debugDurationMilliseconds(settleStartedAt.duration(to: clock.now))
-            let result = drain.result == .completed ? "completed" : "cancelled"
+            let result = switch drain.result {
+            case .completed: "completed"
+            case .deferred: "deferred"
+            case .invalidated: "invalidated"
+            case .cancelled: "cancelled"
+            }
             let delta = readFileAutoSelectionDeltaPayload(baseline: entry.baseline, final: final)
 
             return debugDiagnosticsResult([
@@ -725,6 +736,31 @@ import RepoPromptShared
                 "crawl_count": accumulator.crawlCount,
                 "current_freshness_flight_count": accumulator.currentFreshnessFlightCount,
                 "total_freshness_flight_launch_count": accumulator.totalFreshnessFlightLaunchCount
+            ]
+        }
+
+        private func hostResourcePayload() -> [String: Any] {
+            let state = HostResourceBudget.shared.snapshot()
+            return [
+                "total_limit": state.capacity.total,
+                "cpu_limit": state.capacity.cpu,
+                "io_limit": state.capacity.io,
+                "subprocess_limit": state.capacity.subprocess,
+                "background_limit": state.capacity.background,
+                "descriptor_budget": state.capacity.descriptorBudget,
+                "active_descriptor_units": state.activeDescriptorUnits,
+                "retained_content_limit": state.capacity.retainedContent,
+                "retained_content_limit_units": state.capacity.retainedContent * 8,
+                "active_content_units": state.activeContentUnits,
+                "active": state.active,
+                "active_cpu": state.activeByKind[.cpu] ?? 0,
+                "active_io": state.activeByKind[.io] ?? 0,
+                "active_subprocess": state.activeByKind[.subprocess] ?? 0,
+                "retained_content": state.activeByKind[.retainedContent] ?? 0,
+                "waiting": state.waiting,
+                "peak_active": state.peakActive,
+                "grants": state.granted,
+                "wait_us": state.waitNanoseconds / 1000
             ]
         }
 

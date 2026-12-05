@@ -9,6 +9,9 @@ struct AgentAskUserWizardCard: View {
     let onSubmit: () -> Void
     let onSkipAll: () -> Void
     let onUserActivity: () -> Void
+    var showsTimeout = true
+    var pendingFocusStore: AgentRunInteractionUIStore = .inertFocusSource
+    var pendingFocusTabID: UUID?
 
     @State private var lastActivitySignalAt: Date?
     @State private var activityWorkGate = WorkItemGate()
@@ -28,13 +31,8 @@ struct AgentAskUserWizardCard: View {
 
             actionButtons
         }
-        .padding(12)
-        .background(Color.blue.opacity(0.08))
-        .cornerRadius(8)
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(Color.blue.opacity(0.3), lineWidth: 1)
-        )
+        .agentQuestionCardSurface()
+        .agentPendingCardFocus(store: pendingFocusStore, tabID: pendingFocusTabID, focusTarget: focusCurrentQuestion)
         .onChange(of: pending.id) { _, _ in
             cancelPendingActivitySignal()
             lastActivitySignalAt = nil
@@ -49,6 +47,15 @@ struct AgentAskUserWizardCard: View {
         }
         .onDisappear {
             cancelPendingActivitySignal()
+        }
+    }
+
+    private func focusCurrentQuestion() {
+        guard let question = currentQuestion else { return }
+        if let option = question.options.first {
+            focusedField = .option(question.id, option.label)
+        } else if question.allowsCustom {
+            focusedField = .custom(question.id)
         }
     }
 
@@ -88,24 +95,12 @@ struct AgentAskUserWizardCard: View {
     }
 
     private var headerSection: some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "questionmark.circle.fill")
-                .font(.title2)
-                .foregroundColor(.blue)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(headerTitle)
-                    .font(.headline)
-                Text("Question \(min(currentIndex + 1, questionCount)) of \(questionCount)")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+        agentQuestionCardHeader(title: headerTitle, subtitle: "Question \(min(currentIndex + 1, questionCount)) of \(questionCount)") {
+            if showsTimeout {
+                let countdownAnchor = pending.timeoutStartedAt ?? pending.interaction.askedAt
+                TimeoutCountdownView(startedAt: countdownAnchor, timeoutSeconds: pending.interaction.timeoutSeconds)
+                    .id(countdownAnchor)
             }
-
-            Spacer()
-
-            let countdownAnchor = pending.timeoutStartedAt ?? pending.interaction.askedAt
-            TimeoutCountdownView(startedAt: countdownAnchor, timeoutSeconds: pending.interaction.timeoutSeconds)
-                .id(countdownAnchor)
         }
     }
 
@@ -206,14 +201,7 @@ struct AgentAskUserWizardCard: View {
 
                 Spacer()
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(isSelected ? Color.blue.opacity(0.15) : Color.blue.opacity(0.05))
-            .cornerRadius(6)
-            .overlay(
-                RoundedRectangle(cornerRadius: 6)
-                    .stroke(isSelected ? Color.blue.opacity(0.5) : Color.clear, lineWidth: 1)
-            )
+            .agentQuestionOptionSurface(isSelected: isSelected, outlineOpacity: 0.5)
         }
         .buttonStyle(.plain)
         .disabled(draft.skipped)
@@ -349,7 +337,11 @@ struct AgentAskUserWizardCard: View {
     }
 
     private var activitySignalInterval: TimeInterval {
-        max(0.05, min(1.0, pending.interaction.timeoutSeconds / 3.0))
+        Self.activityInterval(timeoutSeconds: pending.interaction.timeoutSeconds, showsTimeout: showsTimeout)
+    }
+
+    static func activityInterval(timeoutSeconds: TimeInterval, showsTimeout: Bool) -> TimeInterval {
+        showsTimeout ? max(0.05, min(1.0, timeoutSeconds / 3.0)) : 1.0
     }
 
     private func noteUserActivity() {

@@ -1,5 +1,8 @@
 import Foundation
 import OSLog
+import RepoPromptAgentProviderContracts
+import RepoPromptAIContracts
+import RepoPromptInstrumentation
 
 /// Identifies the type of headless agent run.
 enum AgentRunType {
@@ -35,6 +38,12 @@ final class AgentRunCoordinator {
 
     static let shared = AgentRunCoordinator()
 
+    private let perfRecorderBox = AgentModePerfRecorderBox()
+
+    func installPerfRecorder(_ recorder: any AgentModePerfRecording) {
+        perfRecorderBox.install(recorder)
+    }
+
     private let log = Logger(subsystem: "com.repoprompt.agents", category: "AgentRunCoordinator")
 
     /// Default timeout for waiting for connection routing (10 seconds)
@@ -68,7 +77,8 @@ final class AgentRunCoordinator {
         tabID: UUID? = nil,
         additionalTools: Set<String>? = nil,
         reason: String? = nil,
-        gateID: UUID? = nil
+        gateID: UUID? = nil,
+        makeLease: (MCPBootstrapLeaseSpec, any AgentModePerfRecording) -> MCPBootstrapLease = { MCPBootstrapLease(spec: $0, perfRecorder: $1) }
     ) async throws -> MCPBootstrapLease {
         guard let clientName = spec.agentKind.mcpClientNameHint else {
             throw NSError(domain: "AgentRunCoordinator", code: -1, userInfo: [
@@ -90,9 +100,14 @@ final class AgentRunCoordinator {
             requiresExpectedAgentPID: spec.agentKind.requiresExpectedPIDOwnedAgentModeMCPRouting
         )
 
-        let lease = MCPBootstrapLease(spec: leaseSpec)
+        let lease = makeLease(leaseSpec, perfRecorderBox.snapshot())
         let acquired = await lease.acquire()
-        guard acquired else { throw CancellationError() }
+        guard acquired else {
+            if await lease.lastAcquireWasTimeout {
+                throw HeadlessAgentConnectionAcquireTimeoutError()
+            }
+            throw CancellationError()
+        }
         return lease
     }
 
@@ -155,21 +170,24 @@ final class AgentRunCoordinator {
         gateID: UUID? = nil,
         timeoutMs: Int = defaultRoutingTimeoutMs,
         waitPolicy: MCPRoutingWaitPolicy? = nil,
-        progressLifecycle: MCPBootstrapRoutingProgressLifecycle? = nil
+        progressLifecycle: MCPBootstrapRoutingProgressLifecycle? = nil,
+        routingWaitGeneration: UUID? = nil
     ) async -> GateRoutingReleaseResult {
         let timeoutSeconds = TimeInterval(timeoutMs) / 1000.0
         let routingOutcome: MCPRoutingWaitOutcome = if let waitPolicy {
             await MCPRoutingWaiter.waitForRoutingOutcome(
                 runID: runID,
                 policy: waitPolicy,
-                progressLifecycle: progressLifecycle
+                progressLifecycle: progressLifecycle,
+                expectedGeneration: routingWaitGeneration
             )
         } else {
             // Compatibility path: one absolute deadline that ignores connection observation.
             await MCPRoutingWaiter.waitForRoutingOutcome(
                 runID: runID,
                 timeoutSeconds: timeoutSeconds,
-                progressLifecycle: progressLifecycle
+                progressLifecycle: progressLifecycle,
+                expectedGeneration: routingWaitGeneration
             )
         }
 

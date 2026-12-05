@@ -1,4 +1,6 @@
 import Foundation
+import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 
 @MainActor
 final class AgentFileTagSuggestionService {

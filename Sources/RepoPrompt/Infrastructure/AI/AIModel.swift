@@ -1,226 +1,16 @@
 import Foundation
+import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
+import RepoPromptAIContracts
+import RepoPromptClaudeProvider
+import RepoPromptHTTPProviders
 import SwiftAnthropic
 import SwiftOpenAI
+#if DEBUG
+    import RepoPromptShared
+#endif
 
-enum ModelPickerStringOrdering {
-    static func compare(
-        _ lhs: String,
-        _ rhs: String,
-        caseInsensitiveASCII: Bool
-    ) -> ComparisonResult {
-        let foldedComparison = compareScalars(
-            lhs.unicodeScalars.map { foldedScalarValue($0.value, caseInsensitiveASCII: caseInsensitiveASCII) },
-            rhs.unicodeScalars.map { foldedScalarValue($0.value, caseInsensitiveASCII: caseInsensitiveASCII) }
-        )
-        if foldedComparison != .orderedSame || !caseInsensitiveASCII {
-            return foldedComparison
-        }
-
-        return compareScalars(
-            lhs.unicodeScalars.map(\.value),
-            rhs.unicodeScalars.map(\.value)
-        )
-    }
-
-    static func precedes(
-        _ lhs: String,
-        _ rhs: String,
-        caseInsensitiveASCII: Bool = true
-    ) -> Bool {
-        compare(lhs, rhs, caseInsensitiveASCII: caseInsensitiveASCII) == .orderedAscending
-    }
-
-    private static func foldedScalarValue(
-        _ value: UInt32,
-        caseInsensitiveASCII: Bool
-    ) -> UInt32 {
-        guard caseInsensitiveASCII, value >= 65, value <= 90 else { return value }
-        return value + 32
-    }
-
-    private static func compareScalars(
-        _ lhs: [UInt32],
-        _ rhs: [UInt32]
-    ) -> ComparisonResult {
-        let count = min(lhs.count, rhs.count)
-        for index in 0 ..< count {
-            if lhs[index] == rhs[index] { continue }
-            return lhs[index] < rhs[index] ? .orderedAscending : .orderedDescending
-        }
-        if lhs.count == rhs.count { return .orderedSame }
-        return lhs.count < rhs.count ? .orderedAscending : .orderedDescending
-    }
-}
-
-public enum AIModel: Equatable, Hashable {
-    /// OpenAI Models
-    case gpt41
-
-    /// Service tier variant wrapper (for OpenAI Responses API models)
-    indirect case openAIServiceTierVariant(base: AIModel, tier: String)
-
-    case gpt5
-    case gpt5Low
-    case gpt5High
-    case gpt5XHigh
-    case gpt54
-    case gpt54Low
-    case gpt54High
-    case gpt54XHigh
-    case gpt54Mini
-    case gpt54MiniLow
-    case gpt54MiniHigh
-    case gpt54MiniXHigh
-    case gpt54Nano
-
-    case gpt5CodexLow
-    case gpt5CodexMed
-    case gpt5CodexHigh
-    case gpt5CodexXHigh
-
-    // Codex CLI Provider Models
-    case codexCliGpt56SolLow
-    case codexCliGpt56SolMedium
-    case codexCliGpt56SolHigh
-    case codexCliGpt56SolXHigh
-    case codexCliGpt56SolMax
-    case codexCliGpt56SolUltra
-    case codexCliGpt56TerraLow
-    case codexCliGpt56TerraMedium
-    case codexCliGpt56TerraHigh
-    case codexCliGpt56TerraXHigh
-    case codexCliGpt56TerraMax
-    case codexCliGpt56TerraUltra
-    case codexCliGpt56LunaLow
-    case codexCliGpt56LunaMedium
-    case codexCliGpt56LunaHigh
-    case codexCliGpt56LunaXHigh
-    case codexCliGpt56LunaMax
-    case codexCliGpt5Low
-    case codexCliGpt5Medium
-    case codexCliGpt5High
-    case codexCliGpt5XHigh
-    case codexCliGpt54Low
-    case codexCliGpt54Medium
-    case codexCliGpt54High
-    case codexCliGpt54XHigh
-    case codexCliGpt5Mini
-
-    case codexCliGpt5CodexLow
-    case codexCliGpt5CodexMedium
-    case codexCliGpt5CodexHigh
-    case codexCliGpt5CodexXHigh
-    case codexCliGpt5CodexMini
-
-    case gpt4o
-    case o3
-    case o1Preview
-    case o1Mini
-    case gpt5Pro
-    case gpt5ProXHigh
-    case gpt54Pro
-    case gpt54ProXHigh
-
-    // --- NEW o3 variants ---
-    case o3Low // o3-low   – low reasoning effort
-    case o3High // o3-high  – high reasoning effort
-
-    // Anthropic Models
-    case claude45Haiku
-    case claude4Sonnet
-    case claude4SonnetThinking
-    case claude4SonnetThinkingMax
-    // Add Claude Opus 4.0 and its thinking mode
-    case claude4Opus
-    case claude4OpusThinking
-
-    // Gemini Models
-    case geminiFlashLatest
-    case gemini2flashlite
-    case geminiProLatest
-    case geminiFlash2
-    case geminiFlash25
-    case geminiFlash25LitePreview
-    case geminiFlashThinking
-    case geminiPro25
-    case gemini3p1ProPreview
-    case gemini3FlashPreview
-
-    // Deepseek Models
-    case deepseekChat
-    case deepseekReasoner
-
-    /// Ollama
-    case ollama
-
-    // OpenRouter Models
-    case openrouterDeepseekChat
-    case openrouterGpt5
-    case openrouterGeminiFlash
-    case openrouterGeminiPro
-    case openrouterClaude4Sonnet
-    case openrouterClaude4Opus
-
-    case openrouterGeminiPro25
-    case openrouterCustom(name: String)
-
-    // Per-provider user-defined models
-    case openaiCustom(name: String)
-    case openaiCustomResponses(name: String)
-    case openaiCustomReasoning(name: String, effort: CodexReasoningEffort)
-    case anthropicCustom(name: String)
-    case geminiCustom(name: String)
-    case deepseekCustom(name: String)
-    case fireworksCustom(name: String)
-    case azureCustom(name: String)
-    case grokCustom(name: String) // <-- New custom model case for Grok
-    case groqCustom(name: String) // <-- New custom model case for Groq
-    case zaiCustom(name: String)
-    case codexCustom(name: String)
-    case openCodeCustom(name: String)
-    case cursorCustom(name: String)
-
-    // Custom Provider Models
-    case customProvider(name: String, provider: String, model: String)
-    case customProviderUser(name: String)
-
-    // **New Fireworks Models**
-    case fireworksDeepseekV3p1Terminus
-    case fireworksGLM46
-    case fireworksKimiK2Instruct0905
-    case fireworksGptOss120b
-    case fireworksQwen3235bA22bThinking2507
-    case fireworksQwen3Coder480bA35bInstruct
-    case fireworksQwen3235bA22bInstruct2507
-
-    // **New Grok Models**
-    case grok40709
-    case grokCodeFast1
-    case grok4FastReasoning
-    case grok4FastNonReasoning
-
-    /// **New Groq Models**
-    case groqKimi
-
-    // Z.AI Models
-    case zaiGLM52
-    case zaiGLM5
-    case zaiGLM5_0
-    case zaiGLM5Turbo
-    case zaiGLM47
-    case zaiGLM47Flash
-    case zaiGLM46
-    case zaiGLM45
-    case zaiGLM45Air
-    case zaiGLM45Flash
-
-    // Claude Code Models
-    case claudeCode
-    case claudeCodeSonnet
-    case claudeCodeHaiku
-    case claudeCodeOpus
-    case claudeCodeModel(specifier: String)
-
+extension AIModel {
     private enum ProviderIndex {
         static let openAI = 0
         static let anthropic = 1
@@ -236,6 +26,7 @@ public enum AIModel: Equatable, Hashable {
         static let codex = 11
         static let openCode = 12
         static let cursor = 13
+        static let grokBuild = 14
         static let special = -1
     }
 
@@ -269,8 +60,11 @@ public enum AIModel: Equatable, Hashable {
     static func openAICustomResponsesVariants(for customModelName: String) -> [AIModel] {
         let baseName = customModelName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !baseName.isEmpty else { return [] }
-        return [.openaiCustomResponses(name: baseName)]
-            + openAICustomReasoningEfforts.map { .openaiCustomReasoning(name: baseName, effort: $0) }
+        var variants: [AIModel] = [.openaiCustomResponses(name: baseName)]
+        for effort in openAICustomReasoningEfforts {
+            variants.append(.openaiCustomReasoning(name: baseName, effort: effort))
+        }
+        return variants
     }
 
     private static let baseModelDefinitions: [ModelInfo] = [
@@ -293,6 +87,47 @@ public enum AIModel: Equatable, Hashable {
         ModelInfo(model: .gpt54MiniXHigh, rawValue: "gpt-5.4-mini-xhigh", actualName: "gpt-5.4-mini", displayName: "GPT-5.4 Mini XHigh", provider: ProviderIndex.openAI),
         ModelInfo(model: .gpt54Nano, rawValue: "gpt-5.4-nano", actualName: nil, displayName: "GPT-5.4 Nano", provider: ProviderIndex.openAI),
 
+        ModelInfo(model: .gpt62Sol, rawValue: "gpt-6.2-sol", actualName: nil, displayName: "GPT-6.2 Sol Med", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt62SolLow, rawValue: "gpt-6.2-sol-low", actualName: "gpt-6.2-sol", displayName: "GPT-6.2 Sol Low", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt62SolHigh, rawValue: "gpt-6.2-sol-high", actualName: "gpt-6.2-sol", displayName: "GPT-6.2 Sol High", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt62SolXHigh, rawValue: "gpt-6.2-sol-xhigh", actualName: "gpt-6.2-sol", displayName: "GPT-6.2 Sol XHigh", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt62SolMax, rawValue: "gpt-6.2-sol-max", actualName: "gpt-6.2-sol", displayName: "GPT-6.2 Sol Max", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt62Astra, rawValue: "gpt-6.2-astra", actualName: nil, displayName: "GPT-6.2 Astra Med", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt62AstraLow, rawValue: "gpt-6.2-astra-low", actualName: "gpt-6.2-astra", displayName: "GPT-6.2 Astra Low", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt62AstraHigh, rawValue: "gpt-6.2-astra-high", actualName: "gpt-6.2-astra", displayName: "GPT-6.2 Astra High", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt62AstraXHigh, rawValue: "gpt-6.2-astra-xhigh", actualName: "gpt-6.2-astra", displayName: "GPT-6.2 Astra XHigh", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt62AstraMax, rawValue: "gpt-6.2-astra-max", actualName: "gpt-6.2-astra", displayName: "GPT-6.2 Astra Max", provider: ProviderIndex.openAI),
+
+        // GPT-6 family. GPT-6.1 Sol has no none/minimal effort; GPT-6 Sol is retained for pinning.
+        ModelInfo(model: .gpt61Sol, rawValue: "gpt-6.1-sol", actualName: nil, displayName: "GPT-6.1 Sol Med", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt61SolLow, rawValue: "gpt-6.1-sol-low", actualName: "gpt-6.1-sol", displayName: "GPT-6.1 Sol Low", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt61SolHigh, rawValue: "gpt-6.1-sol-high", actualName: "gpt-6.1-sol", displayName: "GPT-6.1 Sol High", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt61SolXHigh, rawValue: "gpt-6.1-sol-xhigh", actualName: "gpt-6.1-sol", displayName: "GPT-6.1 Sol XHigh", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt61SolMax, rawValue: "gpt-6.1-sol-max", actualName: "gpt-6.1-sol", displayName: "GPT-6.1 Sol Max", provider: ProviderIndex.openAI),
+        // https://developers.openai.com/api/docs/models/gpt-6.1-terra
+        ModelInfo(model: .gpt61Terra, rawValue: "gpt-6.1-terra", actualName: nil, displayName: "GPT-6.1 Terra Med", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt61TerraNone, rawValue: "gpt-6.1-terra-none", actualName: "gpt-6.1-terra", displayName: "GPT-6.1 Terra None", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt61TerraLow, rawValue: "gpt-6.1-terra-low", actualName: "gpt-6.1-terra", displayName: "GPT-6.1 Terra Low", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt61TerraHigh, rawValue: "gpt-6.1-terra-high", actualName: "gpt-6.1-terra", displayName: "GPT-6.1 Terra High", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt61TerraXHigh, rawValue: "gpt-6.1-terra-xhigh", actualName: "gpt-6.1-terra", displayName: "GPT-6.1 Terra XHigh", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt61TerraMax, rawValue: "gpt-6.1-terra-max", actualName: "gpt-6.1-terra", displayName: "GPT-6.1 Terra Max", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt6Astra, rawValue: "gpt-6-astra", actualName: nil, displayName: "GPT-6 Astra Med", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt6AstraLow, rawValue: "gpt-6-astra-low", actualName: "gpt-6-astra", displayName: "GPT-6 Astra Low", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt6AstraHigh, rawValue: "gpt-6-astra-high", actualName: "gpt-6-astra", displayName: "GPT-6 Astra High", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt6AstraXHigh, rawValue: "gpt-6-astra-xhigh", actualName: "gpt-6-astra", displayName: "GPT-6 Astra XHigh", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt6AstraMax, rawValue: "gpt-6-astra-max", actualName: "gpt-6-astra", displayName: "GPT-6 Astra Max", provider: ProviderIndex.openAI),
+        // Pro is a Responses execution mode; these selection IDs are not API model IDs.
+        ModelInfo(model: .gpt6AstraPro, rawValue: "gpt-6-astra-pro", actualName: "gpt-6-astra", displayName: "GPT-6 Astra Pro Med", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt6AstraProLow, rawValue: "gpt-6-astra-pro-low", actualName: "gpt-6-astra", displayName: "GPT-6 Astra Pro Low", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt6AstraProHigh, rawValue: "gpt-6-astra-pro-high", actualName: "gpt-6-astra", displayName: "GPT-6 Astra Pro High", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt6AstraProXHigh, rawValue: "gpt-6-astra-pro-xhigh", actualName: "gpt-6-astra", displayName: "GPT-6 Astra Pro XHigh", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt6AstraProMax, rawValue: "gpt-6-astra-pro-max", actualName: "gpt-6-astra", displayName: "GPT-6 Astra Pro Max", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt6Luna, rawValue: "gpt-6-luna", actualName: nil, displayName: "GPT-6 Luna Med", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt6LunaLow, rawValue: "gpt-6-luna-low", actualName: "gpt-6-luna", displayName: "GPT-6 Luna Low", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt6LunaHigh, rawValue: "gpt-6-luna-high", actualName: "gpt-6-luna", displayName: "GPT-6 Luna High", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt6LunaXHigh, rawValue: "gpt-6-luna-xhigh", actualName: "gpt-6-luna", displayName: "GPT-6 Luna XHigh", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt6Sol, rawValue: "gpt-6-sol", actualName: nil, displayName: "GPT-6 Sol Med", provider: ProviderIndex.openAI),
+
         ModelInfo(model: .gpt5CodexLow, rawValue: "gpt-5.1-codex-max-low", actualName: "gpt-5.1-codex-max", displayName: "GPT-5.1 Codex Max Low", provider: ProviderIndex.openAI),
         ModelInfo(model: .gpt5CodexMed, rawValue: "gpt-5.1-codex-max", actualName: nil, displayName: "GPT-5.1 Codex Max Med", provider: ProviderIndex.openAI),
         ModelInfo(model: .gpt5CodexHigh, rawValue: "gpt-5.1-codex-max-high", actualName: "gpt-5.1-codex-max", displayName: "GPT-5.1 Codex Max High", provider: ProviderIndex.openAI),
@@ -312,6 +147,28 @@ public enum AIModel: Equatable, Hashable {
         ModelInfo(model: .gpt54ProXHigh, rawValue: "gpt-5.4-pro-xhigh", actualName: "gpt-5.4-pro", displayName: "GPT-5.4 Pro XHigh", provider: ProviderIndex.openAI),
 
         // Codex CLI Provider Models
+        // GPT-6.1 Sol requires Codex CLI 0.159.0 or newer (the bundled runtime version).
+        ModelInfo(model: .codexCliGpt61SolLow, rawValue: "codex_cli_gpt-6.1-sol-low", actualName: "gpt-6.1-sol", displayName: "CLI·GPT-6.1 Sol Low", provider: ProviderIndex.codex),
+        ModelInfo(model: .codexCliGpt61SolMedium, rawValue: "codex_cli_gpt-6.1-sol-medium", actualName: "gpt-6.1-sol", displayName: "CLI·GPT-6.1 Sol Medium", provider: ProviderIndex.codex),
+        ModelInfo(model: .codexCliGpt61SolHigh, rawValue: "codex_cli_gpt-6.1-sol-high", actualName: "gpt-6.1-sol", displayName: "CLI·GPT-6.1 Sol High", provider: ProviderIndex.codex),
+        ModelInfo(model: .codexCliGpt61SolXHigh, rawValue: "codex_cli_gpt-6.1-sol-xhigh", actualName: "gpt-6.1-sol", displayName: "CLI·GPT-6.1 Sol XHigh", provider: ProviderIndex.codex),
+        ModelInfo(model: .codexCliGpt61SolMax, rawValue: "codex_cli_gpt-6.1-sol-max", actualName: "gpt-6.1-sol", displayName: "CLI·GPT-6.1 Sol Max", provider: ProviderIndex.codex),
+        ModelInfo(model: .codexCliGpt61SolUltra, rawValue: "codex_cli_gpt-6.1-sol-ultra", actualName: "gpt-6.1-sol", displayName: "CLI·GPT-6.1 Sol Ultra", provider: ProviderIndex.codex),
+        ModelInfo(model: .codexCliGpt6AstraLow, rawValue: "codex_cli_gpt-6-astra-low", actualName: "gpt-6-astra", displayName: "CLI·GPT-6 Astra Low", provider: ProviderIndex.codex),
+        ModelInfo(model: .codexCliGpt6AstraMedium, rawValue: "codex_cli_gpt-6-astra-medium", actualName: "gpt-6-astra", displayName: "CLI·GPT-6 Astra Medium", provider: ProviderIndex.codex),
+        ModelInfo(model: .codexCliGpt6AstraHigh, rawValue: "codex_cli_gpt-6-astra-high", actualName: "gpt-6-astra", displayName: "CLI·GPT-6 Astra High", provider: ProviderIndex.codex),
+        ModelInfo(model: .codexCliGpt6AstraXHigh, rawValue: "codex_cli_gpt-6-astra-xhigh", actualName: "gpt-6-astra", displayName: "CLI·GPT-6 Astra XHigh", provider: ProviderIndex.codex),
+        ModelInfo(model: .codexCliGpt6AstraMax, rawValue: "codex_cli_gpt-6-astra-max", actualName: "gpt-6-astra", displayName: "CLI·GPT-6 Astra Max", provider: ProviderIndex.codex),
+        ModelInfo(model: .codexCliGpt6LunaLow, rawValue: "codex_cli_gpt-6-luna-low", actualName: "gpt-6-luna", displayName: "CLI·GPT-6 Luna Low", provider: ProviderIndex.codex),
+        ModelInfo(model: .codexCliGpt6LunaMedium, rawValue: "codex_cli_gpt-6-luna-medium", actualName: "gpt-6-luna", displayName: "CLI·GPT-6 Luna Medium", provider: ProviderIndex.codex),
+        ModelInfo(model: .codexCliGpt6LunaHigh, rawValue: "codex_cli_gpt-6-luna-high", actualName: "gpt-6-luna", displayName: "CLI·GPT-6 Luna High", provider: ProviderIndex.codex),
+        ModelInfo(model: .codexCliGpt6LunaXHigh, rawValue: "codex_cli_gpt-6-luna-xhigh", actualName: "gpt-6-luna", displayName: "CLI·GPT-6 Luna XHigh", provider: ProviderIndex.codex),
+        ModelInfo(model: .codexCliGpt6LunaMax, rawValue: "codex_cli_gpt-6-luna-max", actualName: "gpt-6-luna", displayName: "CLI·GPT-6 Luna Max", provider: ProviderIndex.codex),
+        ModelInfo(model: .codexCliGpt6SolLow, rawValue: "codex_cli_gpt-6-sol-low", actualName: "gpt-6-sol", displayName: "CLI·GPT-6 Sol Low", provider: ProviderIndex.codex),
+        ModelInfo(model: .codexCliGpt6SolMedium, rawValue: "codex_cli_gpt-6-sol-medium", actualName: "gpt-6-sol", displayName: "CLI·GPT-6 Sol Medium", provider: ProviderIndex.codex),
+        ModelInfo(model: .codexCliGpt6SolHigh, rawValue: "codex_cli_gpt-6-sol-high", actualName: "gpt-6-sol", displayName: "CLI·GPT-6 Sol High", provider: ProviderIndex.codex),
+        ModelInfo(model: .codexCliGpt6SolXHigh, rawValue: "codex_cli_gpt-6-sol-xhigh", actualName: "gpt-6-sol", displayName: "CLI·GPT-6 Sol XHigh", provider: ProviderIndex.codex),
+        ModelInfo(model: .codexCliGpt6SolMax, rawValue: "codex_cli_gpt-6-sol-max", actualName: "gpt-6-sol", displayName: "CLI·GPT-6 Sol Max", provider: ProviderIndex.codex),
         ModelInfo(model: .codexCliGpt56SolLow, rawValue: "codex_cli_gpt-5.6-sol-low", actualName: "gpt-5.6-sol", displayName: "CLI·GPT-5.6 Sol Low", provider: ProviderIndex.codex),
         ModelInfo(model: .codexCliGpt56SolMedium, rawValue: "codex_cli_gpt-5.6-sol-medium", actualName: "gpt-5.6-sol", displayName: "CLI·GPT-5.6 Sol Medium", provider: ProviderIndex.codex),
         ModelInfo(model: .codexCliGpt56SolHigh, rawValue: "codex_cli_gpt-5.6-sol-high", actualName: "gpt-5.6-sol", displayName: "CLI·GPT-5.6 Sol High", provider: ProviderIndex.codex),
@@ -346,6 +203,15 @@ public enum AIModel: Equatable, Hashable {
         ModelInfo(model: .codexCliGpt5CodexMini, rawValue: "codex_cli_gpt-5.1-codex-mini", actualName: "gpt-5.1-codex-mini", displayName: "CLI·GPT-5.1 Codex Mini", provider: ProviderIndex.codex),
 
         // Anthropic Models
+        // Claude 5.x models use adaptive thinking only; see AnthropicProvider.usesAdaptiveThinkingOnly.
+        ModelInfo(model: .claudeSonnet55, rawValue: "claude-sonnet-5-5", actualName: nil, displayName: "Claude Sonnet 5.5", provider: ProviderIndex.anthropic),
+        ModelInfo(model: .claudeSonnet5, rawValue: "claude-sonnet-5", actualName: nil, displayName: "Claude Sonnet 5", provider: ProviderIndex.anthropic),
+        ModelInfo(model: .claudeOpus55, rawValue: "claude-opus-5-5", actualName: nil, displayName: "Claude Opus 5.5", provider: ProviderIndex.anthropic),
+        ModelInfo(model: .claudeOpus5, rawValue: "claude-opus-5", actualName: nil, displayName: "Claude Opus 5", provider: ProviderIndex.anthropic),
+        ModelInfo(model: .claudeFable52, rawValue: "claude-fable-5-2", actualName: nil, displayName: "Claude Fable 5.2", provider: ProviderIndex.anthropic),
+        ModelInfo(model: .claudeFable51, rawValue: "claude-fable-5-1", actualName: nil, displayName: "Claude Fable 5.1", provider: ProviderIndex.anthropic),
+        // Restricted-access tier: listed for entitled accounts, never used as a default.
+        ModelInfo(model: .claudeMythos51, rawValue: "claude-mythos-5-1", actualName: nil, displayName: "Claude Mythos 5.1 (Restricted)", provider: ProviderIndex.anthropic),
         ModelInfo(model: .claude45Haiku, rawValue: "claude-haiku-4-5", actualName: nil, displayName: "Claude Haiku 4.5", provider: ProviderIndex.anthropic),
         ModelInfo(model: .claude4Sonnet, rawValue: "claude-sonnet-4-5-20250929", actualName: nil, displayName: "Claude Sonnet 4.5", provider: ProviderIndex.anthropic),
         ModelInfo(model: .claude4SonnetThinking, rawValue: "claude-sonnet-4-5-20250929-thinking", actualName: nil, displayName: "Claude Sonnet 4.5 Thinking", provider: ProviderIndex.anthropic),
@@ -373,6 +239,13 @@ public enum AIModel: Equatable, Hashable {
         ModelInfo(model: .openrouterGeminiPro25, rawValue: "google/gemini-2.5-flash-preview", actualName: nil, displayName: "oRouter/Gemini 2.5 Flash Preview", provider: ProviderIndex.openRouter),
         ModelInfo(model: .openrouterClaude4Sonnet, rawValue: "anthropic/claude-sonnet-4.5", actualName: nil, displayName: "oRouter/Claude Sonnet 4.5", provider: ProviderIndex.openRouter),
         ModelInfo(model: .openrouterClaude4Opus, rawValue: "anthropic/claude-opus-4.6", actualName: nil, displayName: "oRouter/Claude Opus 4.6", provider: ProviderIndex.openRouter),
+        ModelInfo(model: .openrouterGpt61Sol, rawValue: "openai/gpt-6.1-sol", actualName: nil, displayName: "oRouter/GPT-6.1 Sol", provider: ProviderIndex.openRouter),
+        ModelInfo(model: .openrouterGpt6Astra, rawValue: "openai/gpt-6-astra", actualName: nil, displayName: "oRouter/GPT-6 Astra", provider: ProviderIndex.openRouter),
+        ModelInfo(model: .openrouterGpt6Luna, rawValue: "openai/gpt-6-luna", actualName: nil, displayName: "oRouter/GPT-6 Luna", provider: ProviderIndex.openRouter),
+        ModelInfo(model: .openrouterClaudeSonnet55, rawValue: "anthropic/claude-sonnet-5.5", actualName: nil, displayName: "oRouter/Claude Sonnet 5.5", provider: ProviderIndex.openRouter),
+        ModelInfo(model: .openrouterClaudeOpus55, rawValue: "anthropic/claude-opus-5.5", actualName: nil, displayName: "oRouter/Claude Opus 5.5", provider: ProviderIndex.openRouter),
+        ModelInfo(model: .openrouterClaudeFable52, rawValue: "anthropic/claude-fable-5.2", actualName: nil, displayName: "oRouter/Claude Fable 5.2", provider: ProviderIndex.openRouter),
+        ModelInfo(model: .openrouterClaudeFable51, rawValue: "anthropic/claude-fable-5.1", actualName: nil, displayName: "oRouter/Claude Fable 5.1", provider: ProviderIndex.openRouter),
 
         // **New DeepSeek Models**
         ModelInfo(model: .deepseekChat, rawValue: "deepseek-chat", actualName: nil, displayName: "DeepSeek-V3.2-Exp", provider: ProviderIndex.deepseek),
@@ -417,7 +290,7 @@ public enum AIModel: Equatable, Hashable {
 
     private static let modelDefinitions: [ModelInfo] = {
         let azureVariants = baseModelDefinitions
-            .filter { $0.provider == ProviderIndex.openAI }
+            .filter { $0.provider == ProviderIndex.openAI && $0.model.openAIReasoningMode == nil }
             .map { info -> ModelInfo in
                 let displaySource = info.displayName.isEmpty ? info.rawValue : info.displayName
                 return ModelInfo(
@@ -430,6 +303,38 @@ public enum AIModel: Equatable, Hashable {
             }
         return baseModelDefinitions + azureVariants
     }()
+
+    private static let modelAvailability = availabilityIndex(modelDefinitions.map { ($0.model, $0.availableFrom) })
+
+    private static func availabilityIndex(_ definitions: [(AIModel, Date?)]) -> [AIModel: Date?] {
+        Dictionary(definitions, uniquingKeysWith: { first, _ in first })
+    }
+
+    #if DEBUG
+        private static let test_availabilityOverrideTaskLocal = BoxedTaskLocal<[AIModel: Date?]?>(nil)
+        private static let test_availabilityClockTaskLocal = BoxedTaskLocal<(@Sendable () -> Date)?>(nil)
+        private static var test_availabilityOverride: [AIModel: Date?]? {
+            test_availabilityOverrideTaskLocal.get()
+        }
+
+        private static var test_availabilityClock: (@Sendable () -> Date)? {
+            test_availabilityClockTaskLocal.get()
+        }
+
+        static var test_availabilityDefinitions: [(AIModel, Date?)] {
+            modelDefinitions.map { ($0.model, $0.availableFrom) }
+        }
+
+        static func test_withAvailabilityDefinitions<T>(
+            _ definitions: [(AIModel, Date?)],
+            now: (@Sendable () -> Date)? = nil,
+            operation: () throws -> T
+        ) rethrows -> T {
+            try test_availabilityOverrideTaskLocal.withValue(availabilityIndex(definitions)) {
+                try test_availabilityClockTaskLocal.withValue(now, operation: operation)
+            }
+        }
+    #endif
 
     private static let modelData: [AIModel: (rawValue: String, displayName: String)] = {
         let pairs = modelDefinitions.map { info in
@@ -451,7 +356,7 @@ public enum AIModel: Equatable, Hashable {
     }()
 
     private static let modelGroups: [Set<AIModel>] = {
-        var groups: [Set<AIModel>] = Array(repeating: [], count: 14) // Includes CLI provider groups through Cursor
+        var groups: [Set<AIModel>] = Array(repeating: [], count: 15) // Includes CLI provider groups through Grok Build
         for info in modelDefinitions where info.provider >= 0 {
             groups[info.provider].insert(info.model)
         }
@@ -535,6 +440,12 @@ public enum AIModel: Equatable, Hashable {
             return "opencode_custom_\(n)"
         case let .cursorCustom(n):
             return "cursor_custom_\(n)"
+        case let .grokBuildCustom(n):
+            return "grokbuild_custom_\(n)"
+        case let .antigravityCustom(n):
+            return "antigravity_custom_\(n)"
+        case let .devinCustom(n):
+            return "devin_custom_\(n)"
         case let .customProvider(_, _, model):
             return "custom_provider_\(model)"
         case let .customProviderUser(name):
@@ -602,6 +513,15 @@ public enum AIModel: Equatable, Hashable {
             }
             return n
         }
+        if case let .grokBuildCustom(n) = self {
+            return ACPAIModelCatalog.grokBuildModelOption(for: n)?.displayName ?? n
+        }
+        if case let .antigravityCustom(n) = self {
+            return ACPAIModelCatalog.antigravityModelOption(for: n)?.displayName ?? n
+        }
+        if case let .devinCustom(n) = self {
+            return ACPAIModelCatalog.devinModelOption(for: n)?.displayName ?? n
+        }
         if case let .customProviderUser(name) = self { return "Custom/\(name)" }
         if case .ollama = self {
             return "local/" + modelName
@@ -630,6 +550,9 @@ public enum AIModel: Equatable, Hashable {
         case .codex: CodexCLIProvider.self
         case .openCode: OpenCodeCLIProvider.self
         case .cursor: CursorCLIProvider.self
+        case .grokBuild: GrokBuildCLIProvider.self
+        case .antigravity: AntigravityChatProvider.self
+        case .devin: DevinCLIProvider.self
         }
     }
 
@@ -658,6 +581,9 @@ public enum AIModel: Equatable, Hashable {
         case .codexCustom: return .codex
         case .openCodeCustom: return .openCode
         case .cursorCustom: return .cursor
+        case .grokBuildCustom: return .grokBuild
+        case .antigravityCustom: return .antigravity
+        case .devinCustom: return .devin
         case .customProviderUser: return .customProvider
         // or, if you prefer the old modelGroups approach:
         default:
@@ -674,6 +600,7 @@ public enum AIModel: Equatable, Hashable {
             if Self.modelGroups[ProviderIndex.codex].contains(self) { return .codex }
             if Self.modelGroups[ProviderIndex.openCode].contains(self) { return .openCode }
             if Self.modelGroups[ProviderIndex.cursor].contains(self) { return .cursor }
+            if Self.modelGroups[ProviderIndex.grokBuild].contains(self) { return .grokBuild }
             // fallback
             return .azure
         }
@@ -711,7 +638,10 @@ public enum AIModel: Equatable, Hashable {
              let .zaiCustom(n),
              let .codexCustom(n),
              let .openCodeCustom(n),
-             let .cursorCustom(n):
+             let .cursorCustom(n),
+             let .grokBuildCustom(n),
+             let .antigravityCustom(n),
+             let .devinCustom(n):
             return n
         case let .customProviderUser(name):
             return name
@@ -733,9 +663,15 @@ public enum AIModel: Equatable, Hashable {
     static let simpleDiffPriority: [AIModel] = [
         // Prioritize practical current CLI variants first
         .claudeCodeSonnet,
+        .codexCliGpt61SolMedium,
+        .codexCliGpt61SolLow,
+        .codexCliGpt61SolHigh,
         .codexCliGpt56SolMedium,
         .codexCliGpt56SolLow,
         .codexCliGpt56SolHigh,
+        .gpt61SolLow,
+        .gpt61Sol,
+        .gpt61SolHigh,
         .gpt54Low,
         .gpt54,
         .gpt54High,
@@ -744,6 +680,7 @@ public enum AIModel: Equatable, Hashable {
         .gpt41,
         .fireworksDeepseekV3p1Terminus,
         .deepseekChat, .openrouterDeepseekChat,
+        .claudeSonnet55, .openrouterClaudeSonnet55,
         .claude4Sonnet, .openrouterClaude4Sonnet,
         .gemini3p1ProPreview,
         .geminiPro25, .openrouterGeminiPro25,
@@ -762,9 +699,15 @@ public enum AIModel: Equatable, Hashable {
     static let mediumDiffPriority: [AIModel] = [
         // Prioritize practical current CLI variants first
         .claudeCodeSonnet,
+        .codexCliGpt61SolHigh,
+        .codexCliGpt61SolMedium,
+        .codexCliGpt61SolLow,
         .codexCliGpt56SolHigh,
         .codexCliGpt56SolMedium,
         .codexCliGpt56SolLow,
+        .gpt61Sol,
+        .gpt61SolHigh,
+        .gpt61SolLow,
         .gpt54,
         .gpt54High,
         .gpt54Low,
@@ -773,6 +716,7 @@ public enum AIModel: Equatable, Hashable {
         .gpt41,
         .fireworksDeepseekV3p1Terminus,
         .deepseekChat, .openrouterDeepseekChat,
+        .claudeSonnet55, .openrouterClaudeSonnet55,
         .claude4Sonnet, .openrouterClaude4Sonnet,
         .gemini3p1ProPreview,
         .geminiPro25, .openrouterGeminiPro25,
@@ -791,11 +735,17 @@ public enum AIModel: Equatable, Hashable {
     static let highDiffPriority: [AIModel] = [
         // Then other top models
         .claudeCodeSonnet,
+        .codexCliGpt61SolHigh,
+        .codexCliGpt61SolXHigh,
+        .codexCliGpt61SolMedium,
         .codexCliGpt56SolHigh,
         .codexCliGpt56SolXHigh,
         .codexCliGpt56SolMedium,
+        .gpt61SolHigh,
+        .gpt61Sol,
         .gpt54High,
         .gpt54,
+        .claudeSonnet55, .openrouterClaudeSonnet55,
         .claude4Sonnet, .openrouterClaude4Sonnet,
         .gpt5CodexLow,
         .gpt5Low,
@@ -823,8 +773,10 @@ public enum AIModel: Equatable, Hashable {
     static let simpleWholePriority: [AIModel] = [
         .claudeCodeSonnet,
         .gemini3FlashPreview,
+        .gpt6LunaLow,
         .gpt54Low,
         // Prioritize fast and affordable models
+        .gpt6Luna,
         .gpt54Mini,
         // Then other cheap/fast models
         .deepseekChat, .openrouterDeepseekChat,
@@ -849,8 +801,10 @@ public enum AIModel: Equatable, Hashable {
     static let mediumWholePriority: [AIModel] = [
         .claudeCodeSonnet,
         .gemini3FlashPreview,
+        .gpt61Sol,
         .gpt54,
         // Then the simple priorities
+        .gpt6Luna,
         .gpt54Mini,
         // fallback: everything else
         .deepseekChat, .openrouterDeepseekChat,
@@ -874,8 +828,10 @@ public enum AIModel: Equatable, Hashable {
     static let highWholePriority: [AIModel] = [
         // Prioritize higher-quality models for complex whole-file edits
         .claudeCodeSonnet,
+        .gpt61SolHigh,
         .gpt54High,
         .gemini3FlashPreview,
+        .gpt6Luna,
         .gpt54Mini,
         .geminiFlashLatest,
         // fallback: everything else
@@ -936,6 +892,42 @@ public enum AIModel: Equatable, Hashable {
             .gpt54MiniHigh,
             .gpt54MiniXHigh,
             .gpt54Nano,
+            .gpt62Sol,
+            .gpt62SolLow,
+            .gpt62SolHigh,
+            .gpt62SolXHigh,
+            .gpt62SolMax,
+            .gpt62Astra,
+            .gpt62AstraLow,
+            .gpt62AstraHigh,
+            .gpt62AstraXHigh,
+            .gpt62AstraMax,
+            .gpt61Sol,
+            .gpt61SolLow,
+            .gpt61SolHigh,
+            .gpt61SolXHigh,
+            .gpt61SolMax,
+            .gpt61Terra,
+            .gpt61TerraNone,
+            .gpt61TerraLow,
+            .gpt61TerraHigh,
+            .gpt61TerraXHigh,
+            .gpt61TerraMax,
+            .gpt6Astra,
+            .gpt6AstraLow,
+            .gpt6AstraHigh,
+            .gpt6AstraXHigh,
+            .gpt6AstraMax,
+            .gpt6AstraPro,
+            .gpt6AstraProLow,
+            .gpt6AstraProHigh,
+            .gpt6AstraProXHigh,
+            .gpt6AstraProMax,
+            .gpt6Luna,
+            .gpt6LunaLow,
+            .gpt6LunaHigh,
+            .gpt6LunaXHigh,
+            .gpt6Sol,
             .gpt5CodexLow,
             .gpt5CodexMed,
             .gpt5CodexHigh,
@@ -1059,15 +1051,20 @@ public enum AIModel: Equatable, Hashable {
 
     /// Check if a model is currently available based on its release date
     var isAvailable: Bool {
-        guard let modelInfo = Self.modelDefinitions.first(where: { $0.model == self }) else {
-            return true // Unknown models default to available
+        #if DEBUG
+            let index = Self.test_availabilityOverride ?? Self.modelAvailability
+        #else
+            let index = Self.modelAvailability
+        #endif
+        guard let releaseDate = index[self] ?? nil else {
+            return true // Unknown models and definitions without a release date default to available
         }
-
-        if let releaseDate = modelInfo.availableFrom {
-            return Date() >= releaseDate
-        }
-
-        return true // No release date means always available
+        #if DEBUG
+            if let now = Self.test_availabilityClock {
+                return now() >= releaseDate
+            }
+        #endif
+        return Date() >= releaseDate
     }
 
     var isModelCapableOfDiff: Bool {
@@ -1083,10 +1080,13 @@ public enum AIModel: Equatable, Hashable {
         if case let .openAIServiceTierVariant(base, _) = self {
             return base.canStream
         }
+        // Mode-based Pro responses use terminal-only background polling even if
+        // an older saved override requests incremental streaming.
+        if openAIReasoningMode != nil { return false }
         if let override = ModelOverridesSettings.shared.streamOverride(for: rawValue) {
             return override
         }
-        // Explicitly disable streaming for all Pro variants
+        // Explicitly disable streaming for legacy Pro variants
         if self == .gpt5Pro || self == .gpt5ProXHigh || self == .gpt54Pro || self == .gpt54ProXHigh {
             return false
         }
@@ -1105,16 +1105,33 @@ public enum AIModel: Equatable, Hashable {
         case .gpt5High, .gpt54High, .gpt5CodexHigh, .o3High: return "high"
         case .gpt5, .gpt54, .gpt5CodexMed, .o3: return "medium"
         case .gpt5Low, .gpt54Low, .gpt5CodexLow, .o3Low: return "low"
+        // GPT-6 family (API)
+        case .gpt61TerraNone: return "none"
+        case .gpt62SolMax, .gpt62AstraMax: return "max"
+        case .gpt6AstraProMax, .gpt61TerraMax, .gpt61SolMax, .gpt6AstraMax: return "max"
+        case .gpt62SolXHigh, .gpt62AstraXHigh: return "xhigh"
+        case .gpt6AstraProXHigh, .gpt61TerraXHigh, .gpt61SolXHigh, .gpt6AstraXHigh, .gpt6LunaXHigh: return "xhigh"
+        case .gpt62SolHigh, .gpt62AstraHigh: return "high"
+        case .gpt6AstraProHigh, .gpt61TerraHigh, .gpt61SolHigh, .gpt6AstraHigh, .gpt6LunaHigh: return "high"
+        case .gpt62Sol, .gpt62Astra: return "medium"
+        case .gpt6AstraPro, .gpt61Terra, .gpt61Sol, .gpt6Astra, .gpt6Luna, .gpt6Sol: return "medium"
+        case .gpt62SolLow, .gpt62AstraLow: return "low"
+        case .gpt6AstraProLow, .gpt61TerraLow, .gpt61SolLow, .gpt6AstraLow, .gpt6LunaLow: return "low"
         // Codex CLI models
-        case .codexCliGpt56SolUltra, .codexCliGpt56TerraUltra: return "ultra"
-        case .codexCliGpt56SolMax, .codexCliGpt56TerraMax, .codexCliGpt56LunaMax: return "max"
-        case .codexCliGpt56SolXHigh, .codexCliGpt56TerraXHigh, .codexCliGpt56LunaXHigh,
+        case .codexCliGpt61SolUltra, .codexCliGpt56SolUltra, .codexCliGpt56TerraUltra: return "ultra"
+        case .codexCliGpt61SolMax, .codexCliGpt6AstraMax, .codexCliGpt6LunaMax, .codexCliGpt6SolMax,
+             .codexCliGpt56SolMax, .codexCliGpt56TerraMax, .codexCliGpt56LunaMax: return "max"
+        case .codexCliGpt61SolXHigh, .codexCliGpt6AstraXHigh, .codexCliGpt6LunaXHigh, .codexCliGpt6SolXHigh,
+             .codexCliGpt56SolXHigh, .codexCliGpt56TerraXHigh, .codexCliGpt56LunaXHigh,
              .codexCliGpt5XHigh, .codexCliGpt54XHigh, .codexCliGpt5CodexXHigh: return "xhigh"
-        case .codexCliGpt56SolHigh, .codexCliGpt56TerraHigh, .codexCliGpt56LunaHigh,
+        case .codexCliGpt61SolHigh, .codexCliGpt6AstraHigh, .codexCliGpt6LunaHigh, .codexCliGpt6SolHigh,
+             .codexCliGpt56SolHigh, .codexCliGpt56TerraHigh, .codexCliGpt56LunaHigh,
              .codexCliGpt5High, .codexCliGpt54High, .codexCliGpt5CodexHigh: return "high"
-        case .codexCliGpt56SolMedium, .codexCliGpt56TerraMedium, .codexCliGpt56LunaMedium,
+        case .codexCliGpt61SolMedium, .codexCliGpt6AstraMedium, .codexCliGpt6LunaMedium, .codexCliGpt6SolMedium,
+             .codexCliGpt56SolMedium, .codexCliGpt56TerraMedium, .codexCliGpt56LunaMedium,
              .codexCliGpt5Medium, .codexCliGpt54Medium, .codexCliGpt5CodexMedium: return "medium"
-        case .codexCliGpt56SolLow, .codexCliGpt56TerraLow, .codexCliGpt56LunaLow,
+        case .codexCliGpt61SolLow, .codexCliGpt6AstraLow, .codexCliGpt6LunaLow, .codexCliGpt6SolLow,
+             .codexCliGpt56SolLow, .codexCliGpt56TerraLow, .codexCliGpt56LunaLow,
              .codexCliGpt5Low, .codexCliGpt54Low, .codexCliGpt5CodexLow: return "low"
         case let .codexCustom(name):
             return CodexModelSpecifier(raw: name).reasoningEffort?.rawValue
@@ -1126,8 +1143,28 @@ public enum AIModel: Equatable, Hashable {
         }
     }
 
+    /// Keep mode-bearing selections distinguishable when their execution profile
+    /// uses the shared API model ID. A different runtime model remains authoritative.
+    static func readableModelID(selectedID: String, executionID: String?) -> String {
+        guard let selected = fromModelName(selectedID),
+              selected.openAIReasoningMode != nil,
+              executionID == nil || executionID == selected.modelName
+        else { return executionID ?? selectedID }
+        return selectedID
+    }
+
+    /// Mode and effort are independent. Legacy Pro model IDs retain their own API behavior.
+    var openAIReasoningMode: String? {
+        switch openAIServiceTierBase {
+        case .gpt6AstraPro, .gpt6AstraProLow, .gpt6AstraProHigh, .gpt6AstraProXHigh, .gpt6AstraProMax:
+            "pro"
+        default:
+            nil
+        }
+    }
+
     /// Returns the Codex service tier override for this model, if any.
-    /// Currently only GPT-5.4 Fast variants request the "fast" service tier.
+    /// Fast and catalog-advertised Ultrafast variants preserve their selected tier.
     var codexServiceTier: String? {
         switch self {
         case let .codexCustom(name):
@@ -1152,7 +1189,7 @@ public enum AIModel: Equatable, Hashable {
             return SwiftOpenAI.Model.custom(modelName)
         case .anthropic:
             return SwiftAnthropic.Model.other(modelName)
-        case .azure, .openRouter, .customProvider, .claudeCode, .codex, .openCode, .cursor:
+        case .azure, .openRouter, .customProvider, .claudeCode, .codex, .openCode, .cursor, .grokBuild, .antigravity, .devin:
             // For these providers, use the actual model name when available
             if let modelInfo = Self.modelDefinitions.first(where: { $0.model == self }),
                let actualName = modelInfo.actualName
@@ -1243,6 +1280,15 @@ public enum AIModel: Equatable, Hashable {
         }
         if normalizedRawValue.hasPrefix("cursor_custom_") {
             return .cursorCustom(name: String(normalizedRawValue.dropFirst("cursor_custom_".count)))
+        }
+        if normalizedRawValue.hasPrefix("grokbuild_custom_") {
+            return .grokBuildCustom(name: String(normalizedRawValue.dropFirst("grokbuild_custom_".count)))
+        }
+        if normalizedRawValue.hasPrefix("antigravity_custom_") {
+            return .antigravityCustom(name: String(normalizedRawValue.dropFirst("antigravity_custom_".count)))
+        }
+        if normalizedRawValue.hasPrefix("devin_custom_") {
+            return .devinCustom(name: String(normalizedRawValue.dropFirst("devin_custom_".count)))
         }
 
         if normalizedRawValue.hasPrefix("openai_custom_reasoning_") {
@@ -1356,6 +1402,12 @@ public enum AIModel: Equatable, Hashable {
             models = ACPAIModelCatalog.openCodeModelsFromStore()
         case .cursor:
             models = ACPAIModelCatalog.cursorModelsFromStore()
+        case .grokBuild:
+            models = ACPAIModelCatalog.grokBuildModelsFromStore()
+        case .antigravity:
+            models = ACPAIModelCatalog.antigravityModelsFromStore()
+        case .devin:
+            models = ACPAIModelCatalog.devinModelsFromStore()
         }
 
         // Filter out models that are not yet available based on their release date
@@ -1434,24 +1486,29 @@ public enum AIModel: Equatable, Hashable {
         let groups: [ClaudeCodePickerMenuGroup]
     }
 
-    private struct SemanticSortMetadata {
-        let family: String
-        let versionComponents: [Int]
-        let suffix: String
-        let reasoningEffort: CodexReasoningEffort?
-        let displayName: String
-        let tieBreaker: String
-    }
-
     static func sortedForPicker(_ models: [AIModel]) -> [AIModel] {
-        var metadataCache: [AIModel: SemanticSortMetadata] = [:]
-        func metadata(for model: AIModel) -> SemanticSortMetadata {
+        var metadataCache: [AIModel: ModelCatalogSemantics.Metadata] = [:]
+        func metadata(for model: AIModel) -> ModelCatalogSemantics.Metadata {
             if let cached = metadataCache[model] {
                 return cached
             }
             let metadata = semanticSortMetadata(for: model)
             metadataCache[model] = metadata
             return metadata
+        }
+
+        // Precompute claudeCode sort keys once per model so that baseSortRank's
+        // O(M) linear scan through modelDefinitions is not repeated on every
+        // comparison inside the sort closure (which would be O(N log N × M) on
+        // the main actor).
+        var claudeCodeSortKeyCache: [AIModel: ClaudeCodeAIModelCatalog.SortKey] = [:]
+        func claudeCodeSortKey(for model: AIModel) -> ClaudeCodeAIModelCatalog.SortKey {
+            if let cached = claudeCodeSortKeyCache[model] {
+                return cached
+            }
+            let key = ClaudeCodeAIModelCatalog.sortKey(for: model)
+            claudeCodeSortKeyCache[model] = key
+            return key
         }
 
         return models.sorted { lhs, rhs in
@@ -1462,9 +1519,12 @@ public enum AIModel: Equatable, Hashable {
                 )
             }
             if lhs.providerType == .claudeCode {
-                return ClaudeCodeAIModelCatalog.modelPrecedes(lhs, rhs)
+                return ClaudeCodeAIModelCatalog.precedes(
+                    lhsKey: claudeCodeSortKey(for: lhs), lhs: lhs,
+                    rhsKey: claudeCodeSortKey(for: rhs), rhs: rhs
+                )
             }
-            return semanticMetadataPrecedes(metadata(for: lhs), metadata(for: rhs))
+            return ModelCatalogSemantics.precedes(metadata(for: lhs), metadata(for: rhs))
         }
     }
 
@@ -1567,8 +1627,8 @@ public enum AIModel: Equatable, Hashable {
         return grouped.values.compactMap { groupEntries in
             guard let representative = groupEntries.first else { return nil }
             let sortedModels = groupEntries.sorted { lhs, rhs in
-                let leftRank = reasoningSortRank(lhs.reasoningEffort)
-                let rightRank = reasoningSortRank(rhs.reasoningEffort)
+                let leftRank = ModelCatalogSemantics.reasoningSortRank(lhs.reasoningEffort)
+                let rightRank = ModelCatalogSemantics.reasoningSortRank(rhs.reasoningEffort)
                 if leftRank != rightRank {
                     return leftRank < rightRank
                 }
@@ -1587,10 +1647,12 @@ public enum AIModel: Equatable, Hashable {
         }
     }
 
-    static func codexBaseModelPrecedes(_ lhs: String, _ rhs: String) -> Bool {
-        let leftMetadata = semanticSortMetadata(identifier: lhs, fallbackDisplayName: lhs, reasoningEffort: nil)
-        let rightMetadata = semanticSortMetadata(identifier: rhs, fallbackDisplayName: rhs, reasoningEffort: nil)
-        return semanticMetadataPrecedes(leftMetadata, rightMetadata)
+    static func codexBaseModelPrecedes(
+        _ lhs: String,
+        _ rhs: String,
+        discoveredRecords: [CodexDynamicModelRecord] = []
+    ) -> Bool {
+        ModelCatalogSemantics.codexBaseModelPrecedes(lhs, rhs, catalogRecords: { discoveredRecords })
     }
 
     static func codexBaseDisplayName(for baseModelID: String, fallbackDisplayName: String) -> String {
@@ -1609,103 +1671,41 @@ public enum AIModel: Equatable, Hashable {
         return humanizedCodexBaseModel(baseModelID)
     }
 
-    static func codexPreviewDisplayAlias(for raw: String) -> String? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-
-        let specifier = CodexModelSpecifier(raw: trimmed)
-        let base = specifier.baseModel ?? trimmed
-        let normalizedBase = normalizedSemanticText(base)
-        let canonicalBase: String
-        switch normalizedBase {
-        case "gpt-5.6", "gpt-5.6-sol":
-            canonicalBase = "GPT-5.6 Sol"
-        case "gpt-5.6-terra":
-            canonicalBase = "GPT-5.6 Terra"
-        case "gpt-5.6-luna":
-            canonicalBase = "GPT-5.6 Luna"
-        case "gpt-5.5":
-            canonicalBase = "GPT-5.5"
-        default:
-            return nil
-        }
-
-        var label = canonicalBase
-        if let serviceTier = specifier.serviceTier {
-            label += serviceTier == CodexServiceTierVariantCatalog.fastServiceTier ? " Fast" : " \(serviceTier.capitalized)"
-        }
-        if let reasoningEffort = specifier.reasoningEffort {
-            label += " \(reasoningEffort.displayName)"
-        }
-        return label
+    static func codexPreviewDisplayAlias(
+        for raw: String,
+        discoveredRecords: @autoclosure () -> [CodexDynamicModelRecord] = CodexDynamicModelStore.load()
+    ) -> String? {
+        let records = discoveredRecords()
+        return ModelCatalogSemantics.codexPreviewDisplayAlias(for: raw, catalogRecords: { records })
     }
 
-    static func stripCodexReasoningSuffix(from label: String) -> String {
-        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return trimmed }
-
-        let specifier = codexSpecifierFromSemanticLabel(trimmed)
-        guard specifier.reasoningEffort != nil, let baseModel = specifier.baseModel else {
-            return trimmed
-        }
-
-        var stripped = humanizedCodexBaseModel(baseModel)
-        if let serviceTier = specifier.serviceTier {
-            stripped += serviceTier == CodexServiceTierVariantCatalog.fastServiceTier
-                ? " Fast"
-                : " \(serviceTier.capitalized)"
-        }
-        return stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+    static func stripCodexReasoningSuffix(
+        from label: String,
+        discoveredRecords: @autoclosure () -> [CodexDynamicModelRecord] = CodexDynamicModelStore.load()
+    ) -> String {
+        let records = discoveredRecords()
+        return ModelCatalogSemantics.stripCodexReasoningSuffix(from: label, catalogRecords: { records })
     }
 
     private static func semanticModelPrecedes(_ lhs: AIModel, _ rhs: AIModel) -> Bool {
         let leftMetadata = semanticSortMetadata(for: lhs)
         let rightMetadata = semanticSortMetadata(for: rhs)
-        return semanticMetadataPrecedes(leftMetadata, rightMetadata)
+        return ModelCatalogSemantics.precedes(leftMetadata, rightMetadata)
     }
 
-    private static func semanticMetadataPrecedes(_ lhs: SemanticSortMetadata, _ rhs: SemanticSortMetadata) -> Bool {
-        let familyComparison = ModelPickerStringOrdering.compare(lhs.family, rhs.family, caseInsensitiveASCII: true)
-        if familyComparison != .orderedSame {
-            return familyComparison == .orderedAscending
-        }
-
-        let versionComparison = compareVersionComponents(lhs.versionComponents, rhs.versionComponents)
-        if versionComparison != .orderedSame {
-            return versionComparison == .orderedDescending
-        }
-
-        let leftReasoningRank = reasoningSortRank(lhs.reasoningEffort)
-        let rightReasoningRank = reasoningSortRank(rhs.reasoningEffort)
-        if leftReasoningRank != rightReasoningRank {
-            return leftReasoningRank < rightReasoningRank
-        }
-
-        let suffixComparison = ModelPickerStringOrdering.compare(lhs.suffix, rhs.suffix, caseInsensitiveASCII: true)
-        if suffixComparison != .orderedSame {
-            return suffixComparison == .orderedAscending
-        }
-
-        let displayComparison = ModelPickerStringOrdering.compare(lhs.displayName, rhs.displayName, caseInsensitiveASCII: true)
-        if displayComparison != .orderedSame {
-            return displayComparison == .orderedAscending
-        }
-
-        return ModelPickerStringOrdering.precedes(lhs.tieBreaker, rhs.tieBreaker)
-    }
-
-    private static func semanticSortMetadata(for model: AIModel) -> SemanticSortMetadata {
+    private static func semanticSortMetadata(for model: AIModel) -> ModelCatalogSemantics.Metadata {
         let identifier = model.providerType == .codex ? codexBaseModelID(for: model) : model.modelName
         let reasoningEffort = codexReasoningEffort(for: model)
             ?? reasoningEffort(in: model.modelName)
             ?? reasoningEffort(in: model.displayName)
-        let metadata = semanticSortMetadata(
+        let metadata = ModelCatalogSemantics.metadata(
             identifier: identifier,
             fallbackDisplayName: model.displayName,
-            reasoningEffort: reasoningEffort
+            reasoningEffort: reasoningEffort,
+            catalogRecords: { CodexDynamicModelStore.load() }
         )
 
-        return SemanticSortMetadata(
+        return ModelCatalogSemantics.Metadata(
             family: metadata.family,
             versionComponents: metadata.versionComponents,
             suffix: metadata.suffix,
@@ -1713,46 +1713,6 @@ public enum AIModel: Equatable, Hashable {
             displayName: metadata.displayName,
             tieBreaker: model.rawValue
         )
-    }
-
-    private static func semanticSortMetadata(
-        identifier: String,
-        fallbackDisplayName: String,
-        reasoningEffort: CodexReasoningEffort?
-    ) -> SemanticSortMetadata {
-        let semanticSource = codexPreviewDisplayAlias(for: identifier) ?? (identifier.isEmpty ? fallbackDisplayName : identifier)
-        let normalizedIdentifier = normalizedSemanticText(semanticSource)
-        let family = semanticFamily(in: normalizedIdentifier)
-        let versionComponents = semanticVersionComponents(in: normalizedIdentifier)
-        let suffix = semanticSuffix(in: normalizedIdentifier)
-
-        return SemanticSortMetadata(
-            family: family,
-            versionComponents: versionComponents,
-            suffix: suffix,
-            reasoningEffort: reasoningEffort,
-            displayName: fallbackDisplayName,
-            tieBreaker: identifier
-        )
-    }
-
-    private static func compareVersionComponents(_ lhs: [Int], _ rhs: [Int]) -> ComparisonResult {
-        guard !lhs.isEmpty || !rhs.isEmpty else { return .orderedSame }
-
-        let maxCount = max(lhs.count, rhs.count)
-        for index in 0 ..< maxCount {
-            let leftValue = index < lhs.count ? lhs[index] : -1
-            let rightValue = index < rhs.count ? rhs[index] : -1
-            if leftValue == rightValue { continue }
-            return leftValue < rightValue ? .orderedAscending : .orderedDescending
-        }
-
-        return .orderedSame
-    }
-
-    private static func reasoningSortRank(_ effort: CodexReasoningEffort?) -> Int {
-        guard let effort else { return -1 }
-        return CodexReasoningEffort.displayOrder.firstIndex(of: effort) ?? Int.max
     }
 
     private static func codexBaseModelID(for model: AIModel) -> String {
@@ -1773,156 +1733,20 @@ public enum AIModel: Equatable, Hashable {
     }
 
     private static func reasoningEffort(in text: String) -> CodexReasoningEffort? {
-        codexSpecifierFromSemanticLabel(text).reasoningEffort
-    }
-
-    private static func codexSpecifierFromSemanticLabel(_ text: String) -> CodexModelSpecifier {
-        let parseableText = text
-            .replacingOccurrences(of: "CLI·", with: "")
-            .replacingOccurrences(of: "(", with: " ")
-            .replacingOccurrences(of: ")", with: " ")
-        let normalized = normalizedSemanticText(parseableText)
-        let candidates = codexSpecifierCandidates(fromNormalizedSemanticText: normalized)
-        for candidate in candidates {
-            let specifier = CodexModelSpecifier(raw: candidate)
-            if specifier.reasoningEffort != nil {
-                return specifier
-            }
-        }
-        return CodexModelSpecifier(raw: normalized)
-    }
-
-    private static func codexSpecifierCandidates(fromNormalizedSemanticText normalized: String) -> [String] {
-        guard !normalized.isEmpty else { return [normalized] }
-
-        var candidates: [String] = []
-        func appendAlias(suffix: String, replacement: String) {
-            guard normalized.hasSuffix(suffix) else { return }
-            let base = String(normalized.dropLast(suffix.count))
-            guard !base.isEmpty else { return }
-            candidates.append("\(base)\(replacement)")
-        }
-
-        appendAlias(suffix: "-x-high", replacement: "-xhigh")
-        appendAlias(suffix: "-med", replacement: "-medium")
-        candidates.append(normalized)
-        return candidates
+        let records = CodexDynamicModelStore.load()
+        return ModelCatalogSemantics.reasoningEffort(in: text, catalogRecords: { records })
     }
 
     private static func normalizedCodexBaseLabel(_ label: String) -> String {
-        let withoutPrefix = label
-            .replacingOccurrences(of: "CLI·", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return stripCodexReasoningSuffix(from: withoutPrefix)
+        ModelCatalogSemantics.normalizedCodexBaseLabel(label, catalogRecords: { CodexDynamicModelStore.load() })
     }
 
-    private static func humanizedCodexBaseModel(_ raw: String) -> String {
-        if let alias = codexPreviewDisplayAlias(for: raw) {
-            return alias
-        }
-
-        let tokens = raw.split { character in
-            character == "_" || character == "-" || character == "/" || character.isWhitespace
-        }
-        guard !tokens.isEmpty else { return raw }
-
-        var formatted: [String] = []
-        formatted.reserveCapacity(tokens.count)
-        for token in tokens {
-            let value = String(token)
-            let formattedToken = formatCodexLabelToken(value)
-            if isVersionToken(value), formatted.last == "GPT" {
-                formatted[formatted.count - 1] = "GPT-\(formattedToken)"
-            } else {
-                formatted.append(formattedToken)
-            }
-        }
-        return formatted.joined(separator: " ")
-    }
-
-    private static func formatCodexLabelToken(_ value: String) -> String {
-        let lower = value.lowercased()
-        if lower == "gpt" { return "GPT" }
-        if lower == "codex" { return "Codex" }
-        if lower == "xhigh" { return "XHigh" }
-        if isVersionToken(value) { return value }
-        return lower.capitalized
-    }
-
-    private static func isVersionToken(_ value: String) -> Bool {
-        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
-        guard !parts.isEmpty else { return false }
-        return parts.allSatisfy { part in
-            !part.isEmpty && part.allSatisfy(\.isNumber)
-        }
-    }
-
-    private static func normalizedSemanticText(_ text: String) -> String {
-        var output = ""
-        var previousWasSeparator = false
-        for character in text.lowercased() {
-            if character == "·" || character == "_" || character.isWhitespace {
-                if !previousWasSeparator {
-                    output.append("-")
-                    previousWasSeparator = true
-                }
-            } else {
-                output.append(character)
-                previousWasSeparator = false
-            }
-        }
-        return output.trimmingCharacters(in: CharacterSet(charactersIn: "- /"))
-    }
-
-    private static func semanticFamily(in text: String) -> String {
-        guard let firstNumberIndex = text.firstIndex(where: { $0.isNumber }) else {
-            return text
-        }
-
-        let prefix = text[..<firstNumberIndex]
-            .trimmingCharacters(in: CharacterSet(charactersIn: "- /"))
-        return prefix.isEmpty ? text : String(prefix)
-    }
-
-    private static func semanticVersionComponents(in text: String) -> [Int] {
-        guard let firstNumberIndex = text.firstIndex(where: { $0.isNumber }) else {
-            return []
-        }
-
-        var cursor = firstNumberIndex
-        var versionString = ""
-        while cursor < text.endIndex {
-            let character = text[cursor]
-            if character.isNumber || character == "." {
-                versionString.append(character)
-                cursor = text.index(after: cursor)
-                continue
-            }
-            break
-        }
-
-        return versionString
-            .split(separator: ".")
-            .compactMap { Int($0) }
-    }
-
-    private static func semanticSuffix(in text: String) -> String {
-        guard let firstNumberIndex = text.firstIndex(where: { $0.isNumber }) else {
-            return text
-        }
-
-        var cursor = firstNumberIndex
-        while cursor < text.endIndex {
-            let character = text[cursor]
-            if character.isNumber || character == "." {
-                cursor = text.index(after: cursor)
-                continue
-            }
-            break
-        }
-
-        return text[cursor...]
-            .trimmingCharacters(in: CharacterSet(charactersIn: "- /"))
+    private static func humanizedCodexBaseModel(
+        _ raw: String,
+        discoveredRecords: @autoclosure () -> [CodexDynamicModelRecord] = CodexDynamicModelStore.load()
+    ) -> String {
+        let records = discoveredRecords()
+        return ModelCatalogSemantics.humanizedCodexBaseModel(raw, catalogRecords: { records })
     }
 
     static func allModels() -> [AIModel] {
@@ -1936,423 +1760,17 @@ public enum AIModel: Equatable, Hashable {
                 models.append(contentsOf: ACPAIModelCatalog.openCodeModelsFromStore())
             } else if providerIndex == ProviderIndex.cursor {
                 models.append(contentsOf: ACPAIModelCatalog.cursorModelsFromStore())
+            } else if providerIndex == ProviderIndex.grokBuild {
+                models.append(contentsOf: ACPAIModelCatalog.grokBuildModelsFromStore())
             } else {
                 models.append(contentsOf: group)
             }
         }
+        models.append(contentsOf: ACPAIModelCatalog.antigravityModelsFromStore())
+        models.append(contentsOf: ACPAIModelCatalog.devinModelsFromStore())
         models.append(.ollama)
         // Filter out models that are not yet available based on their release date
         return models.filter(\.isAvailable)
-    }
-
-    private indirect enum AIModelIdentity: Hashable {
-        case openAIServiceTierVariant(base: AIModelIdentity, tier: String)
-        case openrouterCustom(name: String)
-        case openaiCustom(name: String)
-        case openaiCustomResponses(name: String)
-        case openaiCustomReasoning(name: String, effort: CodexReasoningEffort)
-        case anthropicCustom(name: String)
-        case geminiCustom(name: String)
-        case deepseekCustom(name: String)
-        case fireworksCustom(name: String)
-        case azureCustom(name: String)
-        case grokCustom(name: String)
-        case groqCustom(name: String)
-        case zaiCustom(name: String)
-        case codexCustom(name: String)
-        case openCodeCustom(name: String)
-        case cursorCustom(name: String)
-        case customProvider(name: String, provider: String, model: String)
-        case customProviderUser(name: String)
-        case claudeCodeModel(normalizedSpecifier: String)
-        case staticCase(StaticIdentity)
-    }
-
-    private enum StaticIdentity: Hashable {
-        case gpt41
-        case gpt5
-        case gpt5Low
-        case gpt5High
-        case gpt5XHigh
-        case gpt54
-        case gpt54Low
-        case gpt54High
-        case gpt54XHigh
-        case gpt54Mini
-        case gpt54MiniLow
-        case gpt54MiniHigh
-        case gpt54MiniXHigh
-        case gpt54Nano
-        case gpt5CodexLow
-        case gpt5CodexMed
-        case gpt5CodexHigh
-        case gpt5CodexXHigh
-        case codexCliGpt56SolLow
-        case codexCliGpt56SolMedium
-        case codexCliGpt56SolHigh
-        case codexCliGpt56SolXHigh
-        case codexCliGpt56SolMax
-        case codexCliGpt56SolUltra
-        case codexCliGpt56TerraLow
-        case codexCliGpt56TerraMedium
-        case codexCliGpt56TerraHigh
-        case codexCliGpt56TerraXHigh
-        case codexCliGpt56TerraMax
-        case codexCliGpt56TerraUltra
-        case codexCliGpt56LunaLow
-        case codexCliGpt56LunaMedium
-        case codexCliGpt56LunaHigh
-        case codexCliGpt56LunaXHigh
-        case codexCliGpt56LunaMax
-        case codexCliGpt5Low
-        case codexCliGpt5Medium
-        case codexCliGpt5High
-        case codexCliGpt5XHigh
-        case codexCliGpt54Low
-        case codexCliGpt54Medium
-        case codexCliGpt54High
-        case codexCliGpt54XHigh
-        case codexCliGpt5Mini
-        case codexCliGpt5CodexLow
-        case codexCliGpt5CodexMedium
-        case codexCliGpt5CodexHigh
-        case codexCliGpt5CodexXHigh
-        case codexCliGpt5CodexMini
-        case gpt4o
-        case o3
-        case o1Preview
-        case o1Mini
-        case gpt5Pro
-        case gpt5ProXHigh
-        case gpt54Pro
-        case gpt54ProXHigh
-        case o3Low
-        case o3High
-        case claude45Haiku
-        case claude4Sonnet
-        case claude4SonnetThinking
-        case claude4SonnetThinkingMax
-        case claude4Opus
-        case claude4OpusThinking
-        case geminiFlashLatest
-        case gemini2flashlite
-        case geminiProLatest
-        case geminiFlash2
-        case geminiFlash25
-        case geminiFlash25LitePreview
-        case geminiFlashThinking
-        case geminiPro25
-        case gemini3p1ProPreview
-        case gemini3FlashPreview
-        case deepseekChat
-        case deepseekReasoner
-        case ollama
-        case openrouterDeepseekChat
-        case openrouterGpt5
-        case openrouterGeminiFlash
-        case openrouterGeminiPro
-        case openrouterClaude4Sonnet
-        case openrouterClaude4Opus
-        case openrouterGeminiPro25
-        case fireworksDeepseekV3p1Terminus
-        case fireworksGLM46
-        case fireworksKimiK2Instruct0905
-        case fireworksGptOss120b
-        case fireworksQwen3235bA22bThinking2507
-        case fireworksQwen3Coder480bA35bInstruct
-        case fireworksQwen3235bA22bInstruct2507
-        case grok40709
-        case grokCodeFast1
-        case grok4FastReasoning
-        case grok4FastNonReasoning
-        case groqKimi
-        case zaiGLM52
-        case zaiGLM5
-        case zaiGLM5_0
-        case zaiGLM5Turbo
-        case zaiGLM47
-        case zaiGLM47Flash
-        case zaiGLM46
-        case zaiGLM45
-        case zaiGLM45Air
-        case zaiGLM45Flash
-        case claudeCode
-        case claudeCodeSonnet
-        case claudeCodeHaiku
-        case claudeCodeOpus
-    }
-
-    private var identity: AIModelIdentity {
-        switch self {
-        case let .openAIServiceTierVariant(base, tier):
-            .openAIServiceTierVariant(base: base.identity, tier: tier)
-        case let .openrouterCustom(name):
-            .openrouterCustom(name: name)
-        case let .openaiCustom(name):
-            .openaiCustom(name: name)
-        case let .openaiCustomResponses(name):
-            .openaiCustomResponses(name: name)
-        case let .openaiCustomReasoning(name, effort):
-            .openaiCustomReasoning(name: name, effort: effort)
-        case let .anthropicCustom(name):
-            .anthropicCustom(name: name)
-        case let .geminiCustom(name):
-            .geminiCustom(name: name)
-        case let .deepseekCustom(name):
-            .deepseekCustom(name: name)
-        case let .fireworksCustom(name):
-            .fireworksCustom(name: name)
-        case let .azureCustom(name):
-            .azureCustom(name: name)
-        case let .grokCustom(name):
-            .grokCustom(name: name)
-        case let .groqCustom(name):
-            .groqCustom(name: name)
-        case let .zaiCustom(name):
-            .zaiCustom(name: name)
-        case let .codexCustom(name):
-            .codexCustom(name: name)
-        case let .openCodeCustom(name):
-            .openCodeCustom(name: name)
-        case let .cursorCustom(name):
-            .cursorCustom(name: name)
-        case let .customProvider(name, provider, model):
-            .customProvider(name: name, provider: provider, model: model)
-        case let .customProviderUser(name):
-            .customProviderUser(name: name)
-        case let .claudeCodeModel(specifier):
-            .claudeCodeModel(normalizedSpecifier: ClaudeCodeAIModelCatalog.normalizedSpecifier(specifier))
-        case .gpt41:
-            .staticCase(.gpt41)
-        case .gpt5:
-            .staticCase(.gpt5)
-        case .gpt5Low:
-            .staticCase(.gpt5Low)
-        case .gpt5High:
-            .staticCase(.gpt5High)
-        case .gpt5XHigh:
-            .staticCase(.gpt5XHigh)
-        case .gpt54:
-            .staticCase(.gpt54)
-        case .gpt54Low:
-            .staticCase(.gpt54Low)
-        case .gpt54High:
-            .staticCase(.gpt54High)
-        case .gpt54XHigh:
-            .staticCase(.gpt54XHigh)
-        case .gpt54Mini:
-            .staticCase(.gpt54Mini)
-        case .gpt54MiniLow:
-            .staticCase(.gpt54MiniLow)
-        case .gpt54MiniHigh:
-            .staticCase(.gpt54MiniHigh)
-        case .gpt54MiniXHigh:
-            .staticCase(.gpt54MiniXHigh)
-        case .gpt54Nano:
-            .staticCase(.gpt54Nano)
-        case .gpt5CodexLow:
-            .staticCase(.gpt5CodexLow)
-        case .gpt5CodexMed:
-            .staticCase(.gpt5CodexMed)
-        case .gpt5CodexHigh:
-            .staticCase(.gpt5CodexHigh)
-        case .gpt5CodexXHigh:
-            .staticCase(.gpt5CodexXHigh)
-        case .codexCliGpt56SolLow:
-            .staticCase(.codexCliGpt56SolLow)
-        case .codexCliGpt56SolMedium:
-            .staticCase(.codexCliGpt56SolMedium)
-        case .codexCliGpt56SolHigh:
-            .staticCase(.codexCliGpt56SolHigh)
-        case .codexCliGpt56SolXHigh:
-            .staticCase(.codexCliGpt56SolXHigh)
-        case .codexCliGpt56SolMax:
-            .staticCase(.codexCliGpt56SolMax)
-        case .codexCliGpt56SolUltra:
-            .staticCase(.codexCliGpt56SolUltra)
-        case .codexCliGpt56TerraLow:
-            .staticCase(.codexCliGpt56TerraLow)
-        case .codexCliGpt56TerraMedium:
-            .staticCase(.codexCliGpt56TerraMedium)
-        case .codexCliGpt56TerraHigh:
-            .staticCase(.codexCliGpt56TerraHigh)
-        case .codexCliGpt56TerraXHigh:
-            .staticCase(.codexCliGpt56TerraXHigh)
-        case .codexCliGpt56TerraMax:
-            .staticCase(.codexCliGpt56TerraMax)
-        case .codexCliGpt56TerraUltra:
-            .staticCase(.codexCliGpt56TerraUltra)
-        case .codexCliGpt56LunaLow:
-            .staticCase(.codexCliGpt56LunaLow)
-        case .codexCliGpt56LunaMedium:
-            .staticCase(.codexCliGpt56LunaMedium)
-        case .codexCliGpt56LunaHigh:
-            .staticCase(.codexCliGpt56LunaHigh)
-        case .codexCliGpt56LunaXHigh:
-            .staticCase(.codexCliGpt56LunaXHigh)
-        case .codexCliGpt56LunaMax:
-            .staticCase(.codexCliGpt56LunaMax)
-        case .codexCliGpt5Low:
-            .staticCase(.codexCliGpt5Low)
-        case .codexCliGpt5Medium:
-            .staticCase(.codexCliGpt5Medium)
-        case .codexCliGpt5High:
-            .staticCase(.codexCliGpt5High)
-        case .codexCliGpt5XHigh:
-            .staticCase(.codexCliGpt5XHigh)
-        case .codexCliGpt54Low:
-            .staticCase(.codexCliGpt54Low)
-        case .codexCliGpt54Medium:
-            .staticCase(.codexCliGpt54Medium)
-        case .codexCliGpt54High:
-            .staticCase(.codexCliGpt54High)
-        case .codexCliGpt54XHigh:
-            .staticCase(.codexCliGpt54XHigh)
-        case .codexCliGpt5Mini:
-            .staticCase(.codexCliGpt5Mini)
-        case .codexCliGpt5CodexLow:
-            .staticCase(.codexCliGpt5CodexLow)
-        case .codexCliGpt5CodexMedium:
-            .staticCase(.codexCliGpt5CodexMedium)
-        case .codexCliGpt5CodexHigh:
-            .staticCase(.codexCliGpt5CodexHigh)
-        case .codexCliGpt5CodexXHigh:
-            .staticCase(.codexCliGpt5CodexXHigh)
-        case .codexCliGpt5CodexMini:
-            .staticCase(.codexCliGpt5CodexMini)
-        case .gpt4o:
-            .staticCase(.gpt4o)
-        case .o3:
-            .staticCase(.o3)
-        case .o1Preview:
-            .staticCase(.o1Preview)
-        case .o1Mini:
-            .staticCase(.o1Mini)
-        case .gpt5Pro:
-            .staticCase(.gpt5Pro)
-        case .gpt5ProXHigh:
-            .staticCase(.gpt5ProXHigh)
-        case .gpt54Pro:
-            .staticCase(.gpt54Pro)
-        case .gpt54ProXHigh:
-            .staticCase(.gpt54ProXHigh)
-        case .o3Low:
-            .staticCase(.o3Low)
-        case .o3High:
-            .staticCase(.o3High)
-        case .claude45Haiku:
-            .staticCase(.claude45Haiku)
-        case .claude4Sonnet:
-            .staticCase(.claude4Sonnet)
-        case .claude4SonnetThinking:
-            .staticCase(.claude4SonnetThinking)
-        case .claude4SonnetThinkingMax:
-            .staticCase(.claude4SonnetThinkingMax)
-        case .claude4Opus:
-            .staticCase(.claude4Opus)
-        case .claude4OpusThinking:
-            .staticCase(.claude4OpusThinking)
-        case .geminiFlashLatest:
-            .staticCase(.geminiFlashLatest)
-        case .gemini2flashlite:
-            .staticCase(.gemini2flashlite)
-        case .geminiProLatest:
-            .staticCase(.geminiProLatest)
-        case .geminiFlash2:
-            .staticCase(.geminiFlash2)
-        case .geminiFlash25:
-            .staticCase(.geminiFlash25)
-        case .geminiFlash25LitePreview:
-            .staticCase(.geminiFlash25LitePreview)
-        case .geminiFlashThinking:
-            .staticCase(.geminiFlashThinking)
-        case .geminiPro25:
-            .staticCase(.geminiPro25)
-        case .gemini3p1ProPreview:
-            .staticCase(.gemini3p1ProPreview)
-        case .gemini3FlashPreview:
-            .staticCase(.gemini3FlashPreview)
-        case .deepseekChat:
-            .staticCase(.deepseekChat)
-        case .deepseekReasoner:
-            .staticCase(.deepseekReasoner)
-        case .ollama:
-            .staticCase(.ollama)
-        case .openrouterDeepseekChat:
-            .staticCase(.openrouterDeepseekChat)
-        case .openrouterGpt5:
-            .staticCase(.openrouterGpt5)
-        case .openrouterGeminiFlash:
-            .staticCase(.openrouterGeminiFlash)
-        case .openrouterGeminiPro:
-            .staticCase(.openrouterGeminiPro)
-        case .openrouterClaude4Sonnet:
-            .staticCase(.openrouterClaude4Sonnet)
-        case .openrouterClaude4Opus:
-            .staticCase(.openrouterClaude4Opus)
-        case .openrouterGeminiPro25:
-            .staticCase(.openrouterGeminiPro25)
-        case .fireworksDeepseekV3p1Terminus:
-            .staticCase(.fireworksDeepseekV3p1Terminus)
-        case .fireworksGLM46:
-            .staticCase(.fireworksGLM46)
-        case .fireworksKimiK2Instruct0905:
-            .staticCase(.fireworksKimiK2Instruct0905)
-        case .fireworksGptOss120b:
-            .staticCase(.fireworksGptOss120b)
-        case .fireworksQwen3235bA22bThinking2507:
-            .staticCase(.fireworksQwen3235bA22bThinking2507)
-        case .fireworksQwen3Coder480bA35bInstruct:
-            .staticCase(.fireworksQwen3Coder480bA35bInstruct)
-        case .fireworksQwen3235bA22bInstruct2507:
-            .staticCase(.fireworksQwen3235bA22bInstruct2507)
-        case .grok40709:
-            .staticCase(.grok40709)
-        case .grokCodeFast1:
-            .staticCase(.grokCodeFast1)
-        case .grok4FastReasoning:
-            .staticCase(.grok4FastReasoning)
-        case .grok4FastNonReasoning:
-            .staticCase(.grok4FastNonReasoning)
-        case .groqKimi:
-            .staticCase(.groqKimi)
-        case .zaiGLM52:
-            .staticCase(.zaiGLM52)
-        case .zaiGLM5:
-            .staticCase(.zaiGLM5)
-        case .zaiGLM5_0:
-            .staticCase(.zaiGLM5_0)
-        case .zaiGLM5Turbo:
-            .staticCase(.zaiGLM5Turbo)
-        case .zaiGLM47:
-            .staticCase(.zaiGLM47)
-        case .zaiGLM47Flash:
-            .staticCase(.zaiGLM47Flash)
-        case .zaiGLM46:
-            .staticCase(.zaiGLM46)
-        case .zaiGLM45:
-            .staticCase(.zaiGLM45)
-        case .zaiGLM45Air:
-            .staticCase(.zaiGLM45Air)
-        case .zaiGLM45Flash:
-            .staticCase(.zaiGLM45Flash)
-        case .claudeCode:
-            .staticCase(.claudeCode)
-        case .claudeCodeSonnet:
-            .staticCase(.claudeCodeSonnet)
-        case .claudeCodeHaiku:
-            .staticCase(.claudeCodeHaiku)
-        case .claudeCodeOpus:
-            .staticCase(.claudeCodeOpus)
-        }
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(identity)
-    }
-
-    public static func == (lhs: AIModel, rhs: AIModel) -> Bool {
-        lhs.identity == rhs.identity
     }
 
     // MARK: - Max Tokens ------------------------------------------------

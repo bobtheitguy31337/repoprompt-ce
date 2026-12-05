@@ -1,12 +1,16 @@
 import Combine
 import Foundation
 import KeyboardShortcuts
+import RepoPromptInstrumentation
+import RepoPromptSettingsCore
+import RepoPromptWorkspaceContext
 import SwiftUI
 
 // MARK: - Context Pill
 
 /// Always-visible pill showing context usage wheel + file/token info.
 struct AgentContextPill: View {
+    @Environment(\.agentModePerfRecorder) private var perfRecorder
     @ObservedObject var promptManager: PromptViewModel
     let openContextDrawerFiles: () -> Void
     let selectionCoordinator: WorkspaceSelectionCoordinator
@@ -16,6 +20,7 @@ struct AgentContextPill: View {
     let worktreeBindingsProvider: @MainActor (UUID, UUID?) -> [AgentSessionWorktreeBinding]
 
     @ObservedObject private var fontScale = FontScaleManager.shared
+    @ObservedObject private var settings = GlobalSettingsStore.shared
     @State private var contextComposerShortcut = KeyboardShortcuts.getShortcut(for: .toggleContextComposer)
 
     private var fontPreset: FontScalePreset {
@@ -23,10 +28,10 @@ struct AgentContextPill: View {
     }
 
     private var estimatedUsedTokens: Int? {
-        runtimeVM.snapshot.usedTokens ?? runtimeVM.snapshot.estimatedTranscriptTokens
+        runtimeVM.snapshot.displayUsedTokens
     }
 
-    private var contextWindowTokens: Int {
+    private var contextWindowTokens: Int? {
         runtimeVM.snapshot.effectiveContextWindowTokens
     }
 
@@ -71,21 +76,41 @@ struct AgentContextPill: View {
         return "Click to review and edit · \(contextComposerShortcut)"
     }
 
+    private var claudePressureNotice: String? {
+        let threshold = settings.claudeWakeCompactionThresholdPercent()
+        guard threshold > 0, let state = runtimeVM.snapshot.claudeWakePressure else { return nil }
+        if state.episodeSpent {
+            return "Claude: no further automatic compaction until context has measured headroom."
+        }
+        if state.pressure?.isHigh(thresholdPercent: threshold) == true {
+            return "Claude context is under pressure. RepoPrompt may compact before the next Auto-wake."
+        }
+        return nil
+    }
+
     private func contextUsageTooltip(detailedFileSummaryText: String) -> String {
         var lines: [String] = []
 
-        if let usedTokens = estimatedUsedTokens,
-           contextWindowTokens > 0
+        if runtimeVM.snapshot.awaitingPostCompactionUsage {
+            lines.append(runtimeVM.snapshot.displayUsageLabel)
+        } else if let usedTokens = estimatedUsedTokens,
+                  let contextWindowTokens,
+                  contextWindowTokens > 0
         {
             let usedPercent = min(max((Double(usedTokens) / Double(contextWindowTokens)) * 100, 0), 100)
             lines.append("Context used: \(Int(usedPercent.rounded()))%")
             lines.append("\(AgentContextIndicator.formatTokens(usedTokens)) / \(AgentContextIndicator.formatTokens(contextWindowTokens)) tokens")
         } else if let usedTokens = estimatedUsedTokens {
             lines.append("Used tokens: \(AgentContextIndicator.formatTokens(usedTokens))")
+            lines.append(AgentContextIndicator.unknownWindowText)
         } else {
             lines.append("Context usage unavailable")
         }
 
+        if !runtimeVM.snapshot.awaitingPostCompactionUsage {
+            lines.append("Source: \(runtimeVM.snapshot.displayUsageLabel)")
+        }
+        if let claudePressureNotice { lines.append(claudePressureNotice) }
         lines.append("Selected context: \(detailedFileSummaryText)")
         if let selectionTokens {
             lines.append("Selection: \(AgentContextIndicator.formatTokens(selectionTokens)) tokens")
@@ -97,7 +122,7 @@ struct AgentContextPill: View {
 
     var body: some View {
         #if DEBUG
-            let _ = AgentModePerfDiagnostics.increment("ui.body.statusPills.context")
+            let _ = perfRecorder.increment("ui.body.statusPills.context")
         #endif
         let cornerRadius = AgentPillMetrics.cornerRadius()
         let displayText = selectionDisplayText
@@ -118,25 +143,28 @@ struct AgentContextPill: View {
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
 
+                if claudePressureNotice != nil {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .imageScale(.small)
+                        .foregroundStyle(.orange)
+                        .accessibilityHidden(true)
+                }
                 AgentContextIndicator(
                     contextWindowTokens: contextWindowTokens,
                     usedTokens: estimatedUsedTokens,
+                    sourceLabel: runtimeVM.snapshot.displayUsageLabel,
+                    awaitingPostCompactionUsage: runtimeVM.snapshot.awaitingPostCompactionUsage,
                     style: .compact
                 )
             }
             .padding(.horizontal, AgentPillMetrics.horizontalPadding())
             .frame(height: AgentPillMetrics.height())
-            .background(.ultraThinMaterial)
-            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .stroke(Color.secondary.opacity(0.15), lineWidth: 0.5)
-            )
+            .agentPillSurface(cornerRadius: cornerRadius, strokeColor: Color.secondary.opacity(0.15), lineWidth: 0.5)
         }
         .buttonStyle(.plain)
         .hoverTooltip(contextUsageTooltip(detailedFileSummaryText: detailedFileSummaryText), .top)
         .accessibilityLabel("Agent context: \(detailedFileSummaryText)")
-        .accessibilityHint("Review and edit selected context")
+        .accessibilityHint(claudePressureNotice ?? "Review and edit selected context")
         .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
             contextComposerShortcut = KeyboardShortcuts.getShortcut(for: .toggleContextComposer)
         }

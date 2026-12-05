@@ -5,12 +5,14 @@
 //  Created by RepoPrompt MCP integration
 //
 
+import RepoPromptSettingsCore
 import SwiftUI
 
 /// A comprehensive MCP server status dashboard view.
 /// Shows connections, tool activity, and auto-approve management.
 struct MCPStatusView: View {
     @ObservedObject var server: MCPServerViewModel
+    let windowID: Int
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -59,10 +61,10 @@ struct MCPStatusView: View {
     private var headerSection: some View {
         HStack {
             VStack(alignment: .leading, spacing: 4) {
-                Text("MCP Server Status")
+                Text("MCP Connections")
                     .font(.title2.weight(.semibold))
 
-                Text("Monitor connections and manage client approvals")
+                Text("Monitor app connections and manage client approvals")
                     .font(.subheadline)
                     .foregroundColor(.secondary)
             }
@@ -82,7 +84,7 @@ struct MCPStatusView: View {
 
     private var serverStatusSection: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Label("Server Status", systemImage: "server.rack")
+            Label("App Listener", systemImage: "server.rack")
                 .font(.headline)
 
             VStack(spacing: 0) {
@@ -98,6 +100,10 @@ struct MCPStatusView: View {
                             .font(.subheadline.weight(.medium))
 
                         Text(server.diagnostics.listenerStateDescription)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+
+                        Text(server.windowToolsEnabled ? "Window \(windowID) tools registered" : "Window \(windowID) tools unavailable")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
@@ -221,7 +227,7 @@ struct MCPStatusView: View {
 
             Spacer()
 
-            if let windowID = conn.windowID {
+            if let windowID = conn.activeToolWindowID {
                 Text("Window \(windowID)")
                     .font(.caption)
                     .foregroundColor(.secondary)
@@ -249,7 +255,7 @@ struct MCPStatusView: View {
     private var connectionsSection: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Label("Active Connections", systemImage: "link")
+                Label("All App Connections", systemImage: "link")
                     .font(.headline)
 
                 Spacer()
@@ -319,11 +325,9 @@ struct MCPStatusView: View {
 
             Spacer()
 
-            if let windowID = conn.windowID {
-                Text("W\(windowID)")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
+            Text(conn.windowID.map { "Assigned Window \($0)" } ?? "No window assignment")
+                .font(.caption)
+                .foregroundColor(.secondary)
 
             // Terminate button
             Button(action: { server.terminateConnection(conn.id, reason: .userBootFromDashboard) }) {
@@ -373,6 +377,16 @@ struct MCPStatusView: View {
 
     // MARK: - Auto-Approve Section
 
+    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
+
+    private var approvalModeDescription: String {
+        if globalSettings.mcpStrictConnectionApproval() {
+            return "Strict connection approval is enabled. Saved names do not skip approval."
+        }
+        return "Always allow trusts apps by name. Any program using an approved app's name is let in. "
+            + "Enable Strict connection approval in Settings → MCP to prompt once per run instead."
+    }
+
     private var autoApproveSection: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
@@ -394,18 +408,22 @@ struct MCPStatusView: View {
                 .font(.caption)
                 .foregroundColor(.secondary)
 
-            // Always-allowed clients list
+            Text(approvalModeDescription)
+                .font(.caption)
+                .foregroundColor(.secondary)
+
+            // Strict mode leaves the persistent list intact but never uses it for admission.
             let allowedClients = server.dashboard?.alwaysAllowedClients ?? []
 
             VStack(alignment: .leading, spacing: 12) {
-                Text("Trusted Clients")
+                Text(globalSettings.mcpStrictConnectionApproval() ? "Always-Allowed Clients (Inactive)" : "Always-Allowed Clients")
                     .font(.subheadline.weight(.medium))
 
                 if allowedClients.isEmpty {
                     HStack {
                         Image(systemName: "person.crop.circle.badge.questionmark")
                             .foregroundColor(.secondary)
-                        Text("No clients in the persistent allow-list")
+                        Text("No saved client names")
                             .foregroundColor(.secondary)
                     }
                     .font(.caption)
@@ -425,8 +443,8 @@ struct MCPStatusView: View {
 
     private func allowedClientRow(_ client: String) -> some View {
         HStack(spacing: 12) {
-            Image(systemName: "checkmark.seal.fill")
-                .foregroundColor(.green)
+            Image(systemName: "person.crop.circle")
+                .foregroundColor(.secondary)
 
             Text(client)
                 .font(.subheadline)
@@ -435,13 +453,8 @@ struct MCPStatusView: View {
 
             if server.isBuiltInAlwaysAllowedClient(client) {
                 Text("Built-in")
-                    .font(.caption.weight(.medium))
+                    .font(.caption)
                     .foregroundColor(.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(Color.secondary.opacity(0.12)))
-                    .hoverTooltip("Built-in clients are always trusted and can't be removed")
-                    .accessibilityHint("Always trusted and cannot be removed")
             } else {
                 Button(action: { server.setAlwaysAllowed(clientID: client, allowed: false) }) {
                     Text("Remove")
@@ -461,11 +474,4 @@ struct MCPStatusView: View {
                 )
         )
     }
-}
-
-// MARK: - MCP Status Window Coordinator
-
-/// Notification name for showing the MCP status window
-extension Notification.Name {
-    static let showMCPStatusWindow = Notification.Name("showMCPStatusWindow")
 }

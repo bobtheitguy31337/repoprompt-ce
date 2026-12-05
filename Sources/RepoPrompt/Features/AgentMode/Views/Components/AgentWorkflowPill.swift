@@ -1,3 +1,6 @@
+import RepoPromptDomainRuntime
+import RepoPromptInstrumentation
+import RepoPromptSettingsCore
 import SwiftUI
 
 // MARK: - Workflow Pill
@@ -6,9 +9,12 @@ import SwiftUI
 /// Collapsed: shows current selection or generic "Workflow" label.
 /// Clicking opens a popover with workflow options (two-pane when custom workflows exist).
 struct AgentWorkflowPill: View {
+    @Environment(\.agentModePerfRecorder) private var perfRecorder
     @ObservedObject var statusPillsUI: AgentStatusPillsUIStore
     @ObservedObject var workflowStore: AgentWorkflowStore = .shared
+    @ObservedObject var settingsStore: GlobalSettingsStore = .shared
     let windowID: Int
+    let availability: (AgentWorkflowDefinition) -> AgentWorkflowAvailability
     let selectWorkflow: (AgentWorkflowDefinition?) -> Void
     @State private var showPopover = false
     @State private var showConfigureSheet = false
@@ -24,7 +30,7 @@ struct AgentWorkflowPill: View {
 
     var body: some View {
         #if DEBUG
-            let _ = AgentModePerfDiagnostics.increment("ui.body.statusPills.workflow")
+            let _ = perfRecorder.increment("ui.body.statusPills.workflow")
         #endif
         let cornerRadius = AgentPillMetrics.cornerRadius()
         let height = AgentPillMetrics.height()
@@ -75,24 +81,20 @@ struct AgentWorkflowPill: View {
                 .hoverTooltip("Clear workflow", .top)
             }
         }
-        .background(.ultraThinMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .stroke(
-                    selection != nil
-                        ? selection!.accentColor.opacity(0.4)
-                        : Color.secondary.opacity(0.15),
-                    lineWidth: selection != nil ? 1 : 0.5
-                )
+        .agentPillSurface(
+            cornerRadius: cornerRadius,
+            strokeColor: selection != nil ? selection!.accentColor.opacity(0.4) : Color.secondary.opacity(0.15),
+            lineWidth: selection != nil ? 1 : 0.5
         )
         .hoverTooltip("Wrap your message with a workflow template", .top)
         .popover(isPresented: $showPopover, arrowEdge: .bottom) {
             AgentWorkflowsPopoverView(
                 statusPillsUI: statusPillsUI,
                 workflowStore: workflowStore,
+                settingsStore: settingsStore,
                 isPresented: $showPopover,
                 showConfigureSheet: $showConfigureSheet,
+                availability: availability,
                 selectWorkflow: selectWorkflow
             )
         }

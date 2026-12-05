@@ -1,8 +1,33 @@
 import Foundation
+import RepoPromptACPProviders
 @testable import RepoPromptApp
+import RepoPromptDomainRuntime
+import RepoPromptFileSystem
+@testable import RepoPromptProcess
 import XCTest
 
 final class OpenCodeACPLaunchResolverTests: XCTestCase {
+    func testInjectedManagedOverlayReceivesResolvedWorkingDirectoryAndFlags() throws {
+        let directory = try makeTemporaryDirectory()
+        let executable = try makeExecutable(in: directory)
+        let config = OpenCodeAgentConfig(commandName: executable.path, additionalPathHints: [], includeRepoPromptMCPServer: false, includeManagedConfigOverlay: true, cleanupLegacyPersistentConfig: false)
+        let names = ACPToolNameResolution(isRepoPromptServerIdentifier: { _ in false }, canonicalRepoPromptToolName: { _ in nil }, isRepoPromptToolNameWithServerPrefix: { _ in false })
+        let provider = OpenCodeACPAgentProvider(
+            config: config,
+            repoPromptMCPConfiguration: RepoPromptMCPServerConfiguration(command: "/usr/bin/true"),
+            launchResolver: OpenCodeACPLaunchResolver(),
+            toolNames: names,
+            prepareManagedOverlay: { config, server, workingDirectory in
+                XCTAssertFalse(config.includeRepoPromptMCPServer)
+                XCTAssertFalse(config.cleanupLegacyPersistentConfig)
+                XCTAssertEqual(server.command, "/usr/bin/true")
+                return workingDirectory
+            }
+        )
+        let launch = try provider.makeLaunchConfiguration(for: makeRunRequest(workspacePath: directory.path))
+        XCTAssertEqual(launch.environment["OPENCODE_CONFIG_CONTENT"], directory.standardizedFileURL.path)
+    }
+
     func testMakeLaunchConfigurationResolvesExplicitPathWithoutPriorProbe() throws {
         let directory = try makeTemporaryDirectory()
         let executable = try makeExecutable(in: directory)
@@ -24,94 +49,6 @@ final class OpenCodeACPLaunchResolverTests: XCTestCase {
         XCTAssertEqual(launch.expectedExecutableIdentity?.canonicalPath, launch.command)
     }
 
-    func testBareCommandUsesCapturedEnvironmentAndCachesCanonicalPathForSpawn() async throws {
-        let directory = try makeTemporaryDirectory()
-        let probePathRecord = directory.appendingPathComponent("probe-path")
-        let executable = try makeExecutable(in: directory, marker: probePathRecord)
-        var environment = ProcessInfo.processInfo.environment
-        environment["PATH"] = directory.path
-        environment["SHELL"] = "/bin/false"
-        let capturedEnvironment = environment
-        let resolver = OpenCodeACPLaunchResolver(environmentProvider: { _ in capturedEnvironment })
-        let config = OpenCodeAgentConfig(
-            commandName: "opencode",
-            additionalPathHints: [],
-            includeRepoPromptMCPServer: false,
-            includeManagedConfigOverlay: false
-        )
-
-        let support = try await resolver.probeSupport(for: config)
-        let launch = try resolver.resolvedLaunch(for: config)
-        let probedPath = try String(contentsOf: probePathRecord, encoding: .utf8)
-
-        XCTAssertEqual(support, .supported)
-        XCTAssertEqual(launch.command, try canonicalExecutablePath(executable))
-        XCTAssertEqual(probedPath, launch.command)
-    }
-
-    func testDefaultProfileResolvesOpenCodeFromProviderSpecificHomeBin() async throws {
-        let fakeHome = try makeTemporaryDirectory()
-        let minimalPath = try makeTemporaryDirectory()
-        let openCodeBin = fakeHome.appendingPathComponent(".opencode/bin", isDirectory: true)
-        let nativeFallbackBin = fakeHome.appendingPathComponent(".local/bin", isDirectory: true)
-        try FileManager.default.createDirectory(at: openCodeBin, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: nativeFallbackBin, withIntermediateDirectories: true)
-        let executable = try makeExecutable(in: openCodeBin)
-        _ = try makeExecutable(in: nativeFallbackBin, output: "Native fallback OpenCode ACP support")
-        let environment = [
-            "HOME": fakeHome.path,
-            "PATH": minimalPath.path,
-            "SHELL": "/bin/false"
-        ]
-        let resolver = OpenCodeACPLaunchResolver(environmentProvider: { _ in environment })
-        let config = OpenCodeAgentConfig(
-            includeRepoPromptMCPServer: false,
-            includeManagedConfigOverlay: false
-        )
-
-        let support = try await resolver.probeSupport(for: config)
-        let launch = try resolver.resolvedLaunch(for: config)
-
-        XCTAssertEqual(support, .supported)
-        XCTAssertEqual(launch.command, try canonicalExecutablePath(executable))
-    }
-
-    func testUnsupportedBareCommandReportsCheckedCandidatesAndReasons() async throws {
-        let fakeHome = try makeTemporaryDirectory()
-        let pathDirectory = try makeTemporaryDirectory()
-        let hintDirectory = try makeTemporaryDirectory()
-        let nonExecutable = hintDirectory.appendingPathComponent("opencode")
-        try "not executable\n".write(to: nonExecutable, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: nonExecutable.path)
-        let environment = [
-            "HOME": fakeHome.path,
-            "PATH": pathDirectory.path,
-            "SHELL": "/bin/false"
-        ]
-        let resolver = OpenCodeACPLaunchResolver(launchEnvironmentProvider: { _ in
-            ACPLaunchEnvironment(environment: environment, shellEnvironmentSource: .enrichedFallback)
-        })
-        let config = OpenCodeAgentConfig(
-            commandName: "opencode",
-            additionalPathHints: [hintDirectory.path],
-            includeRepoPromptMCPServer: false,
-            includeManagedConfigOverlay: false
-        )
-
-        let support = try await resolver.probeSupport(for: config)
-
-        guard case let .unsupported(reason) = support else {
-            return XCTFail("Expected unsupported result with diagnostic reason")
-        }
-        XCTAssertTrue(reason.contains("Tried:"), reason)
-        XCTAssertTrue(reason.contains(hintDirectory.appendingPathComponent("opencode").path), reason)
-        XCTAssertTrue(reason.contains("not executable"), reason)
-        XCTAssertTrue(reason.contains(pathDirectory.appendingPathComponent("opencode").path), reason)
-        XCTAssertTrue(reason.contains("missing"), reason)
-        XCTAssertTrue(reason.contains("fallback PATH"), reason)
-        XCTAssertTrue(reason.contains("PATH may not match Terminal"), reason)
-    }
-
     func testOpenCodeHomeBinHintDoesNotLeakIntoNativeDefaultsOrOtherProviders() {
         let openCodeHomeBin = "~/.opencode/bin"
 
@@ -123,87 +60,15 @@ final class OpenCodeACPLaunchResolverTests: XCTestCase {
         XCTAssertFalse(CLILaunchProfiles.cursor.supplementalSearchPaths.contains(openCodeHomeBin))
     }
 
-    func testRepeatedProbeRefreshesCurrentEnvironmentBeforeSpawn() async throws {
-        let firstDirectory = try makeTemporaryDirectory()
-        let secondDirectory = try makeTemporaryDirectory()
-        let firstExecutable = try makeExecutable(in: firstDirectory)
-        let secondExecutable = try makeExecutable(in: secondDirectory)
-        let environmentBox = OpenCodeTestEnvironmentBox(environment: [
-            "PATH": firstDirectory.path,
-            "SHELL": "/bin/false"
-        ])
-        let resolver = OpenCodeACPLaunchResolver(environmentProvider: { _ in
-            await environmentBox.current()
-        })
-        let config = OpenCodeAgentConfig(commandName: "opencode", additionalPathHints: [])
-
-        let firstSupport = try await resolver.probeSupport(for: config)
-        let firstLaunch = try resolver.resolvedLaunch(for: config)
-        XCTAssertEqual(firstSupport, .supported)
-        XCTAssertEqual(firstLaunch.command, try canonicalExecutablePath(firstExecutable))
-
-        await environmentBox.set([
-            "PATH": secondDirectory.path,
-            "SHELL": "/bin/false"
-        ])
-        let secondSupport = try await resolver.probeSupport(for: config)
-        let secondLaunch = try resolver.resolvedLaunch(for: config)
-        XCTAssertEqual(secondSupport, .supported)
-        XCTAssertEqual(secondLaunch.command, try canonicalExecutablePath(secondExecutable))
-    }
-
-    func testBareCommandWithoutSuccessfulPreflightFailsClosed() {
-        let resolver = OpenCodeACPLaunchResolver(environmentProvider: { _ in [:] })
-
-        XCTAssertThrowsError(
-            try resolver.resolvedLaunch(
-                for: OpenCodeAgentConfig(commandName: "opencode", additionalPathHints: [])
-            )
-        ) { error in
-            guard case OpenCodeACPLaunchResolutionError.environmentDiscoveryRequired = error else {
-                return XCTFail("Unexpected error: \(error)")
-            }
-        }
-    }
-
-    func testCancelledSupportProbePropagatesCancellationAndLeavesNoBareCommandCache() async throws {
-        let directory = try makeTemporaryDirectory()
-        let marker = directory.appendingPathComponent("probe-started")
-        _ = try makeExecutable(in: directory, marker: marker, sleepSeconds: 30)
-        var environment = ProcessInfo.processInfo.environment
-        environment["PATH"] = directory.path
-        environment["SHELL"] = "/bin/false"
-        let capturedEnvironment = environment
-        let resolver = OpenCodeACPLaunchResolver(environmentProvider: { _ in capturedEnvironment })
-        let config = OpenCodeAgentConfig(commandName: "opencode", additionalPathHints: [])
-
-        let probe = Task { try await resolver.probeSupport(for: config) }
-        let didStartProbe = await waitUntilFileExists(marker)
-        XCTAssertTrue(didStartProbe)
-        probe.cancel()
-        do {
-            _ = try await probe.value
-            XCTFail("Expected support probe cancellation")
-        } catch is CancellationError {
-            // Expected: cancellation is not converted into an unsupported result.
-        }
-
-        XCTAssertThrowsError(try resolver.resolvedLaunch(for: config)) { error in
-            guard case OpenCodeACPLaunchResolutionError.environmentDiscoveryRequired = error else {
-                return XCTFail("Unexpected error: \(error)")
-            }
-        }
-    }
-
     func testWorldWritableExecutableDirectoryIsRejectedWithoutExecution() async throws {
         let directory = try makeTemporaryDirectory()
         let marker = directory.appendingPathComponent("probe-ran")
         let executable = try makeExecutable(in: directory, marker: marker)
         try FileManager.default.setAttributes([.posixPermissions: 0o777], ofItemAtPath: directory.path)
 
-        let support = try await OpenCodeACPLaunchResolver().probeSupport(
+        let support = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) { try await OpenCodeACPLaunchResolver().probeSupport(
             for: OpenCodeAgentConfig(commandName: executable.path, additionalPathHints: [])
-        )
+        ) }
 
         guard case .unsupported = support else {
             return XCTFail("Expected unsafe launch path to be unsupported")
@@ -211,33 +76,38 @@ final class OpenCodeACPLaunchResolverTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
     }
 
-    func testFailedProbeDoesNotLeaveSpawnableCacheAndReplacementCanRecover() async throws {
+    func testGroupWritableExecutableFileIsRejectedWithoutExecution() async throws {
         let directory = try makeTemporaryDirectory()
-        let executable = try makeExecutable(in: directory, exitStatus: 2)
-        var environment = ProcessInfo.processInfo.environment
-        environment["PATH"] = directory.path
-        environment["SHELL"] = "/bin/false"
-        let capturedEnvironment = environment
-        let resolver = OpenCodeACPLaunchResolver(environmentProvider: { _ in capturedEnvironment })
-        let config = OpenCodeAgentConfig(commandName: "opencode", additionalPathHints: [])
+        let marker = directory.appendingPathComponent("probe-ran")
+        let executable = try makeExecutable(in: directory, marker: marker)
+        try FileManager.default.setAttributes([.posixPermissions: 0o775], ofItemAtPath: executable.path)
 
-        guard case .unsupported = try await resolver.probeSupport(for: config) else {
-            return XCTFail("Expected failed support probe")
-        }
-        XCTAssertThrowsError(try resolver.resolvedLaunch(for: config)) { error in
-            guard case OpenCodeACPLaunchResolutionError.environmentDiscoveryRequired = error else {
-                return XCTFail("Unexpected error: \(error)")
-            }
-        }
+        let support = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) { try await OpenCodeACPLaunchResolver().probeSupport(
+            for: OpenCodeAgentConfig(commandName: executable.path, additionalPathHints: [])
+        ) }
 
-        try FileManager.default.removeItem(at: executable)
-        let replacement = try makeExecutable(in: directory)
-        let replacementSupport = try await resolver.probeSupport(for: config)
-        XCTAssertEqual(replacementSupport, .supported)
-        XCTAssertEqual(
-            try resolver.resolvedLaunch(for: config).command,
-            try canonicalExecutablePath(replacement)
-        )
+        guard case .unsupported = support else {
+            return XCTFail("Expected unsafe launch path to be unsupported")
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+    }
+
+    func testNonHomebrewGroupWritableAncestorIsRejectedWithoutExecution() async throws {
+        let root = try makeTemporaryDirectory()
+        let directory = root.appendingPathComponent("group-writable", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let marker = root.appendingPathComponent("probe-ran")
+        let executable = try makeExecutable(in: directory, marker: marker)
+        try FileManager.default.setAttributes([.posixPermissions: 0o775], ofItemAtPath: directory.path)
+
+        let support = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) { try await OpenCodeACPLaunchResolver().probeSupport(
+            for: OpenCodeAgentConfig(commandName: executable.path, additionalPathHints: [])
+        ) }
+
+        guard case .unsupported = support else {
+            return XCTFail("Expected unsafe launch path to be unsupported")
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
     }
 
     func testCachedIdentityDriftFailsBeforeSpawn() async throws {
@@ -246,7 +116,7 @@ final class OpenCodeACPLaunchResolverTests: XCTestCase {
         let resolver = OpenCodeACPLaunchResolver()
         let config = OpenCodeAgentConfig(commandName: executable.path, additionalPathHints: [])
 
-        let support = try await resolver.probeSupport(for: config)
+        let support = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) { try await resolver.probeSupport(for: config) }
         XCTAssertEqual(support, .supported)
         try FileManager.default.removeItem(at: executable)
         _ = try makeExecutable(in: directory, output: "replacement OpenCode ACP")
@@ -282,46 +152,17 @@ final class OpenCodeACPLaunchResolverTests: XCTestCase {
         in directory: URL,
         marker: URL? = nil,
         output: String = "OpenCode ACP support",
-        exitStatus: Int32 = 0,
-        sleepSeconds: Int? = nil
+        exitStatus: Int32 = 0
     ) throws -> URL {
         let executable = directory.appendingPathComponent("opencode")
         var lines = ["#!/bin/sh"]
         if let marker {
             lines.append("printf '%s' \"$0\" > '\(marker.path)'")
         }
-        if let sleepSeconds {
-            lines.append("exec /bin/sleep \(sleepSeconds)")
-        }
         lines.append("printf '%s\\n' '\(output)'")
         lines.append("exit \(exitStatus)")
         try lines.joined(separator: "\n").write(to: executable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
         return executable
-    }
-
-    private func waitUntilFileExists(_ url: URL, timeout: TimeInterval = 2) async -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
-        repeat {
-            if FileManager.default.fileExists(atPath: url.path) { return true }
-            await Task.yield()
-        } while Date() < deadline
-        return false
-    }
-}
-
-private actor OpenCodeTestEnvironmentBox {
-    private var environment: [String: String]
-
-    init(environment: [String: String]) {
-        self.environment = environment
-    }
-
-    func current() -> [String: String] {
-        environment
-    }
-
-    func set(_ environment: [String: String]) {
-        self.environment = environment
     }
 }

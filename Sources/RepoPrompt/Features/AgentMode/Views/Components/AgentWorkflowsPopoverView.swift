@@ -1,3 +1,5 @@
+import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 import SwiftUI
 
 // MARK: - Agent Workflows Popover
@@ -12,9 +14,12 @@ import SwiftUI
 struct AgentWorkflowsPopoverView: View {
     @ObservedObject var statusPillsUI: AgentStatusPillsUIStore
     @ObservedObject var workflowStore: AgentWorkflowStore
+    @ObservedObject var settingsStore: GlobalSettingsStore = .shared
     @Binding var isPresented: Bool
 
     @Binding var showConfigureSheet: Bool
+    @ObservedObject private var toolSettings = ToolAvailabilityStore.shared
+    let availability: (AgentWorkflowDefinition) -> AgentWorkflowAvailability
     let selectWorkflow: (AgentWorkflowDefinition?) -> Void
     @State private var showHiddenBuiltIns = false
 
@@ -137,6 +142,14 @@ struct AgentWorkflowsPopoverView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            Toggle("Auto Workflow", isOn: Binding(
+                get: { settingsStore.autoWorkflowEnabled() },
+                set: { settingsStore.setAutoWorkflowEnabled($0) }
+            ))
+            .toggleStyle(.switch)
+            .hoverTooltip("Automatically choose a workflow, or no workflow, for the first message you send from the composer in a new session. Manual selections take precedence.", .top)
+            .padding(sectionContentPadding)
+            Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: rowVerticalSpacing) {
                     workflowSections
@@ -224,10 +237,11 @@ struct AgentWorkflowsPopoverView: View {
     // MARK: - Workflow row
 
     private func workflowRow(_ workflow: AgentWorkflowDefinition, dimmed: Bool = false) -> some View {
+        let status = availability(workflow)
         let isSelected = selection?.id == workflow.id
         let iconColumnWidth = fontPreset.scaledClamped(16, max: 22)
         return Button {
-            if dimmed { return } // hidden rows can't be selected; unhide first
+            if !isSelected, dimmed || availability(workflow) != .available { return } // hidden rows can't be selected; unhide first
             if isSelected {
                 selectWorkflow(nil)
             } else {
@@ -251,6 +265,12 @@ struct AgentWorkflowsPopoverView: View {
                             .foregroundStyle(dimmed ? AnyShapeStyle(.quaternary) : AnyShapeStyle(.secondary))
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                    if case let .unavailable(reason) = status {
+                        Text(reason.message)
+                            .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 Spacer()
                 if isSelected {
@@ -267,6 +287,7 @@ struct AgentWorkflowsPopoverView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .opacity(status == .available ? 1 : 0.65)
         .contextMenu {
             if let builtIn = workflow.builtInWorkflow {
                 Button {
@@ -303,6 +324,15 @@ struct AgentWorkflowsPopoverView: View {
         .buttonStyle(.plain)
     }
 
+    private func footerIcon(_ systemName: String) -> some View {
+        Image(systemName: systemName)
+            .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, footerControlHorizontalPadding)
+            .padding(.vertical, footerControlVerticalPadding)
+            .contentShape(Rectangle())
+    }
+
     // MARK: - Footer (configure + Finder)
 
     private var footerRow: some View {
@@ -328,12 +358,7 @@ struct AgentWorkflowsPopoverView: View {
             Button {
                 workflowStore.refresh()
             } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, footerControlHorizontalPadding)
-                    .padding(.vertical, footerControlVerticalPadding)
-                    .contentShape(Rectangle())
+                footerIcon("arrow.clockwise")
             }
             .buttonStyle(.plain)
             .hoverTooltip("Reload workflows from disk", .top)
@@ -342,12 +367,7 @@ struct AgentWorkflowsPopoverView: View {
                 Button {
                     workflowStore.openInFinder()
                 } label: {
-                    Image(systemName: "folder")
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, footerControlHorizontalPadding)
-                        .padding(.vertical, footerControlVerticalPadding)
-                        .contentShape(Rectangle())
+                    footerIcon("folder")
                 }
                 .buttonStyle(.plain)
                 .hoverTooltip("Open Workflows folder in Finder", .top)

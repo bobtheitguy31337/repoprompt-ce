@@ -14,24 +14,32 @@ import SwiftUI
 /// Main Commands implementation – now identical in behaviour to the Settings UI
 struct UpdateMenu: Commands {
     @ObservedObject var sparkleManager: SparkleUpdaterManager
+    @ObservedObject private var shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
 
     var body: some Commands {
         CommandGroup(after: .appInfo) {
-            // If an update is already known, offer a one-click "Install Update…"
             if let availableUpdate = sparkleManager.availableUpdate {
-                Button(availableUpdate.menuInstallTitle) {
-                    sparkleManager.installUpdate() // always installs the latest
-                }
-                .keyboardShortcut("u", modifiers: [.command, .option])
+                if sparkleManager.canInstallAvailableUpdate {
+                    Button(shortcutDisplay.title(availableUpdate.menuInstallTitle, for: .checkForUpdates)) {
+                        sparkleManager.installUpdate()
+                    }
 
-                // Otherwise present a single "Check for Updates…" entry that triggers
-                // the same helper the Settings view calls (no incremental chaining).
-            } else {
-                Button("Check for Updates…") {
-                    sparkleManager.checkForUpdates() // jumps straight to latest
+                } else if sparkleManager.manualUpdateDownloadURL != nil {
+                    Button(shortcutDisplay.title(availableUpdate.menuManualDownloadTitle, for: .checkForUpdates)) {
+                        sparkleManager.performAvailableUpdateAction()
+                    }
                 }
-                .disabled(!sparkleManager.canCheckForUpdates) // honour Sparkle’s state
-                .keyboardShortcut("u", modifiers: [.command, .option])
+            } else {
+                Button(shortcutDisplay.title(sparkleManager.updateCheckMenuTitle, for: .checkForUpdates)) {
+                    sparkleManager.checkForUpdates()
+                }
+                .disabled(!sparkleManager.canInitiateUpdateCheck)
+            }
+
+            if sparkleManager.migrationRecoveryDownloadsURL != nil {
+                Button("Stable releases / recovery downloads…") {
+                    sparkleManager.openMigrationRecoveryDownloads()
+                }
             }
 
             Divider()

@@ -1,13 +1,24 @@
 import Foundation
 import MCP
 import RepoPromptDomainRuntime
+import RepoPromptFileSystem
+import RepoPromptMCPServer
+import RepoPromptWorkspaceContext
 
 extension MCPServerViewModel {
     struct DomainReadAppExecutionContext {
+        let invocationContext: ToolInvocationContext
         let metadata: RequestMetadata
         let resolvedTabContext: ResolvedTabContextSnapshot
         let lookupContext: WorkspaceLookupContext
+        let frozenFileToolAuthority: FrozenFileToolAuthority?
         let targetWindowID: Int
+        let fileToolDependencies: MCPFileToolProvider.Dependencies
+    }
+
+    private func requiresFrozenFileAuthority(toolName: String) -> Bool {
+        MCPAppToolGroup.files.orderedToolNames.contains(toolName)
+            && toolName != MCPWindowToolName.fileActions
     }
 
     @MainActor
@@ -16,153 +27,9 @@ extension MCPServerViewModel {
         activeContextID: UUID?,
         presentationRevision: UInt64
     ) {
-        guard let coordinator = domainRoutingCoordinator,
-              !domainRoutingWindowIsClosing,
-              domainWindowDescriptor == nil,
-              domainWindowRegistrationTask == nil
-        else { return }
-        let windowID = windowID
-        domainWindowRegistrationTask = Task {
-            let outcome = await coordinator.openWindow(
-                windowID: windowID,
-                activeWorkspaceID: activeWorkspaceID,
-                activeContextID: activeContextID,
-                presentationRevision: presentationRevision,
-                operationID: UUID()
-            )
-            return outcome.snapshot.windows.first { $0.windowID == windowID }
-        }
-    }
-
-    @MainActor
-    private func ensureDomainWindowRegistered(
-        activeWorkspaceID: UUID?,
-        activeContextID: UUID?,
-        presentationRevision: UInt64
-    ) async -> DomainWindowDescriptor? {
-        if let domainWindowDescriptor { return domainWindowDescriptor }
-        scheduleDomainWindowRegistration(
-            activeWorkspaceID: activeWorkspaceID,
-            activeContextID: activeContextID,
-            presentationRevision: presentationRevision
+        routeResources.scheduleRegistration(
+            workspaceID: activeWorkspaceID, contextID: activeContextID, revision: presentationRevision
         )
-        guard let registrationTask = domainWindowRegistrationTask else { return nil }
-        let descriptor = await registrationTask.value
-        domainWindowRegistrationTask = nil
-        domainWindowDescriptor = descriptor
-        return descriptor
-    }
-
-    /// Publishes a presentation-cache transition to the runtime routing authority.
-    /// M3 read providers may continue reading the local cache, but new binding decisions
-    /// and run launch reservations must use the coordinator snapshot/token APIs.
-    @MainActor
-    func publishDomainRoutingBinding(connectionID: UUID, context: TabContextSnapshot) {
-        guard let coordinator = domainRoutingCoordinator else { return }
-        if domainWindowPresentationRevision < .max {
-            domainWindowPresentationRevision += 1
-        }
-        let presentationRevision = domainWindowPresentationRevision
-        let binding: DomainBinding = if let workspaceID = context.workspaceID {
-            if let runID = context.runID {
-                .runScoped(
-                    runID: runID,
-                    context: DomainContextIdentity(workspaceID: workspaceID, contextID: context.tabID)
-                )
-            } else {
-                .context(
-                    DomainContextIdentity(workspaceID: workspaceID, contextID: context.tabID),
-                    explicit: context.explicitlyBound
-                )
-            }
-        } else {
-            .appPresentationWindow(context.windowID)
-        }
-        let previousPublish = domainRoutingPublishTask
-        domainRoutingPublishTask = Task { @MainActor [weak self] in
-            await previousPublish?.value
-            guard let self, !self.domainRoutingWindowIsClosing else { return }
-            guard let descriptor = await ensureDomainWindowRegistered(
-                activeWorkspaceID: context.workspaceID,
-                activeContextID: context.tabID,
-                presentationRevision: presentationRevision
-            ),
-                !domainRoutingWindowIsClosing
-            else { return }
-            let updatedDescriptor = DomainWindowDescriptor(
-                windowID: descriptor.windowID,
-                generation: descriptor.generation,
-                activeWorkspaceID: context.workspaceID,
-                activeContextID: context.tabID,
-                isClosing: false,
-                presentationRevision: presentationRevision
-            )
-            let updated = await coordinator.registerWindow(updatedDescriptor, operationID: UUID())
-            guard !domainRoutingWindowIsClosing, updated.disposition != .staleGeneration else { return }
-            domainWindowDescriptor = updated.snapshot.windows.first {
-                $0.windowID == context.windowID
-            }
-
-            var registration = updated.snapshot.connections.first {
-                $0.registration.connectionID == connectionID
-            }?.registration
-            if registration == nil {
-                // Re-checked above so a straggler cannot resurrect a connection binding
-                // after `unregisterDomainRoutingWindow` tore the window down.
-                let registered = await coordinator.registerConnection(
-                    connectionID: connectionID,
-                    operationID: UUID()
-                )
-                registration = registered.snapshot.connections.first {
-                    $0.registration.connectionID == connectionID
-                }?.registration
-            }
-            guard let registration, !domainRoutingWindowIsClosing else { return }
-            domainRoutingConnectionIDs.insert(connectionID)
-            let bound = await coordinator.bind(
-                connection: registration,
-                binding: binding,
-                operationID: UUID()
-            )
-            if bound.disposition != .applied, bound.disposition != .unchanged {
-                logger.warning("Domain routing bind rejected: \(bound.diagnostic ?? String(describing: bound.disposition))")
-            }
-        }
-    }
-
-    @MainActor
-    func publishDomainRoutingRelease(connectionID: UUID) {
-        guard let coordinator = domainRoutingCoordinator else {
-            domainRoutingConnectionIDs.remove(connectionID)
-            return
-        }
-        let previousPublish = domainRoutingPublishTask
-        domainRoutingPublishTask = Task { @MainActor [weak self] in
-            await previousPublish?.value
-            let snapshot = await coordinator.snapshot()
-            guard let registration = snapshot.connections.first(where: {
-                $0.registration.connectionID == connectionID
-            })?.registration else {
-                self?.domainRoutingConnectionIDs.remove(connectionID)
-                return
-            }
-            let released = await coordinator.unregisterConnection(
-                registration,
-                operationID: UUID()
-            )
-            if released.disposition == .applied || released.disposition == .unchanged {
-                await AppDomainRuntimeComposition.shared.runtime.domainHost.releaseConnection(
-                    connectionID: registration.connectionID,
-                    connectionGeneration: registration.generation
-                )
-            }
-            if released.disposition != .applied, released.disposition != .unchanged {
-                self?.logger.warning(
-                    "Domain routing release rejected: \(released.diagnostic ?? String(describing: released.disposition))"
-                )
-            }
-            self?.domainRoutingConnectionIDs.remove(connectionID)
-        }
     }
 
     /// Decides whether a scoped read may (re)issue `coordinator.bind` for its connection.
@@ -181,7 +48,7 @@ extension MCPServerViewModel {
             true
         case .context, .appPresentationWindow:
             existing != target
-        case .runScoped:
+        case .runScoped, .canonicalRunScoped, .savedRunScoped:
             false
         }
     }
@@ -195,11 +62,13 @@ extension MCPServerViewModel {
         resolvedBindingKind: DomainReadBindingKind
     ) -> Bool {
         switch (requestedRunID, resolvedBindingKind) {
-        case let (.some(requestedRunID), .runScoped(actualRunID)):
+        case let (.some(requestedRunID), .runScoped(actualRunID)),
+             let (.some(requestedRunID), .canonicalRunScoped(actualRunID)),
+             let (.some(requestedRunID), .savedRunScoped(actualRunID, _)):
             requestedRunID == actualRunID
         case (.some, _):
             false
-        case (nil, .runScoped):
+        case (nil, .runScoped), (nil, .canonicalRunScoped), (nil, .savedRunScoped):
             false
         case (nil, _):
             true
@@ -208,8 +77,10 @@ extension MCPServerViewModel {
 
     @MainActor
     func resolveDomainReadContext(
+        route routeResources: MCPHostRouteResources,
         toolName: String,
-        requirement: DomainReadContextRequirement
+        requirement: DomainReadContextRequirement,
+        invocationContext explicitInvocationContext: ToolInvocationContext? = nil
     ) async throws -> DomainReadInvocationContext {
         // History and oracle transcript lookup have always been workspace-independent. Do not even
         // capture MainActor routing metadata for them.
@@ -217,26 +88,19 @@ extension MCPServerViewModel {
             return DomainReadInvocationContext(handle: nil, connectionID: nil)
         }
 
-        let metadata: RequestMetadata
+        // The actual binding supplies this captured packet explicitly. Direct internal
+        // callers must establish an explicit trusted-local scope, never infer one from nil.
+        let invocationContext = try explicitInvocationContext
+            ?? MCPInvocationContextBridge.require(toolName: toolName)
+        let metadata = invocationContext.metadata
         if let admitted = MCPDomainAdmittedContextValues.current {
-            guard admitted.windowID == windowID else {
-                throw MCPError.internalError(
-                    "Admitted domain context window \(admitted.windowID) does not match provider window \(windowID)"
-                )
+            guard admitted.windowID == windowID,
+                  admitted.connectionID == metadata.connectionID,
+                  metadata.tabContextHint?.tabID == admitted.contextID,
+                  metadata.tabContextHint?.workspaceID == admitted.workspaceID
+            else {
+                throw MCPError.internalError("Admitted domain context does not match the captured app invocation")
             }
-            metadata = await RequestMetadata(
-                connectionID: admitted.connectionID,
-                clientName: nil,
-                windowID: admitted.windowID,
-                runPurpose: ServerNetworkManager.shared.runPurpose(for: admitted.connectionID),
-                tabContextHint: TabContextHint(
-                    tabID: admitted.contextID,
-                    workspaceID: admitted.workspaceID,
-                    windowID: admitted.windowID
-                )
-            )
-        } else {
-            metadata = await captureRequestMetadata()
         }
         let connectionID = metadata.connectionID
 
@@ -245,6 +109,7 @@ extension MCPServerViewModel {
         let resolved: ResolvedTabContextSnapshot
         do {
             resolved = try resolveTabContextSnapshot(
+                route: routeResources,
                 from: metadata,
                 toolName: toolName
             )
@@ -262,9 +127,11 @@ extension MCPServerViewModel {
             || domainWorkspaceAuthorityClient == nil
         {
             return try await registerFallbackDomainReadContext(
+                route: routeResources,
                 toolName: toolName,
                 requirement: requirement,
                 metadata: metadata,
+                invocationContext: invocationContext,
                 resolved: resolved
             )
         }
@@ -300,6 +167,14 @@ extension MCPServerViewModel {
                 connectionID: connectionID,
                 diagnostic: "workspace authority unavailable"
             )
+        }
+
+        // File authority must be complete before coordinator registration or rebinding so a
+        // retryable hydration failure cannot replace the connection's last usable domain route.
+        let prevalidatedFileAuthority: FrozenFileToolAuthority? = if requiresFrozenFileAuthority(toolName: toolName) {
+            try await targetServer.requiredFileToolLookupContext(route: targetServer.routeResources, from: metadata)
+        } else {
+            nil
         }
 
         do {
@@ -355,7 +230,7 @@ extension MCPServerViewModel {
                 diagnostic: "connection registration unavailable"
             )
         }
-        domainRoutingConnectionIDs.insert(connectionID)
+        routeResources.retainConnection(registration)
         let targetContext = DomainContextIdentity(
             workspaceID: workspaceID,
             contextID: context.tabID
@@ -419,14 +294,46 @@ extension MCPServerViewModel {
                     diagnostic: "bound run identity changed before execution"
                 )
             }
-            let invocation = DomainReadInvocationContext(handle: handle, connectionID: connectionID)
+            let lookupContext: WorkspaceLookupContext = if let prevalidatedFileAuthority {
+                prevalidatedFileAuthority.lookupContext
+            } else {
+                await targetServer.lookupContext(for: context)
+            }
+            let executionHandle: DomainReadContextHandle
+            if requiresFrozenFileAuthority(toolName: toolName) {
+                let currentHandle = try await coordinator.resolveReadContext(connection: registration)
+                guard currentHandle.context == targetContext,
+                      Self.domainReadBindingSatisfiesRequestedRun(
+                          requestedRunID: context.runID,
+                          resolvedBindingKind: currentHandle.bindingKind
+                      )
+                else {
+                    return try domainReadUnavailable(
+                        toolName: toolName,
+                        requirement: requirement,
+                        connectionID: connectionID,
+                        diagnostic: "bound context changed while file authority was resolving"
+                    )
+                }
+                executionHandle = currentHandle
+            } else {
+                executionHandle = handle
+            }
+            let invocation = DomainReadInvocationContext(handle: executionHandle, connectionID: connectionID)
             domainReadAppExecutionContexts[invocation.invocationID] = await DomainReadAppExecutionContext(
+                invocationContext: invocationContext,
                 metadata: metadata,
                 resolvedTabContext: resolved,
-                lookupContext: targetServer.lookupContext(for: context),
-                targetWindowID: context.windowID
+                lookupContext: lookupContext,
+                frozenFileToolAuthority: prevalidatedFileAuthority,
+                targetWindowID: context.windowID,
+                fileToolDependencies: targetServer.domainReadFileToolDependencies()
             )
             return invocation
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as MCPError {
+            throw error
         } catch {
             return try domainReadUnavailable(
                 toolName: toolName,
@@ -439,9 +346,11 @@ extension MCPServerViewModel {
 
     @MainActor
     private func registerFallbackDomainReadContext(
+        route routeResources: MCPHostRouteResources,
         toolName: String,
         requirement: DomainReadContextRequirement,
         metadata: RequestMetadata,
+        invocationContext: ToolInvocationContext,
         resolved: ResolvedTabContextSnapshot
     ) async throws -> DomainReadInvocationContext {
         let context = resolved.snapshot
@@ -481,11 +390,39 @@ extension MCPServerViewModel {
             refreshesDomainRouting: false
         )
         let targetServer = WindowStatesManager.shared.window(withID: context.windowID)?.mcpServer ?? self
+        let frozenFileToolAuthority: FrozenFileToolAuthority? = if requiresFrozenFileAuthority(toolName: toolName) {
+            try await targetServer.requiredFileToolLookupContext(route: targetServer.routeResources, from: metadata)
+        } else {
+            nil
+        }
+        let lookupContext = if let frozenFileToolAuthority {
+            frozenFileToolAuthority.lookupContext
+        } else {
+            await targetServer.lookupContext(for: context)
+        }
+        if requiresFrozenFileAuthority(toolName: toolName) {
+            let currentResolved = try targetServer.resolveTabContextSnapshot(
+                route: targetServer.routeResources,
+                from: metadata,
+                toolName: toolName
+            )
+            guard targetServer.fileToolLookupSnapshotMatches(context, currentResolved.snapshot) else {
+                return try domainReadUnavailable(
+                    toolName: toolName,
+                    requirement: requirement,
+                    connectionID: metadata.connectionID,
+                    diagnostic: "fallback context changed while file authority was resolving"
+                )
+            }
+        }
         domainReadAppExecutionContexts[invocation.invocationID] = await DomainReadAppExecutionContext(
+            invocationContext: invocationContext,
             metadata: metadata,
             resolvedTabContext: resolved,
-            lookupContext: targetServer.lookupContext(for: context),
-            targetWindowID: context.windowID
+            lookupContext: lookupContext,
+            frozenFileToolAuthority: frozenFileToolAuthority,
+            targetWindowID: context.windowID,
+            fileToolDependencies: targetServer.domainReadFileToolDependencies()
         )
         return invocation
     }
@@ -519,41 +456,8 @@ extension MCPServerViewModel {
     /// Runs before the server is stopped so no presentation binding can outlive its window.
     @MainActor
     func unregisterDomainRoutingWindow() async {
-        domainRoutingWindowIsClosing = true
+        routeResources.closeDomainAdmission()
         domainReadAppExecutionContexts.removeAll()
-        let pendingPublish = domainRoutingPublishTask
-        domainRoutingPublishTask = nil
-        await pendingPublish?.value
-        domainWindowRegistrationTask?.cancel()
-        if domainWindowDescriptor == nil,
-           let registrationTask = domainWindowRegistrationTask
-        {
-            domainWindowDescriptor = await registrationTask.value
-        }
-        domainWindowRegistrationTask = nil
-        guard let coordinator = domainRoutingCoordinator,
-              let descriptor = domainWindowDescriptor
-        else { return }
-        let routing = await coordinator.snapshot()
-        let ownedConnectionIDs = domainRoutingConnectionIDs
-        domainRoutingConnectionIDs.removeAll()
-        for connection in routing.connections where ownedConnectionIDs.contains(connection.registration.connectionID) {
-            let released = await coordinator.unregisterConnection(
-                connection.registration,
-                operationID: UUID()
-            )
-            if released.disposition == .applied || released.disposition == .unchanged {
-                await AppDomainRuntimeComposition.shared.runtime.domainHost.releaseConnection(
-                    connectionID: connection.registration.connectionID,
-                    connectionGeneration: connection.registration.generation
-                )
-            }
-        }
-        _ = await coordinator.unregisterWindow(
-            windowID: descriptor.windowID,
-            generation: descriptor.generation,
-            operationID: UUID()
-        )
-        domainWindowDescriptor = nil
+        await routeResources.closeDomainRoute()
     }
 }

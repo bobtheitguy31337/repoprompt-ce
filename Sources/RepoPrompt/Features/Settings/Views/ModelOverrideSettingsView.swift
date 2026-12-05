@@ -1,3 +1,5 @@
+import RepoPromptAIContracts
+import RepoPromptSettingsCore
 import SwiftUI
 
 struct ModelOverridesSettingsView: View {
@@ -60,7 +62,9 @@ struct ModelOverridesSettingsView: View {
                 try? await Task.sleep(nanoseconds: 150_000_000)
             }
             let sections = Self.computeSections(from: models)
-            if Task.isCancelled { return }
+            if Task.isCancelled {
+                return
+            }
             await MainActor.run {
                 providerSections = sections
                 guard updateExpanded else { return }
@@ -250,34 +254,36 @@ private struct ModelOverrideRow: View {
     }
 
     private var streamToggle: some View {
-        LabeledToggle(
+        let usesProPolling = model.openAIReasoningMode != nil
+        return LabeledToggle(
             label: "Use Streaming",
             isOn: Binding(
-                get: { overrides.streamOverride(for: model.rawValue) ?? (model == .o1Preview ? false : true) },
+                get: { usesProPolling ? false : overrides.streamOverride(for: model.rawValue) ?? (model == .o1Preview ? false : true) },
                 set: { overrides.setStreamOverride(for: model.rawValue, value: $0) }
             ),
             fontPreset: fontPreset
         )
+        .disabled(usesProPolling)
+        .hoverTooltip(usesProPolling ? "Pro uses background polling and returns output when the response finishes." : "Stream output as it is generated.")
     }
 
+    @ViewBuilder
     private var responsesToggle: some View {
         // Only render the toggle for custom provider models
-        Group {
-            switch model {
-            case .customProvider(_, _, _), .customProviderUser:
-                LabeledToggle(
-                    label: "Use Responses-API",
-                    isOn: Binding(
-                        get: {
-                            overrides.responsesOverride(for: model.rawValue) ?? false
-                        },
-                        set: { overrides.setResponsesOverride(for: model.rawValue, value: $0) }
-                    ),
-                    fontPreset: fontPreset
-                )
-            default:
-                EmptyView()
-            }
+        switch model {
+        case .customProvider(_, _, _), .customProviderUser:
+            LabeledToggle(
+                label: "Use Responses-API",
+                isOn: Binding(
+                    get: {
+                        overrides.responsesOverride(for: model.rawValue) ?? false
+                    },
+                    set: { overrides.setResponsesOverride(for: model.rawValue, value: $0) }
+                ),
+                fontPreset: fontPreset
+            )
+        default:
+            EmptyView()
         }
     }
 

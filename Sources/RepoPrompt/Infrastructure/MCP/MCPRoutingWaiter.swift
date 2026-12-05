@@ -98,6 +98,7 @@ actor MCPRoutingWaiter {
     }
 
     private struct WaitState {
+        let generation = UUID()
         var continuations: [WaitingContinuation] = []
         var connectionObservationContinuations: [ConnectionObservationContinuation] = []
         var expiryTask: Task<Void, Never>?
@@ -109,15 +110,31 @@ actor MCPRoutingWaiter {
 
     // MARK: - Public API
 
-    func register(runID: UUID) {
-        if waitersByRunID[runID] == nil {
-            waitersByRunID[runID] = WaitState()
-            log.debug("register: runID=\(runID.uuidString)")
-        }
+    @discardableResult
+    func register(runID: UUID) -> UUID {
+        if let state = waitersByRunID[runID] { return state.generation }
+        let state = WaitState()
+        waitersByRunID[runID] = state
+        log.debug("register: runID=\(runID.uuidString)")
+        return state.generation
     }
 
-    func currentTerminalOutcome(runID: UUID) -> MCPRoutingWaitOutcome? {
-        waitersByRunID[runID]?.terminalOutcome
+    /// Starts a distinct bootstrap registration. Unlike legacy register, a successor must not
+    /// inherit its predecessor's waiter generation merely because it reuses the run ID.
+    func registerOwned(runID: UUID) -> UUID {
+        cleanup(runID: runID)
+        return register(runID: runID)
+    }
+
+    /// Ownership token for signals that may outlive cleanup and re-registration of a run.
+    func generation(runID: UUID) -> UUID? {
+        waitersByRunID[runID]?.generation
+    }
+
+    func currentTerminalOutcome(runID: UUID, expectedGeneration: UUID? = nil) -> MCPRoutingWaitOutcome? {
+        guard let state = waitersByRunID[runID] else { return expectedGeneration == nil ? nil : .failed(.cleanedUp) }
+        guard expectedGeneration == nil || state.generation == expectedGeneration else { return .failed(.cleanedUp) }
+        return state.terminalOutcome
     }
 
     /// Legacy compatibility API. Observation deliberately does not extend this absolute deadline.
@@ -130,7 +147,8 @@ actor MCPRoutingWaiter {
     func waitForRoutingOutcome(
         runID: UUID,
         timeoutSeconds: TimeInterval,
-        progressLifecycle: MCPBootstrapRoutingProgressLifecycle? = nil
+        progressLifecycle: MCPBootstrapRoutingProgressLifecycle? = nil,
+        expectedGeneration: UUID? = nil
     ) async -> MCPRoutingWaitOutcome {
         let duration: Duration? = if timeoutSeconds > 0 {
             .milliseconds(Int64((timeoutSeconds * 1000).rounded()))
@@ -142,7 +160,8 @@ actor MCPRoutingWaiter {
             initialTimeout: duration,
             adaptiveGrace: nil,
             initialPhase: .absolute,
-            progressLifecycle: progressLifecycle
+            progressLifecycle: progressLifecycle,
+            expectedGeneration: expectedGeneration
         )
     }
 
@@ -151,14 +170,16 @@ actor MCPRoutingWaiter {
     func waitForRoutingOutcome(
         runID: UUID,
         policy: MCPRoutingWaitPolicy,
-        progressLifecycle: MCPBootstrapRoutingProgressLifecycle? = nil
+        progressLifecycle: MCPBootstrapRoutingProgressLifecycle? = nil,
+        expectedGeneration: UUID? = nil
     ) async -> MCPRoutingWaitOutcome {
         await waitForRoutingOutcome(
             runID: runID,
             initialTimeout: policy.noConnectionTimeout,
             adaptiveGrace: policy.observedConnectionGrace,
             initialPhase: .beforeConnection,
-            progressLifecycle: progressLifecycle
+            progressLifecycle: progressLifecycle,
+            expectedGeneration: expectedGeneration
         )
     }
 
@@ -167,7 +188,8 @@ actor MCPRoutingWaiter {
         initialTimeout: Duration?,
         adaptiveGrace: Duration?,
         initialPhase: DeadlinePhase,
-        progressLifecycle: MCPBootstrapRoutingProgressLifecycle?
+        progressLifecycle: MCPBootstrapRoutingProgressLifecycle?,
+        expectedGeneration: UUID?
     ) async -> MCPRoutingWaitOutcome {
         if Task.isCancelled {
             await progressLifecycle?.fenceAfterWaitOutcome(.cancelled)
@@ -176,6 +198,10 @@ actor MCPRoutingWaiter {
 
         var didBackfillObservedConnection = false
         while let state = waitersByRunID[runID] {
+            guard expectedGeneration == nil || state.generation == expectedGeneration else {
+                await progressLifecycle?.fenceAfterWaitOutcome(.failed(.cleanedUp))
+                return .failed(.cleanedUp)
+            }
             if let outcome = state.terminalOutcome {
                 if state.firstConnectionObservation != nil {
                     await progressLifecycle?.recordChildConnectionObserved()
@@ -206,7 +232,9 @@ actor MCPRoutingWaiter {
                     continuation.resume(returning: .cancelled)
                     return
                 }
-                guard var current = waitersByRunID[runID] else {
+                guard var current = waitersByRunID[runID],
+                      expectedGeneration == nil || current.generation == expectedGeneration
+                else {
                     continuation.resume(returning: .failed(.cleanedUp))
                     return
                 }
@@ -292,8 +320,9 @@ actor MCPRoutingWaiter {
     /// Records only the first exact run-owned policy match. Duplicate/replacement connections
     /// never restart grace, including after a recoverable route rollback.
     @discardableResult
-    func notifyConnectionObserved(runID: UUID) async -> Bool {
+    func notifyConnectionObserved(runID: UUID, generation: UUID? = nil) async -> Bool {
         guard var state = waitersByRunID[runID],
+              generation == nil || generation == state.generation,
               state.terminalOutcome == nil,
               state.firstConnectionObservation == nil
         else { return false }
@@ -330,8 +359,10 @@ actor MCPRoutingWaiter {
         waitersByRunID[runID]?.firstConnectionObservation != nil
     }
 
-    func notifyRouted(runID: UUID) async {
-        guard await resolve(runID: runID, outcome: .routed) else { return }
+    /// Nil retains legacy unqualified signaling. Asynchronous policy applications must
+    /// capture a generation and skip publication entirely when no waiter was registered.
+    func notifyRouted(runID: UUID, generation: UUID? = nil) async {
+        guard await resolve(runID: runID, outcome: .routed, generation: generation) else { return }
         #if DEBUG
             await ServerNetworkManager.shared.debugRecordRunRoutingEvent(
                 runID: runID,
@@ -341,8 +372,8 @@ actor MCPRoutingWaiter {
         #endif
     }
 
-    func notifyFailed(runID: UUID) async {
-        guard await resolve(runID: runID, outcome: .failed(.signalled)) else { return }
+    func notifyFailed(runID: UUID, generation: UUID? = nil) async {
+        guard await resolve(runID: runID, outcome: .failed(.signalled), generation: generation) else { return }
         #if DEBUG
             await ServerNetworkManager.shared.debugRecordRunRoutingEvent(
                 runID: runID,
@@ -355,8 +386,10 @@ actor MCPRoutingWaiter {
     // MARK: - Internal
 
     @discardableResult
-    private func resolve(runID: UUID, outcome: MCPRoutingWaitOutcome) async -> Bool {
-        guard var state = waitersByRunID[runID], state.terminalOutcome == nil else { return false }
+    private func resolve(runID: UUID, outcome: MCPRoutingWaitOutcome, generation: UUID? = nil) async -> Bool {
+        guard var state = waitersByRunID[runID],
+              generation == nil || generation == state.generation,
+              state.terminalOutcome == nil else { return false }
         state.terminalOutcome = outcome
         state.expiryTask = scheduleExpiry(runID: runID)
 
@@ -469,6 +502,11 @@ actor MCPRoutingWaiter {
         waitersByRunID.removeValue(forKey: runID)
     }
 
+    func cleanup(runID: UUID, generation: UUID) {
+        guard waitersByRunID[runID]?.generation == generation else { return }
+        cleanup(runID: runID)
+    }
+
     func cleanup(runID: UUID) {
         guard let state = waitersByRunID.removeValue(forKey: runID) else { return }
         state.expiryTask?.cancel()
@@ -491,12 +529,17 @@ actor MCPRoutingWaiter {
 // MARK: - Static Async Methods
 
 extension MCPRoutingWaiter {
-    static func register(runID: UUID) async {
+    @discardableResult
+    static func register(runID: UUID) async -> UUID {
         await shared.register(runID: runID)
     }
 
-    static func currentTerminalOutcome(runID: UUID) async -> MCPRoutingWaitOutcome? {
-        await shared.currentTerminalOutcome(runID: runID)
+    static func registerOwned(runID: UUID) async -> UUID {
+        await shared.registerOwned(runID: runID)
+    }
+
+    static func currentTerminalOutcome(runID: UUID, expectedGeneration: UUID? = nil) async -> MCPRoutingWaitOutcome? {
+        await shared.currentTerminalOutcome(runID: runID, expectedGeneration: expectedGeneration)
     }
 
     static func waitUntilRouted(runID: UUID, timeoutSeconds: TimeInterval) async -> Bool {
@@ -506,24 +549,28 @@ extension MCPRoutingWaiter {
     static func waitForRoutingOutcome(
         runID: UUID,
         timeoutSeconds: TimeInterval,
-        progressLifecycle: MCPBootstrapRoutingProgressLifecycle? = nil
+        progressLifecycle: MCPBootstrapRoutingProgressLifecycle? = nil,
+        expectedGeneration: UUID? = nil
     ) async -> MCPRoutingWaitOutcome {
         await shared.waitForRoutingOutcome(
             runID: runID,
             timeoutSeconds: timeoutSeconds,
-            progressLifecycle: progressLifecycle
+            progressLifecycle: progressLifecycle,
+            expectedGeneration: expectedGeneration
         )
     }
 
     static func waitForRoutingOutcome(
         runID: UUID,
         policy: MCPRoutingWaitPolicy,
-        progressLifecycle: MCPBootstrapRoutingProgressLifecycle? = nil
+        progressLifecycle: MCPBootstrapRoutingProgressLifecycle? = nil,
+        expectedGeneration: UUID? = nil
     ) async -> MCPRoutingWaitOutcome {
         await shared.waitForRoutingOutcome(
             runID: runID,
             policy: policy,
-            progressLifecycle: progressLifecycle
+            progressLifecycle: progressLifecycle,
+            expectedGeneration: expectedGeneration
         )
     }
 
@@ -532,20 +579,28 @@ extension MCPRoutingWaiter {
     }
 
     @discardableResult
-    static func notifyConnectionObserved(runID: UUID) async -> Bool {
-        await shared.notifyConnectionObserved(runID: runID)
+    static func notifyConnectionObserved(runID: UUID, generation: UUID? = nil) async -> Bool {
+        await shared.notifyConnectionObserved(runID: runID, generation: generation)
+    }
+
+    static func generation(runID: UUID) async -> UUID? {
+        await shared.generation(runID: runID)
     }
 
     static func connectionWasObserved(runID: UUID) async -> Bool {
         await shared.connectionWasObserved(runID: runID)
     }
 
-    static func notifyRouted(runID: UUID) async {
-        await shared.notifyRouted(runID: runID)
+    static func notifyRouted(runID: UUID, generation: UUID? = nil) async {
+        await shared.notifyRouted(runID: runID, generation: generation)
     }
 
-    static func notifyFailed(runID: UUID) async {
-        await shared.notifyFailed(runID: runID)
+    static func notifyFailed(runID: UUID, generation: UUID? = nil) async {
+        await shared.notifyFailed(runID: runID, generation: generation)
+    }
+
+    static func cleanup(runID: UUID, generation: UUID) async {
+        await shared.cleanup(runID: runID, generation: generation)
     }
 
     static func cleanup(runID: UUID) async {
@@ -568,9 +623,9 @@ extension MCPRoutingWaiter {
         }
     }
 
-    nonisolated static func signalFailed(_ runID: UUID) {
+    nonisolated static func signalFailed(_ runID: UUID, generation: UUID? = nil) {
         Task.detached(priority: .utility) {
-            await shared.notifyFailed(runID: runID)
+            await shared.notifyFailed(runID: runID, generation: generation)
         }
     }
 }

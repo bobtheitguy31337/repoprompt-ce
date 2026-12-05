@@ -3,6 +3,8 @@ name: Linux RepoPrompt Server
 on:
   pull_request:
     paths:
+      - Sources/CVips/**
+      - Sources/RepoPromptLinuxAttachments/**
       - Package.swift
       - Package.resolved
       - Dockerfile.server
@@ -37,6 +39,8 @@ jobs:
       REPOPROMPT_SERVER_ONLY: "1"
     steps:
       - uses: actions/checkout@v4
+      - name: Install Linux attachment dependencies
+        run: apt-get update && apt-get install -y --no-install-recommends libvips-dev libsqlite3-dev libicu-dev
       - name: Build RepoPromptServer
         run: swift build --disable-automatic-resolution --product RepoPromptServer
       - name: Run focused server tests

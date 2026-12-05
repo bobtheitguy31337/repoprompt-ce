@@ -3,6 +3,13 @@ import JSONSchema
 import MCP
 import Ontology
 import RepoPromptDomainRuntime
+import RepoPromptFoundation
+import RepoPromptInstrumentation
+import RepoPromptMCPServer
+import RepoPromptShared
+import RepoPromptVCS
+import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 
 @MainActor
 private final class MCPGitRequestContext {
@@ -37,7 +44,7 @@ private final class MCPGitRequestContext {
             let standardized = root.standardizedFullPath
             let rootKey = standardized.lowercased()
             guard seenRoots.insert(rootKey).inserted else { continue }
-            guard let resolved = await vcsService.resolveRepo(from: URL(fileURLWithPath: standardized)) else { continue }
+            guard let resolved = await vcsService.resolveRepoForRead(at: URL(fileURLWithPath: standardized), authorizedRoots: rootRefs.map { URL(fileURLWithPath: $0.standardizedFullPath) }) else { continue }
             let repo = GitRepoDescriptor(rootURL: resolved.rootURL)
             guard seenRepos.insert(repo.rootPath.lowercased()).inserted else { continue }
             repos.append(repo)
@@ -136,7 +143,7 @@ private final class MCPGitRequestContext {
         let worktreeHead = await (headID(for: repoURL)).map { String($0.prefix(7)) }
         var mainBranch: String?
         var mainHead: String?
-        if let mainRoot {
+        if let mainRoot, GitRepoRootAuthorization.isPathWithinAuthorizedRoots(mainRoot.path, roots: rootRefs.map(\.standardizedFullPath)) {
             mainBranch = await currentBranch(for: mainRoot)
             mainHead = await (headID(for: mainRoot)).map { String($0.prefix(7)) }
         }
@@ -160,7 +167,7 @@ private final class MCPGitRequestContext {
     }
 }
 
-private struct GitArtifactCommitProjection {
+struct GitArtifactCommitProjection {
     let aliases: [String]
     let selectionRevision: UInt64
 }
@@ -214,14 +221,35 @@ final class MCPGitToolProvider {
         selection: MCPAppPhysicalCapabilityAdapters.Selection
     )
 
-    private let dependencies: Dependencies
+    struct HostExecution {
+        let workspaceID: UUID
+        let workspaceDirectory: URL
+        let repoPaths: [String]
+        let tabID: UUID
+        let selection: StoredSelection
+        let lookup: WorkspaceLookupContext
+        let bindingSource: AgentWorkspaceLookupContextSource
+        var reviewTarget: ContextBuilderReviewTargetResolution?
+        let files: WorkspaceFileContextStore
+        let requireCurrent: @MainActor @Sendable () async throws -> Void
+        let validateArtifactSelection: @MainActor @Sendable (ContextBuilderReviewTarget) async throws -> Void
+        let ensureGitDataRoot: @MainActor @Sendable () async throws -> WorkspaceRootRef
+        let commitArtifacts: @MainActor @Sendable ([GitDiffPublishedArtifact]) async throws -> GitArtifactCommitProjection
+        let advertiseArtifacts: @MainActor @Sendable ([GitDiffPublishedArtifact], UInt64?) async throws -> Void
+    }
+
+    private let dependencies: Dependencies?
     private var stagedAdvertisementsByInvocation: [UUID: MCPGitStagedAdvertisement] = [:]
 
     init(runtime _: MCPAppToolBinder, context: MCPAppPhysicalCapabilityAdapters.Context, selection: MCPAppPhysicalCapabilityAdapters.Selection) {
         dependencies = (context: context, selection: selection)
     }
 
-    private nonisolated static let maxConcurrentRepositories = 3
+    init() {
+        dependencies = nil
+    }
+
+    private nonisolated static let maxConcurrentRepositories = max(1, HostResourceCapacity.baseline.subprocess)
 
     nonisolated static func worktreeWarning(from worktree: ToolResultDTOs.GitToolReplyDTO.WorktreeDTO?) -> String? {
         guard let worktree, worktree.isWorktree else { return nil }
@@ -248,7 +276,7 @@ final class MCPGitToolProvider {
     nonisolated static func selectedGitDiffPathsForPublication(
         logicalSelection: StoredSelection,
         physicalSelection: StoredSelection,
-        worktreeBindings: [AgentSessionWorktreeBinding]
+        worktreeBindings: [WorkspaceSessionWorktreeBinding]
     ) -> [String] {
         let boundRoots = worktreeBindings.compactMap { binding -> (logical: String, physical: String)? in
             guard let logical = standardizedAbsoluteSelectionPath(binding.logicalRootPath),
@@ -355,7 +383,8 @@ final class MCPGitToolProvider {
         context: DomainReadInvocationContext,
         appContext: MCPServerViewModel.DomainReadAppExecutionContext?,
         args: [String: Value],
-        sideEffects: MCPDomainReadSideEffectEmitter
+        sideEffects: MCPDomainReadSideEffectEmitter,
+        host: HostExecution? = nil
     ) async throws -> Value {
         let connectionID = context.connectionID
         let invocationID = UUID()
@@ -365,19 +394,25 @@ final class MCPGitToolProvider {
                 connectionID: connectionID,
                 appContext: appContext,
                 advertisementInvocationID: invocationID,
-                sideEffects: sideEffects
+                sideEffects: sideEffects,
+                host: host
             )
+            try await host?.requireCurrent()
             let encoded = try await MCPProviderProjectionWorker.encode(
                 reply,
                 toolName: MCPWindowToolName.git
             )
             try Task.checkCancellation()
-            if let stagedAdvertisement = await takeStagedAdvertisement(invocationID: invocationID) {
+            if let stagedAdvertisement = takeStagedAdvertisement(invocationID: invocationID) {
                 try await sideEffects.submitAndWait(
                     effectClass: .gitArtifacts,
                     fingerprint: "git_artifact_advertisement"
                 ) { [weak self] in
-                    guard let self else { throw CancellationError() }
+                    if let host {
+                        try await host.advertiseArtifacts(stagedAdvertisement.artifacts, stagedAdvertisement.expectedSelectionRevision)
+                        return
+                    }
+                    guard let dependencies = self?.dependencies else { throw CancellationError() }
                     do {
                         _ = try await dependencies.context.replaceAdvertisedGitArtifactsForCurrentTab(
                             MCPWindowToolName.git,
@@ -398,10 +433,46 @@ final class MCPGitToolProvider {
                     }
                 }
             }
+            try await host?.requireCurrent()
             return encoded
         } catch {
-            await discardStagedAdvertisement(invocationID: invocationID)
+            discardStagedAdvertisement(invocationID: invocationID)
             throw error
+        }
+    }
+
+    /// Default for an omitted or relative selector under an available frozen Context Builder target; see
+    /// `MCPContextBuilderGitReviewAdmission.frozenDefaultRepository()`.
+    nonisolated static func frozenDefaultRepository(
+        for admission: MCPContextBuilderGitReviewAdmission
+    ) throws -> GitRepoDescriptor? {
+        try admission.frozenDefaultRepository()
+    }
+
+    /// The repository an omitted or relative selector resolves against: an available frozen Context Builder
+    /// target's checkout (or its refusal), otherwise the shared election, which a declared-order or binding
+    /// change made while it awaited supersedes rather than retargets.
+    private func defaultRepository(
+        admission: MCPContextBuilderGitReviewAdmission,
+        election snapshot: WorkspaceDefaultGitRepositoryElection.Snapshot,
+        vcsService: VCSService,
+        isCurrent: (WorkspaceDefaultGitRepositoryElection.Snapshot) -> Bool
+    ) async throws -> GitRepoDescriptor {
+        do {
+            if let frozen = try Self.frozenDefaultRepository(for: admission) {
+                return frozen
+            }
+        } catch let error as MCPContextBuilderGitReviewPolicyError {
+            throw MCPError.invalidParams(error.localizedDescription)
+        }
+        do {
+            let selection = try await WorkspaceDefaultGitRepositoryElection(vcsService: vcsService).elect(in: snapshot)
+            guard isCurrent(snapshot) else {
+                throw WorkspaceDefaultGitRepositoryElection.Failure.superseded
+            }
+            return selection.repository
+        } catch let failure as WorkspaceDefaultGitRepositoryElection.Failure {
+            throw MCPError.invalidParams(failure.localizedDescription)
         }
     }
 
@@ -420,7 +491,8 @@ final class MCPGitToolProvider {
         connectionID: UUID?,
         appContext: MCPServerViewModel.DomainReadAppExecutionContext?,
         advertisementInvocationID: UUID,
-        sideEffects: MCPDomainReadSideEffectEmitter
+        sideEffects: MCPDomainReadSideEffectEmitter,
+        host: HostExecution?
     ) async throws -> ToolResultDTOs.GitToolReplyDTO {
         let operation = args["op"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "status"
         return try await MCPToolWorkCountDiagnostics.withGitInvocation(operation: operation) { [self] in
@@ -429,7 +501,8 @@ final class MCPGitToolProvider {
                 connectionID: connectionID,
                 appContext: appContext,
                 advertisementInvocationID: advertisementInvocationID,
-                sideEffects: sideEffects
+                sideEffects: sideEffects,
+                host: host
             )
         }
     }
@@ -439,7 +512,8 @@ final class MCPGitToolProvider {
         connectionID: UUID?,
         appContext: MCPServerViewModel.DomainReadAppExecutionContext?,
         advertisementInvocationID: UUID,
-        sideEffects: MCPDomainReadSideEffectEmitter
+        sideEffects: MCPDomainReadSideEffectEmitter,
+        host: HostExecution?
     ) async throws -> ToolResultDTOs.GitToolReplyDTO {
         typealias Reply = ToolResultDTOs.GitToolReplyDTO
 
@@ -456,37 +530,52 @@ final class MCPGitToolProvider {
             arguments: args
         )
 
-        guard let workspaceManager = dependencies.context.workspaceManager else {
-            throw MCPError.invalidParams("Workspace manager unavailable for git tool.")
-        }
-        // Domain reads execute against the workspace captured at resolve time; only the legacy
-        // non-domain path may fall back to the window's active workspace.
-        let capturedWorkspaceID = appContext?.resolvedTabContext.snapshot.workspaceID
-        let routedWorkspace: WorkspaceModel? = if let capturedWorkspaceID {
-            workspaceManager.workspaces.first { $0.id == capturedWorkspaceID }
+        let workspaceManager = dependencies?.context.workspaceManager
+        let workspace: WorkspaceModel?
+        let workspaceID: UUID
+        let workspaceDirectory: URL
+        let declaredRepoPaths: [String]
+        let files: WorkspaceFileContextStore
+        if let host {
+            try await host.requireCurrent()
+            workspace = nil
+            workspaceID = host.workspaceID
+            workspaceDirectory = host.workspaceDirectory
+            declaredRepoPaths = host.repoPaths
+            files = host.files
         } else {
-            workspaceManager.activeWorkspace
+            guard let workspaceManager, let dependencies else {
+                throw MCPError.invalidParams("Workspace manager unavailable for git tool.")
+            }
+            let capturedWorkspaceID = appContext?.resolvedTabContext.snapshot.workspaceID
+            let routed: WorkspaceModel? = if let capturedWorkspaceID {
+                workspaceManager.workspaces.first { $0.id == capturedWorkspaceID }
+            } else { workspaceManager.activeWorkspace }
+            guard let routed else {
+                throw MCPError.invalidParams("No active workspace in this window. Use manage_workspaces action='list' to see available workspaces, then action='switch' to load one.")
+            }
+            workspace = routed
+            workspaceID = routed.id
+            workspaceDirectory = workspaceManager.workspaceDirectory(for: routed)
+            declaredRepoPaths = routed.repoPaths
+            files = try dependencies.context.requirePromptVM().workspaceFileContextStore
         }
-        guard let workspace = routedWorkspace else {
-            throw MCPError.invalidParams("No active workspace in this window. Use manage_workspaces action='list' to see available workspaces, then action='switch' to load one.")
-        }
-        let workspaceDirectory = workspaceManager.workspaceDirectory(for: workspace)
         let store = GitDiffSnapshotStore()
         let vcsService = VCSService.shared
 
-        // Generic callers retain first-root compatibility. Exact Agent Context Builder Discover
-        // runs instead use the immutable selected-repository target carried by their tab snapshot.
-        let metadata: MCPServerViewModel.RequestMetadata = if let appContext {
+        // Generic callers use the shared default repository election. Exact Agent Context Builder
+        // Discover runs instead use the immutable selected-repository target carried by their tab snapshot.
+        let metadata: MCPRequestMetadata? = if let appContext {
             appContext.metadata
-        } else {
+        } else if let dependencies {
             await dependencies.context.captureRequestMetadata()
-        }
+        } else { nil }
         let hasExplicitPathspecs = !(args["path"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
             || (args["paths"]?.arrayValue?.contains { !($0.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) } ?? false)
-        let preLookupSelectedPublicationContext: MCPServerViewModel.ResolvedTabContextSnapshot? = if op == .diff,
-                                                                                                     args["artifacts"]?.boolValue == true,
-                                                                                                     !hasExplicitPathspecs,
-                                                                                                     (args["scope"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "all") == "selected"
+        let preLookupSelectedPublicationContext: MCPResolvedTabContextSnapshot? = if let dependencies, let metadata, op == .diff,
+                                                                                     args["artifacts"]?.boolValue == true,
+                                                                                     !hasExplicitPathspecs,
+                                                                                     (args["scope"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "all") == "selected"
         {
             try appContext?.resolvedTabContext ?? dependencies.context.resolveTabContextSnapshot(
                 metadata,
@@ -495,12 +584,21 @@ final class MCPGitToolProvider {
         } else {
             nil
         }
-        let lookupContext: WorkspaceLookupContext = if let appContext {
-            appContext.lookupContext
-        } else {
-            await dependencies.selection.resolveFileToolLookupContext(metadata)
+        let lookupContext: WorkspaceLookupContext
+        if let host { lookupContext = host.lookup }
+        else if let appContext { lookupContext = appContext.lookupContext }
+        else if let dependencies, let metadata { lookupContext = await dependencies.selection.resolveFileToolLookupContext(metadata) }
+        else { throw MCPFileToolAuthorityFailure.unavailable }
+        // Election authority is captured with the lookup it must agree with, before discovery awaits: a
+        // domain read reuses its resolved tab, and the legacy route captures after its lookup, whose
+        // resolution may hydrate the session's bindings.
+        let electionBindingSource = host?.bindingSource ?? metadata.flatMap { metadata in
+            WorkspaceDefaultGitRepositoryElection.Snapshot.bindingSource(
+                routed: appContext?.resolvedTabContext ?? (try? dependencies?.context.resolveTabContextSnapshot(metadata, MCPWindowToolName.git)),
+                runPurpose: metadata.runPurpose
+            )
         }
-        let visibleRoots = await dependencies.context.promptVM.workspaceFileContextStore.rootRefs(scope: lookupContext.rootScope)
+        let visibleRoots = await files.rootRefs(scope: lookupContext.rootScope)
         let requestContext = MCPGitRequestContext(rootRefs: visibleRoots, vcsService: vcsService)
         let allRepos = await requestContext.allRepos()
         let explicitTokens = parseExplicitRepoRoots(from: args).map { tokens in
@@ -512,7 +610,9 @@ final class MCPGitToolProvider {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let hasExplicitSelector = explicitTokens != nil || !(explicitRepoKey?.isEmpty ?? true)
         let requestsArtifactPublication = args["artifacts"]?.boolValue == true
-        let frozenResolution = try await dependencies.context.resolveImplicitContextBuilderGitTarget(metadata)
+        let frozenResolution = if let dependencies, let metadata {
+            try await dependencies.context.resolveImplicitContextBuilderGitTarget(metadata)
+        } else { host?.reviewTarget }
         let contextBuilderPolicy = MCPContextBuilderGitReviewPolicy()
         let contextBuilderOperation: MCPContextBuilderGitReviewOperation = switch op {
         case .status: .status
@@ -529,7 +629,7 @@ final class MCPGitToolProvider {
                 requestsArtifactPublication: requestsArtifactPublication,
                 operation: contextBuilderOperation,
                 allRepositories: allRepos,
-                store: dependencies.context.promptVM.workspaceFileContextStore
+                store: files
             )
         } catch let error as MCPContextBuilderGitReviewPolicyError {
             throw MCPError.invalidParams(error.localizedDescription)
@@ -545,20 +645,61 @@ final class MCPGitToolProvider {
             }
             repos = [match]
         } else {
-            guard let ambientDefaultRepo = allRepos.first else {
-                throw MCPError.invalidParams("No VCS repository found in loaded roots.")
-            }
-            let defaultRepo = contextBuilderAdmission.preferredDefaultRepository ?? ambientDefaultRepo
             let resolver = GitRepoTargetResolver()
             do {
-                repos = try await resolver.resolveRepoRoots(
-                    explicitRootTokens: explicitTokens,
-                    allRepos: allRepos,
-                    visibleRoots: visibleRoots,
-                    defaultRepo: defaultRepo
-                )
+                do {
+                    // Identifying tokens resolve without a default; only omission or a relative token elects.
+                    repos = try await resolver.resolveRepoRoots(
+                        explicitRootTokens: explicitTokens,
+                        allRepos: allRepos,
+                        visibleRoots: visibleRoots,
+                        defaultRepo: nil
+                    )
+                } catch is GitRepoTargetResolver.DefaultRepositoryRequired {
+                    let defaultRepo = try await defaultRepository(
+                        admission: contextBuilderAdmission,
+                        election: WorkspaceDefaultGitRepositoryElection.Snapshot(
+                            workspaceID: workspaceID,
+                            declaredRepoPaths: declaredRepoPaths,
+                            bindingSource: electionBindingSource,
+                            lookupContext: lookupContext,
+                            lookupRoots: visibleRoots
+                        ),
+                        vcsService: vcsService,
+                        isCurrent: { snapshot in
+                            // A domain read keeps its captured tab as the request's authority; the legacy
+                            // route re-reads routing so a changed binding set supersedes the selection.
+                            if host != nil { return true } // Exact authority is rechecked before repository use.
+                            return snapshot.isCurrent(
+                                declaredRepoPaths: workspaceManager?.workspaces.first { $0.id == workspaceID }?.repoPaths,
+                                bindingSource: appContext == nil && metadata != nil
+                                    ? metadata.flatMap { metadata in
+                                        WorkspaceDefaultGitRepositoryElection.Snapshot.bindingSource(
+                                            routed: try? dependencies?.context.resolveTabContextSnapshot(metadata, MCPWindowToolName.git),
+                                            runPurpose: metadata.runPurpose
+                                        )
+                                    }
+                                    : electionBindingSource
+                            )
+                        }
+                    )
+                    repos = try await resolver.resolveRepoRoots(
+                        explicitRootTokens: explicitTokens,
+                        allRepos: allRepos,
+                        visibleRoots: visibleRoots,
+                        defaultRepo: defaultRepo
+                    )
+                }
             } catch let error as GitRepoTargetResolverError {
                 throw MCPError.invalidParams(error.message)
+            }
+        }
+
+        // Explicit external worktree selectors retain the resolver's identity-based grant.
+        // Regardless of selector, reject unrelated metadata before executing any Git read.
+        for repo in repos {
+            guard await vcsService.resolveRepoForRead(at: repo.rootURL, authorizedRoots: visibleRoots.map { URL(fileURLWithPath: $0.standardizedFullPath) } + [repo.rootURL]) != nil else {
+                throw MCPError.invalidParams("Repository metadata is not authorized for this Git read.")
             }
         }
 
@@ -571,7 +712,11 @@ final class MCPGitToolProvider {
             } catch let error as MCPContextBuilderGitReviewPolicyError {
                 throw MCPError.invalidParams(error.localizedDescription)
             }
-            try await dependencies.context.validateContextBuilderGitArtifactSelection(metadata, publicationFence.target)
+            if let host {
+                try await host.validateArtifactSelection(publicationFence.target)
+            } else if let dependencies, let metadata {
+                try await dependencies.context.validateContextBuilderGitArtifactSelection(metadata, publicationFence.target)
+            } else { throw MCPFileToolAuthorityFailure.unavailable }
         }
 
         // Tool-level admission is keyed by every repository touched by this request. WI-9's
@@ -597,6 +742,7 @@ final class MCPGitToolProvider {
             throw error
         }
         defer { MCPGitToolAdmissionController.shared.release(gitAdmissionLease) }
+        try await host?.requireCurrent()
 
         // For now, use primary repo for single-repo operations
         // Multi-root execution will be implemented for operations that benefit from it (status, diff)
@@ -657,7 +803,10 @@ final class MCPGitToolProvider {
             var warningParts: [String: [String]] = [:]
             let root: WorkspaceRootRef
             do {
-                root = try await dependencies.context.ensureGitDataRootLoaded(workspace, workspaceManager)
+                if let host { root = try await host.ensureGitDataRoot() }
+                else if let dependencies, let workspace, let workspaceManager {
+                    root = try await dependencies.context.ensureGitDataRootLoaded(workspace, workspaceManager)
+                } else { throw MCPFileToolAuthorityFailure.unavailable }
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -683,7 +832,7 @@ final class MCPGitToolProvider {
                         publishedOutcomes,
                         publishedArtifactSetCount: publishedSets.count,
                         fence: publicationFence,
-                        store: dependencies.context.promptVM.workspaceFileContextStore
+                        store: files
                     )
                 } catch let error as MCPContextBuilderGitReviewPolicyError {
                     stagedAdvertisementsByInvocation[advertisementInvocationID] = MCPGitStagedAdvertisement(
@@ -695,7 +844,8 @@ final class MCPGitToolProvider {
             }
 
             try Task.checkCancellation()
-            let ingress = await dependencies.context.promptVM.workspaceFileContextStore.ingressPublishedGitArtifacts(
+            try await host?.requireCurrent()
+            let ingress = await files.ingressPublishedGitArtifacts(
                 WorkspacePublishedGitArtifactIngressRequest(
                     root: root,
                     artifacts: publishedSets.flatMap(\.orderedArtifacts)
@@ -734,7 +884,12 @@ final class MCPGitToolProvider {
                         effectClass: .gitArtifacts,
                         fingerprint: "git_primary_artifact_auto_selection"
                     ) { [weak self] in
-                        guard let self else { throw CancellationError() }
+                        if let host {
+                            let commit = try await host.commitArtifacts(candidatesToCommit)
+                            await resultBox.store(aliases: commit.aliases, selectionRevision: commit.selectionRevision)
+                            return
+                        }
+                        guard let dependencies = self?.dependencies else { throw CancellationError() }
                         let commit = try await dependencies.context.commitPrimaryGitDiffArtifactsToCurrentTab(
                             MCPWindowToolName.git,
                             candidatesToCommit,
@@ -758,7 +913,7 @@ final class MCPGitToolProvider {
                             "Git artifact readiness: cataloged primary artifacts could not be committed to the canonical tab selection (\(error.localizedDescription)); autoSelected was omitted."
                         )
                     }
-                    dependencies.context.logDebug("Auto-select Git artifacts skipped: \(error.localizedDescription)")
+                    dependencies?.context.logDebug("Auto-select Git artifacts skipped: \(error.localizedDescription)")
                 }
             }
 
@@ -909,6 +1064,7 @@ final class MCPGitToolProvider {
             }
 
             let spec = GitDiffCompareSpec.parse(rawInput)
+            try spec.validateRevisionArgument()
             let resolved = spec.displayString
             let input = (resolved == rawInput) ? nil : rawInput
             return (spec, resolved, input)
@@ -1004,6 +1160,7 @@ final class MCPGitToolProvider {
             guard let ref = args["ref"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !ref.isEmpty else {
                 throw MCPError.invalidParams("ref is required for op: show")
             }
+            try GitRevisionArgument.validate(ref)
             let rawShowDetail = args["detail"]?.stringValue?.lowercased() ?? "summary"
             // For show, "patches" behaves the same as "full" (single commit, no truncation needed)
             let detail = rawShowDetail == "patches" ? "full" : rawShowDetail
@@ -1011,7 +1168,7 @@ final class MCPGitToolProvider {
             let commitInfo = try await showBackend.commitInfo(ref: ref, at: repoURL)
 
             // Get diff for this commit
-            let revspec = "\(ref)^!"
+            let revspec = "\(commitInfo.id)^!"
             let contextLines = args["context_lines"]?.intValue ?? 3
             let detectRenames = args["detect_renames"]?.boolValue ?? false
             let changedFiles = try await showBackend.getChangedFilesStats(
@@ -1148,7 +1305,13 @@ final class MCPGitToolProvider {
                 // back to the tab remains logical.
                 let usesSelectedScope = scope == .selected && pathspecs == nil
                 let allSelectedAbsolutePaths: [String]
-                if usesSelectedScope {
+                if usesSelectedScope, let host {
+                    allSelectedAbsolutePaths = Self.selectedGitDiffPathsForPublication(
+                        logicalSelection: host.selection,
+                        physicalSelection: lookupContext.physicalizeSelection(host.selection),
+                        worktreeBindings: host.bindingSource.worktreeBindings
+                    )
+                } else if usesSelectedScope, let dependencies, let metadata {
                     let resolvedContext = try preLookupSelectedPublicationContext
                         ?? appContext?.resolvedTabContext
                         ?? dependencies.context.resolveTabContextSnapshot(
@@ -1181,7 +1344,7 @@ final class MCPGitToolProvider {
 
                 // Multi-root artifact diff
                 if isMultiRepo {
-                    let tabID = dependencies.context.boundTabID(connectionID)
+                    let tabID = host?.tabID ?? dependencies?.context.boundTabID(connectionID)
 
                     // Group selection paths by repo
                     let pathsByRepo = usesSelectedScope ? groupAbsolutePathsByRepo(paths: allSelectedAbsolutePaths, repos: repos) : [:]
@@ -1229,6 +1392,7 @@ final class MCPGitToolProvider {
                                 )
                             }
 
+                            try await host?.requireCurrent()
                             let manifest = try await publisher.publish(
                                 workspaceDirectory: workspaceDirectory,
                                 repo: repo,
@@ -1242,7 +1406,8 @@ final class MCPGitToolProvider {
                                 contextLines: contextLines,
                                 detectRenames: detectRenames,
                                 snapshotIDOverride: snapshotIDOverride,
-                                tabID: tabID
+                                tabID: tabID,
+                                beforeWrite: host?.requireCurrent
                             )
                             let snapshotID = manifest.snapshotID
                             let snapshotDirURL = store.snapshotDir(
@@ -1340,7 +1505,8 @@ final class MCPGitToolProvider {
                 let normalizedResult = await requestContext.normalizeCompareSpec(compare.spec, at: repoURL)
                 let artifactDiffWarning = normalizedResult.warning
 
-                let tabID = dependencies.context.boundTabID(connectionID)
+                let tabID = host?.tabID ?? dependencies?.context.boundTabID(connectionID)
+                try await host?.requireCurrent()
                 let manifest = try await publisher.publish(
                     workspaceDirectory: workspaceDirectory,
                     repo: primaryRepo,
@@ -1354,7 +1520,8 @@ final class MCPGitToolProvider {
                     contextLines: contextLines,
                     detectRenames: detectRenames,
                     snapshotIDOverride: snapshotIDOverride,
-                    tabID: tabID
+                    tabID: tabID,
+                    beforeWrite: host?.requireCurrent
                 )
 
                 let snapshotID = manifest.snapshotID

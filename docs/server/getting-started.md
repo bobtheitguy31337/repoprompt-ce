@@ -4,6 +4,12 @@ RepoPrompt Server is the Linux product: SQLite-backed Agent Mode, the operator p
 
 ## Build and test without AppKit
 
+For a native build on Ubuntu 24.04, install the development packages used by the server image.
+
+```bash
+sudo apt-get install libvips-dev libsqlite3-dev libicu-dev
+```
+
 ```bash
 make dev-server-build
 make dev-server-test

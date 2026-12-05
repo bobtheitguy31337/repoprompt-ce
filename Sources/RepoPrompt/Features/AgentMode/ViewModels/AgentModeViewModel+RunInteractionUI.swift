@@ -14,6 +14,7 @@ extension AgentModeViewModel {
             pendingAskUser: pendingAskUser(for: tabID),
             pendingUserInputRequest: pendingUserInputRequest(for: tabID),
             pendingApproval: pendingApproval(for: tabID),
+            pendingCodexHookReview: pendingCodexHookReview(for: tabID),
             pendingPermissionsRequest: pendingPermissionsRequest(for: tabID),
             pendingMCPElicitationRequest: pendingMCPElicitationRequest(for: tabID),
             pendingApplyEditsReview: pendingApplyEditsReview(for: tabID),
@@ -28,6 +29,12 @@ extension AgentModeViewModel {
             selectedModelRaw: selectedModelRaw,
             selectedReasoningEffortRaw: selectedReasoningEffortRaw
         )
+    }
+
+    /// Whether activating `tabID` should focus its pending question instead of the composer.
+    func hasPendingQuestionForFocus(tabID: UUID) -> Bool {
+        let snapshot = makeRunInteractionUISnapshot()
+        return snapshot.currentTabID == tabID && snapshot.pendingQuestionFocusKey != nil
     }
 
     func syncRunInteractionUIState() {

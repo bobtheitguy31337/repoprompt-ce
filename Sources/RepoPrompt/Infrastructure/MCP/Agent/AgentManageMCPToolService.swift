@@ -1,12 +1,21 @@
 import Foundation
 import MCP
 import RepoPromptServiceProtocol
+import RepoPromptACPProviders
+import RepoPromptAIContracts
+import RepoPromptDomainRuntime
+import RepoPromptInstrumentation
+import RepoPromptSettingsCore
 
 @MainActor
 struct AgentManageMCPToolService {
-    typealias RequestMetadata = MCPServerViewModel.RequestMetadata
+    typealias RequestMetadata = MCPRequestMetadata
 
     static let maxCleanupSessionIDs = 256
+
+    #if DEBUG
+        @TaskLocal static var beforeArchiveHeaderReadForTesting: (@MainActor @Sendable (UUID) async throws -> Void)?
+    #endif
 
     struct CleanupDependencies {
         let loadPersistedMetadata: @MainActor (_ sessionID: UUID, _ workspace: WorkspaceModel) async throws -> AgentSessionMeta?
@@ -55,29 +64,43 @@ struct AgentManageMCPToolService {
     }
 
     let toolName: String
-    let captureRequestMetadata: () async -> RequestMetadata
+    let perfRecorder: any AgentModePerfRecording
+    let captureRequestMetadata: () async -> MCPRequestMetadata
     let requireTargetWindow: () throws -> WindowState
-    let resolveSpawnSourceTabID: (_ metadata: RequestMetadata) async -> UUID?
-    let resolveSpawnParentSessionID: (_ metadata: RequestMetadata, _ targetWindow: WindowState) async -> UUID?
-    let bindCurrentRequestToTab: (_ tabID: UUID, _ metadata: RequestMetadata) async throws -> Void
+    let resolveSpawnSourceTabID: (_ metadata: MCPRequestMetadata) async -> UUID?
+    let resolveSpawnParentSessionID: (_ metadata: MCPRequestMetadata, _ targetWindow: WindowState) async -> UUID?
+    let bindCurrentRequestToTab: (_ tabID: UUID, _ metadata: MCPRequestMetadata) async throws -> Void
     let restrictDiscoveryToRoleLabels: @MainActor (_ workspaceID: UUID?) -> Bool
     let cleanupDependencies: CleanupDependencies
     let loadAuthoritySnapshot: @Sendable (UUID) async throws -> AuthoritySessionSnapshot?
+    /// One-shot demand-scoped OpenCode observation source for explicit model-parameter
+    /// resolution. Defaults to the live polling service; tests inject a scripted provider via the
+    /// initializer to capture the resolved workspace directly (no live ACP process, no mutable
+    /// global).
+    let openCodeOneShotObservationProvider: AgentMCPModelParameterSupport.OneShotObservationProvider
+    #if DEBUG
+        var test_resumeSetupBoundary: (@MainActor (_ afterActivation: Bool) async -> Void)?
+        var testAfterTargetResolution: ((AgentModeViewModel.MCPSessionTarget) async -> Void)?
+        var testAfterListMetadata: (@MainActor () async -> Void)?
+    #endif
 
     init(
         toolName: String,
-        captureRequestMetadata: @escaping () async -> RequestMetadata,
+        perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder(),
+        captureRequestMetadata: @escaping () async -> MCPRequestMetadata,
         requireTargetWindow: @escaping () throws -> WindowState,
-        resolveSpawnSourceTabID: @escaping (_ metadata: RequestMetadata) async -> UUID?,
-        resolveSpawnParentSessionID: @escaping (_ metadata: RequestMetadata, _ targetWindow: WindowState) async -> UUID?,
-        bindCurrentRequestToTab: @escaping (_ tabID: UUID, _ metadata: RequestMetadata) async throws -> Void,
+        resolveSpawnSourceTabID: @escaping (_ metadata: MCPRequestMetadata) async -> UUID?,
+        resolveSpawnParentSessionID: @escaping (_ metadata: MCPRequestMetadata, _ targetWindow: WindowState) async -> UUID?,
+        bindCurrentRequestToTab: @escaping (_ tabID: UUID, _ metadata: MCPRequestMetadata) async throws -> Void,
         restrictDiscoveryToRoleLabels: @escaping @MainActor (_ workspaceID: UUID?) -> Bool = { workspaceID in
             GlobalSettingsStore.shared.effectiveAgentModelsProfile(workspaceID: workspaceID).restrictMCPAgentDiscoveryToRoleLabels
         },
         cleanupDependencies: CleanupDependencies = .live,
-        loadAuthoritySnapshot: @escaping @Sendable (UUID) async throws -> AuthoritySessionSnapshot? = { _ in nil }
+        loadAuthoritySnapshot: @escaping @Sendable (UUID) async throws -> AuthoritySessionSnapshot? = { _ in nil },
+        openCodeOneShotObservationProvider: @escaping AgentMCPModelParameterSupport.OneShotObservationProvider = AgentMCPModelParameterSupport.liveOneShotObservationProvider
     ) {
         self.toolName = toolName
+        self.perfRecorder = perfRecorder
         self.captureRequestMetadata = captureRequestMetadata
         self.requireTargetWindow = requireTargetWindow
         self.resolveSpawnSourceTabID = resolveSpawnSourceTabID
@@ -86,10 +109,12 @@ struct AgentManageMCPToolService {
         self.restrictDiscoveryToRoleLabels = restrictDiscoveryToRoleLabels
         self.cleanupDependencies = cleanupDependencies
         self.loadAuthoritySnapshot = loadAuthoritySnapshot
+        self.openCodeOneShotObservationProvider = openCodeOneShotObservationProvider
     }
 
-    private struct HandoffSessionInfo {
+    struct HandoffSessionInfo {
         let sessionID: UUID
+        let parentSessionID: UUID?
         let name: String
         let transcript: AgentTranscript
         let sourceTabID: UUID?
@@ -99,7 +124,7 @@ struct AgentManageMCPToolService {
         let isLive: Bool
     }
 
-    private struct CleanupSessionCandidate {
+    struct CleanupSessionCandidate {
         let sessionID: UUID
         let name: String
         let tabID: UUID?
@@ -107,6 +132,54 @@ struct AgentManageMCPToolService {
         let isMCPOriginated: Bool
         let runStateRaw: String?
         let isEffectivelyActive: Bool
+    }
+
+    /// Common execution-time gate for every target-bearing `agent_manage` operation.
+    ///
+    /// Non-Agent administrative callers retain their existing explicitly routed authority; an
+    /// Agent-origin caller may only reach a session it directly spawned. An oversight grant is never a
+    /// valid basis here.
+    func operationCaller(
+        metadata: MCPRequestMetadata,
+        targetWindow: WindowState
+    ) async -> DomainAgentSessionCallerIdentity {
+        await AgentSessionTargetOperationGuard.resolveCaller(
+            metadata: metadata,
+            targetWindow: targetWindow,
+            resolveSpawnParentSessionID: resolveSpawnParentSessionID
+        )
+    }
+
+    /// Authorizes one caller-supplied session reference **before** any target-side work happens.
+    ///
+    /// Resolution here is deliberately minimal. `agent_manage` references are canonical UUIDs, so the
+    /// canonical session ID is simply the parsed reference, and provenance comes from already-loaded
+    /// live state, the workspace session index, or the persisted *metadata* record. None of those
+    /// hydrates a session or reads a transcript, so a caller that is about to be denied never causes
+    /// the target to load and never sees a target-specific error.
+    ///
+    /// A non-UUID reference is denied with the identical wording, keeping malformed, nonexistent, and
+    /// unauthorized references indistinguishable.
+    func authorizeSessionReference(
+        operation: DomainAgentSessionTargetOperation,
+        reference: String,
+        metadata: MCPRequestMetadata,
+        targetWindow: WindowState,
+        agentModeVM: AgentModeViewModel,
+        workspace: WorkspaceModel
+    ) async throws {
+        let trimmed = reference.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let sessionID = UUID(uuidString: trimmed) else {
+            throw AgentSessionTargetOperationGuard.denialError(reference: reference)
+        }
+        try await AgentSessionTargetOperationGuard.require(
+            operation: operation,
+            caller: operationCaller(metadata: metadata, targetWindow: targetWindow),
+            sessionID: sessionID,
+            reference: reference,
+            agentModeVM: agentModeVM,
+            workspace: workspace
+        )
     }
 
     func execute(args: [String: Value]) async throws -> Value {
@@ -125,24 +198,418 @@ struct AgentManageMCPToolService {
         case "resume_session":
             return try await executeResumeSession(args: args)
         case "list_workflows":
-            return try await executeListWorkflows()
+            return Self.listWorkflows(AgentWorkflowStore.shared.allWorkflows, disabledToolNames: ToolAvailabilityStore.shared.effectiveDisabledTools)
         case "stop_session":
             return try await executeStopSession(args: args)
         case "cleanup_sessions":
             return try await executeCleanupSessions(args: args)
+        case "cleanup_subagents":
+            return try await executeCleanupSubagents(args: args, dispatchedAt: ContinuousClock().now)
+        case "list_pinned_sessions":
+            return try await executeListPinnedSessions()
+        case "set_session_pin":
+            return try await executeSetSessionPin(args: args)
+        case "reorder_pinned_sessions":
+            return try await executeReorderPinnedSessions(args: args)
         default:
-            throw MCPError.invalidParams("Unsupported agent_manage op '\(op)'. Use list_agents, list_sessions, get_log, extract_handoff, create_session, resume_session, stop_session, cleanup_sessions, or list_workflows.")
+            throw MCPError.invalidParams("Unsupported agent_manage op '\(op)'. Use list_agents, list_sessions, get_log, extract_handoff, create_session, resume_session, stop_session, cleanup_sessions, list_pinned_sessions, set_session_pin, reorder_pinned_sessions, or list_workflows.")
         }
     }
 
-    private func executeListAgents(args: [String: Value]) async throws -> Value {
+    struct OwnedSubagentCarrier: Equatable {
+        let windowID: Int
+        let tabID: UUID
+        let stashID: UUID?
+        let lifecycle: AgentSessionLifecycleAuthority.Identity?
+    }
+
+    static func cleanupRunIsActive(sessionID: UUID) async -> Bool {
+        guard let registration = await AgentRunSessionStore.currentRegistration(for: sessionID) else { return false }
+        guard let snapshot = await AgentRunSessionStore.snapshot(for: registration) else { return true }
+        return !snapshot.status.isTerminal || snapshot.interaction != nil
+    }
+
+    static func writerBlocksCleanup(_ writer: AgentSessionRuntimeStore.Writer?) -> Bool {
+        guard let writer else { return false }
+        // A dedicated host still owns its control and workspace resources after its run ends.
+        // The window cleanup path cannot settle that owner; wait for its normal drain or handoff.
+        return writer.session.blocksOwnedSubagentCleanup
+            || writer.session.selfCompactState.blocksOverseerDelivery
+            || writer.scope.linkExecution?.hasPendingSelfCompactEffects(for: writer.session) == true
+            || writer.scope.executableHost?.workspaceActivation?.retainedCarrierSessionID == writer.identity.sessionID
+    }
+
+    static func cleanupTabHasActiveWork(_ carrier: OwnedSubagentCarrier?, windows: [WindowState]) -> Bool {
+        guard let carrier, let window = windows.first(where: { $0.windowID == carrier.windowID }) else { return false }
+        return window.contextBuilderAgentViewModel.hasActiveWork(forTabID: carrier.tabID)
+            || window.oracleViewModel.hasActiveWork(forTabID: carrier.tabID)
+    }
+
+    static func cleanupLocallyActive(
+        _ id: UUID, workspaceID: UUID, carrier: OwnedSubagentCarrier?, windows: [WindowState]
+    ) -> Bool {
+        !OracleBackgroundInvocationRegistry.shared.isIdleForDeletion(id)
+            || writerBlocksCleanup(try? cleanupWriter(id, workspaceID: workspaceID))
+            || cleanupTabHasActiveWork(carrier, windows: windows)
+    }
+
+    static func cleanupWriter(
+        _ id: UUID, workspaceID: UUID
+    ) throws -> AgentSessionRuntimeStore.Writer? {
+        let store = AgentSessionRuntimeStore.shared
+        guard !store.hasRetiringWriter(sessionID: id) else { throw AgentSessionDestructiveCommitRefused() }
+        switch store.resolveWriter(workspaceID: workspaceID, sessionID: id) {
+        case let .unique(writer): return writer
+        case .unavailable(.absent): return nil
+        case .conflicting, .unavailable: throw AgentSessionDestructiveCommitRefused()
+        }
+    }
+
+    static func cleanupCarrier(
+        _ id: UUID, in census: AgentSessionCarrierResolver.Snapshot, workspaceID: UUID
+    ) throws -> OwnedSubagentCarrier? {
+        guard !census.ambiguousSessionIDs.contains(id), !census.replicatedSessionIDs.contains(id),
+              !census.placementConflictSessionIDs.contains(id),
+              census.affectedWorkspaceIDs(for: id).allSatisfy({ $0 == workspaceID })
+        else { throw AgentSessionDestructiveCommitRefused() }
+        guard let location = census.uniqueLocations[id] else { return nil }
+        guard location.workspaceID == workspaceID, location.tab.activeAgentSessionID == id else {
+            throw AgentSessionDestructiveCommitRefused()
+        }
+        return OwnedSubagentCarrier(
+            windowID: location.window.windowID, tabID: location.tab.id, stashID: location.stashedTabID,
+            lifecycle: location.window.agentModeViewModel.agentSessionLifecycleIdentity(tabID: location.tab.id, expectedSessionID: id)
+        )
+    }
+
+    func executeCleanupSubagents(args: [String: Value], dispatchedAt: ContinuousClock.Instant) async throws -> Value {
+        guard Set(args.keys).isSubset(of: ["op", "action", "limit"]),
+              let action = args["action"]?.stringValue, action == "delete" || action == "archive",
+              args["limit"] == nil || args["limit"]?.intValue != nil,
+              (1 ... Self.maxCleanupSessionIDs).contains(args["limit"]?.intValue ?? 100)
+        else { throw MCPError.invalidParams("cleanup_subagents requires action delete or archive and accepts only limit 1–256.") }
+        let limit = args["limit"]?.intValue ?? 100
+        let clock = ContinuousClock()
+        let deadline = dispatchedAt.advanced(by: .seconds(20))
+        let metadata = await captureRequestMetadata()
+        let window = try requireTargetWindow()
+        guard case let .agentSession(ownerID) = await operationCaller(metadata: metadata, targetWindow: window),
+              let sourceTabID = await resolveSpawnSourceTabID(metadata),
+              let workspace = window.workspaceManager.activeWorkspace, !window.isClosing,
+              let endpoint = window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: sourceTabID),
+              endpoint.sessionID == ownerID, endpoint.workspaceID == workspace.id
+        else { throw MCPError.invalidParams("cleanup_subagents requires an active routed Agent Mode session.") }
+        let workspaceID = workspace.id
+        let data = AgentSessionDataService.shared
+        let ids = try await data.ownedSubagentCensus(ownerID: ownerID, workspace: workspace, checkBudget: {
+            try Task.checkCancellation()
+            guard clock.now < deadline else { throw MCPError.internalError("cleanup_subagents census did not complete before the deadline.") }
+        })
+        let visibleWindows = WindowStatesManager.shared.allWindows.filter { !$0.isClosing }
+        let census = AgentSessionCarrierResolver.capture(windows: visibleWindows, sessionIDs: Set(ids))
+        var carriers: [UUID: OwnedSubagentCarrier] = [:]
+        var writers: [UUID: AgentSessionRuntimeStore.WriterIdentity] = [:]
+        var actionable: [UUID] = []
+        var refused = Set<UUID>()
+        var active = 0
+        var stashed = 0
+        var noTab = 0
+        for id in ids {
+            try Task.checkCancellation()
+            guard clock.now < deadline else {
+                throw MCPError.internalError("cleanup_subagents census did not complete before the deadline.")
+            }
+            let registered = await Self.cleanupRunIsActive(sessionID: id)
+            try Task.checkCancellation()
+            if registered || !OracleBackgroundInvocationRegistry.shared.isIdleForDeletion(id) {
+                active += 1
+                continue
+            }
+            do {
+                let writer = try Self.cleanupWriter(id, workspaceID: workspaceID)
+                if Self.writerBlocksCleanup(writer) {
+                    active += 1
+                    continue
+                }
+                let carrier = try Self.cleanupCarrier(id, in: census, workspaceID: workspaceID)
+                if Self.cleanupTabHasActiveWork(carrier, windows: visibleWindows) {
+                    active += 1
+                    continue
+                }
+                carriers[id] = carrier
+                writers[id] = writer?.identity
+                if action == "archive", carrier == nil { noTab += 1 }
+                else if action == "archive", carrier?.stashID != nil { stashed += 1 }
+                else { actionable.append(id) }
+            } catch {
+                refused.insert(id)
+                actionable.append(id)
+            }
+        }
+        let frozenCarriers = carriers
+        let frozenWriters = writers
+        let callerBindingIsCurrent: @MainActor @Sendable () -> Bool = {
+            !window.isClosing && window.workspaceManager.activeWorkspaceID == workspaceID
+                && window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: sourceTabID) == endpoint
+        }
+        let authority: @MainActor @Sendable () async -> Bool = {
+            guard !Task.isCancelled, clock.now < deadline,
+                  callerBindingIsCurrent(),
+                  await resolveSpawnSourceTabID(metadata) == sourceTabID,
+                  case let .agentSession(current) = await operationCaller(metadata: metadata, targetWindow: window), current == ownerID
+            else { return false }
+            return callerBindingIsCurrent() && clock.now < deadline
+        }
+        let liveProof: @MainActor @Sendable (Set<UUID>) -> Bool = { targets in
+            let windows = WindowStatesManager.shared.allWindows.filter { !$0.isClosing }
+            let current = AgentSessionCarrierResolver.capture(windows: windows, sessionIDs: targets)
+            for id in targets {
+                do {
+                    let writer = try Self.cleanupWriter(id, workspaceID: workspaceID)
+                    guard writer?.identity == frozenWriters[id], !Self.writerBlocksCleanup(writer),
+                          try Self.cleanupCarrier(id, in: current, workspaceID: workspaceID) == frozenCarriers[id]
+                    else { return false }
+                } catch { return false }
+            }
+            return true
+        }
+        let proposed = Array(actionable.prefix(limit))
+        let eligible = Array(proposed.prefix { !refused.contains($0) })
+        var failed = Set<UUID>()
+        var deleted = 0
+        var archived = 0
+        var attempted = 0
+        var stoppedEarly = clock.now >= deadline || Task.isCancelled
+        if !stoppedEarly, action == "delete" {
+            // Keep the admitted physical owners even if unlink's commit observer closes one.
+            let runtimeOwners = WindowStatesManager.shared.allWindows
+            let physicalOwners = Set(visibleWindows.map(ObjectIdentifier.init))
+            let workspaceFileURL = workspace.isEphemeral ? nil : window.workspaceManager.workspaceFileURL(for: workspace)
+            let result = try await data.deleteOwnedSubagents(
+                eligible, ownerID: ownerID, workspace: workspace, deadline: deadline,
+                commitIsCurrent: { id in
+                    if Self.cleanupLocallyActive(id, workspaceID: workspaceID, carrier: frozenCarriers[id], windows: visibleWindows) {
+                        throw AgentSessionDataService.OwnedSubagentBecameActive()
+                    }
+                    return callerBindingIsCurrent() && liveProof([id])
+                },
+                canUnlink: { id in
+                    if await Self.cleanupRunIsActive(sessionID: id) { throw AgentSessionDataService.OwnedSubagentBecameActive() }
+                    return await authority()
+                }
+            )
+            let committed = Set(result.deleted)
+            deleted = committed.count
+            active += result.skippedActive
+            attempted = deleted + result.skippedActive
+            if let id = result.failedSessionID { failed.insert(id)
+                attempted += 1
+            }
+            stoppedEarly = result.stoppedEarly
+            if result.indexWriteFailed { failed.formUnion(committed) }
+            if !committed.isEmpty {
+                let expectedTabIDs = frozenCarriers.mapValues(\.tabID)
+                let connectionID = metadata.connectionID
+                let deletedIDs = result.deleted
+                // An unlink is irreversible. Finish its settlement independently of request
+                // cancellation and recover the exact carrier in the canonical journal if needed.
+                let unsettled = await Task { @MainActor in
+                    var referenceFailures = committed
+                    var runtimeFailures = Set<UUID>()
+                    let requiredByWindow = Dictionary(grouping: committed) {
+                        frozenCarriers[$0]?.windowID ?? window.windowID
+                    }.mapValues(Set.init)
+                    var seen = Set<ObjectIdentifier>()
+                    for owner in runtimeOwners where seen.insert(ObjectIdentifier(owner.agentModeViewModel)).inserted {
+                        let required = requiredByWindow[owner.windowID] ?? []
+                        let verifyWorkspace = physicalOwners.contains(ObjectIdentifier(owner)) && !owner.isClosing
+                        let unsettled = await owner.agentModeViewModel.finalizeOwnedSubagentDeletions(
+                            committed, workspaceID: workspaceID, workspaceReferenceIDs: verifyWorkspace ? required : [],
+                            expectedTabIDs: expectedTabIDs
+                        )
+                        runtimeFailures.formUnion(unsettled.runtime)
+                        if verifyWorkspace, !owner.isClosing, WindowStatesManager.shared.allWindows.contains(where: { $0 === owner }) {
+                            referenceFailures.subtract(required.subtracting(unsettled.references))
+                        }
+                    }
+                    if let workspaceFileURL, !referenceFailures.isEmpty {
+                        referenceFailures = await window.workspaceManager.settleDeletedAgentSessionReferencesInCanonicalWorkspace(
+                            referenceFailures, expectedTabIDs: expectedTabIDs, workspaceID: workspaceID,
+                            fileURL: workspaceFileURL, connectionID: connectionID
+                        )
+                    }
+                    // Registration is process-owned; the view models own local bindings.
+                    for id in deletedIDs {
+                        if let registration = await AgentRunSessionStore.currentRegistration(for: id) {
+                            await AgentRunSessionStore.cleanup(registration: registration)
+                        }
+                    }
+                    return runtimeFailures.union(referenceFailures)
+                }.value
+                failed.formUnion(unsettled)
+            }
+        } else if !stoppedEarly {
+            var verified: [UUID] = []
+            var deferredHeaderFailure: UUID?
+            for id in eligible {
+                guard clock.now < deadline, !Task.isCancelled else { stoppedEarly = true
+                    break
+                }
+                do {
+                    #if DEBUG
+                        try await Self.beforeArchiveHeaderReadForTesting?(id)
+                    #endif
+                    let header = try await data.ownedSubagentHeader(sessionID: id, ownerID: ownerID, workspace: workspace)
+                    try Task.checkCancellation()
+                    guard clock.now < deadline, header != nil else { throw AgentSessionDestructiveCommitRefused() }
+                    verified.append(id)
+                } catch {
+                    if error is CancellationError || clock.now >= deadline || Task.isCancelled {
+                        stoppedEarly = true
+                    } else {
+                        // Charge a read refusal only if the verified prefix settles first.
+                        deferredHeaderFailure = id
+                    }
+                    break
+                }
+            }
+            let organizer = OpenWindowsAgentSessionOrganizer()
+            // The first UUID in each group determines order; one stash/save per carrier.
+            let groups = Dictionary(grouping: verified, by: { frozenCarriers[$0]?.windowID })
+            var admittedWindows = Set<Int>()
+            archiveWindows: for first in verified where !stoppedEarly {
+                guard let windowID = frozenCarriers[first]?.windowID, admittedWindows.insert(windowID).inserted else { continue }
+                guard await authority() else {
+                    stoppedEarly = clock.now >= deadline || Task.isCancelled
+                    if !stoppedEarly { failed.insert(first)
+                        attempted += 1
+                    }
+                    break
+                }
+                guard let carrier = frozenCarriers[first], let carrierWindow = visibleWindows.first(where: { $0.windowID == carrier.windowID }) else {
+                    failed.insert(first)
+                    attempted += 1
+                    break
+                }
+                var pending = Set(groups[windowID] ?? [])
+                while !pending.isEmpty {
+                    let group = pending
+                    var becameActive = Set<UUID>()
+                    let outcome = await organizer.archiveOwnedSubagents(
+                        group, in: carrierWindow, workspaceID: workspaceID,
+                        validateBeforeRequiredSave: {
+                            for id in group {
+                                guard clock.now < deadline, !Task.isCancelled else { return false }
+                                if await Self.cleanupRunIsActive(sessionID: id) {
+                                    becameActive.insert(id)
+                                    return false
+                                }
+                                guard await (try? data.ownedSubagentHeader(sessionID: id, ownerID: ownerID, workspace: workspace)) != nil
+                                else { return false }
+                            }
+                            return await authority()
+                        },
+                        isAuthorized: {
+                            guard clock.now < deadline, !Task.isCancelled, callerBindingIsCurrent() else { return false }
+                            becameActive.formUnion(group.filter {
+                                Self.cleanupLocallyActive($0, workspaceID: workspaceID, carrier: frozenCarriers[$0], windows: visibleWindows)
+                            })
+                            return becameActive.isEmpty
+                                && group.allSatisfy { !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: $0) }
+                                && liveProof(group)
+                        }
+                    )
+                    if outcome.archived.isEmpty, outcome.failures.isEmpty {
+                        if clock.now >= deadline || Task.isCancelled {
+                            stoppedEarly = true
+                            break archiveWindows
+                        }
+                        // No stash committed. Remove the busy rows and retry only their idle peers.
+                        if !becameActive.isEmpty {
+                            active += becameActive.count
+                            attempted += becameActive.count
+                            pending.subtract(becameActive)
+                            continue
+                        }
+                    }
+                    archived += outcome.archived.count
+                    attempted += group.count
+                    let unresolved = group.subtracting(outcome.archived)
+                    failed.formUnion(unresolved)
+                    if !unresolved.isEmpty { break archiveWindows }
+                    break
+                }
+            }
+            if let id = deferredHeaderFailure, failed.isEmpty, attempted == verified.count {
+                if clock.now >= deadline || Task.isCancelled {
+                    stoppedEarly = true
+                } else if !stoppedEarly {
+                    failed.insert(id)
+                    attempted += 1
+                }
+            }
+        }
+        if !stoppedEarly, failed.isEmpty, attempted == eligible.count, let id = proposed.dropFirst(eligible.count).first {
+            if clock.now >= deadline || Task.isCancelled {
+                stoppedEarly = true
+            } else {
+                failed.insert(id)
+                attempted += 1
+            }
+        }
+        var receipt: [String: Value] = [
+            "deleted_count": .int(deleted), "archived_count": .int(archived), "skipped_active_count": .int(active),
+            "already_archived_count": .int(stashed), "no_tab_count": .int(noTab), "failed_count": .int(failed.count),
+            "remaining_count": .int(actionable.count - attempted)
+        ]
+        if stoppedEarly { receipt["stopped_early"] = .bool(true) }
+        return .object(receipt)
+    }
+
+    func executeListAgents(args: [String: Value]) async throws -> Value {
         let targetWindow = try requireTargetWindow()
         let availability = targetWindow.apiSettingsViewModel.agentModeAvailabilityContext
         let workspaceID = targetWindow.workspaceManager.activeWorkspace?.id
+        let openCodeWorkspacePath = targetWindow.workspaceManager.activeWorkspace?.repoPaths.first
         let rolesOnly = try parseBool(args["roles_only"], name: "roles_only", defaultValue: false)
-        let restrictedDiscovery = restrictDiscoveryToRoleLabels(workspaceID)
+        return try await Self.listAgents(
+            availability: availability, workspaceID: workspaceID, openCodeWorkspacePath: openCodeWorkspacePath,
+            rolesOnly: rolesOnly, restrictedDiscovery: restrictDiscoveryToRoleLabels(workspaceID),
+            openCodeOneShotObservationProvider: openCodeOneShotObservationProvider
+        )
+    }
+
+    static func listAgents(
+        availability: AgentModelCatalog.AvailabilityContext, workspaceID: UUID?, openCodeWorkspacePath: String?,
+        rolesOnly: Bool, restrictedDiscovery: Bool,
+        openCodeOneShotObservationProvider: @escaping AgentMCPModelParameterSupport.OneShotObservationProvider = AgentMCPModelParameterSupport.liveOneShotObservationProvider
+    ) async throws -> Value {
         let omitAgentCatalog = rolesOnly || restrictedDiscovery
-        let agents: [Value] = omitAgentCatalog ? [] : AgentModelCatalog.discoveryAgents(availability: availability).map { entry -> Value in
+        // Demand-scoped OpenCode enrichment is expensive: each uncached entry can drive a
+        // serialized disposable-controller probe. Restrict OpenCode enrichment to the
+        // advertised current/default model and dedupe canonical models so one enumeration
+        // performs at most one probe. Cursor is synchronous and cheap.
+        var probedOpenCodeCanonicals = Set<String>()
+        let openCodeCurrentModelRaw: String? = await OpenCodeACPModelPollingService.shared
+            .latestSnapshot()?.models.currentModelRaw
+        let openCodeEnrichmentTargetRaw = openCodeCurrentModelRaw
+            ?? AgentModelCatalog.discoveryAgents(availability: availability)
+            .first(where: { $0.agent.acpProviderID == .openCode })?.defaults.modelRaw
+        /// Returns whether an OpenCode enumeration for `agent`/`modelRaw` should acquire
+        /// metadata now: deduped per canonical model, and targeted at the advertised
+        /// current/default model only so list_agents never starts N serialized controllers.
+        func shouldEnrichOpenCodeModel(agent: AgentProviderKind, modelRaw: String) -> Bool {
+            guard agent.acpProviderID == .openCode else { return true }
+            let canonical = ACPModelParameterIdentity.canonicalBaseModelRaw(modelRaw, providerID: .openCode)
+            guard !probedOpenCodeCanonicals.contains(canonical) else { return false }
+            guard let openCodeEnrichmentTargetRaw,
+                  ACPModelParameterIdentity.canonicalBaseModelRaw(openCodeEnrichmentTargetRaw, providerID: .openCode) == canonical
+            else { return false }
+            probedOpenCodeCanonicals.insert(canonical)
+            return true
+        }
+        var agents: [Value] = []
+        for entry in omitAgentCatalog ? [] : AgentModelCatalog.discoveryAgents(availability: availability) {
             // Flatten all models — each start target becomes its own entry.
             //
             // Role-label mappings (explore/engineer/pair/design) are the sole
@@ -161,6 +628,22 @@ struct AgentManageMCPToolService {
                         if let effort = target.reasoningEffort {
                             obj["reasoning_effort"] = .string(effort.rawValue)
                         }
+                        if entry.agent.acpProviderID != nil,
+                           shouldEnrichOpenCodeModel(agent: entry.agent, modelRaw: target.modelRaw)
+                        {
+                            // Discovery failure is already reduced to empty inside
+                            // `definitions`; a throwing `try await` here preserves the
+                            // cancellation the support layer now correctly rethrows.
+                            let parameters = try await AgentMCPModelParameterSupport.definitionValues(
+                                agent: entry.agent,
+                                modelRaw: target.modelRaw,
+                                workspacePath: openCodeWorkspacePath,
+                                oneShot: openCodeOneShotObservationProvider
+                            )
+                            if !parameters.isEmpty {
+                                obj["model_parameters"] = .array(parameters)
+                            }
+                        }
                         modelObjects.append(.object(obj))
                     }
                 } else {
@@ -169,6 +652,19 @@ struct AgentManageMCPToolService {
                     ]
                     if let modelID = model.modelID {
                         obj["model_id"] = .string(modelID)
+                    }
+                    if entry.agent.acpProviderID != nil,
+                       shouldEnrichOpenCodeModel(agent: entry.agent, modelRaw: model.id)
+                    {
+                        let parameters = try await AgentMCPModelParameterSupport.definitionValues(
+                            agent: entry.agent,
+                            modelRaw: model.id,
+                            workspacePath: openCodeWorkspacePath,
+                            oneShot: openCodeOneShotObservationProvider
+                        )
+                        if !parameters.isEmpty {
+                            obj["model_parameters"] = .array(parameters)
+                        }
                     }
                     modelObjects.append(.object(obj))
                 }
@@ -183,7 +679,7 @@ struct AgentManageMCPToolService {
             if let selID = entry.defaults.selectionID {
                 agentObj["default_model_id"] = .string(selID.rawValue)
             }
-            return .object(agentObj)
+            agents.append(.object(agentObj))
         }
         // Build task labels with effective workspace/global role defaults. These remain
         // visible even when restricted discovery hides the extra per-agent
@@ -216,22 +712,53 @@ struct AgentManageMCPToolService {
         return .object(result)
     }
 
-    private func executeListSessions(args: [String: Value]) async throws -> Value {
+    func executeListSessions(args: [String: Value]) async throws -> Value {
         let metadata = await captureRequestMetadata()
         let targetWindow = try requireTargetWindow()
         guard let workspace = targetWindow.workspaceManager.activeWorkspace else {
             throw MCPError.invalidParams("No active workspace available for agent_manage.list_sessions.")
         }
         let agentModeVM = targetWindow.agentModeViewModel
-        let scopedParentSessionID = await resolveSpawnParentSessionID(metadata, targetWindow)
+        let caller = await operationCaller(metadata: metadata, targetWindow: targetWindow)
+        let discoveryScope = DomainAgentSessionOperationAuthorizer.discoveryScope(for: caller)
+        if discoveryScope == .none {
+            return .object([
+                "sessions": .array([]),
+                "scope": .string("unresolved_caller"),
+                "note": .string("Caller routing is unresolved; no sessions can be listed. This does not mean the workspace is empty.")
+            ])
+        }
+        let indexStore = agentModeVM.sessionIndexStore
+        let owner = indexStore.sessionIndexOwner
+        let latestOwner = indexStore.latestSessionIndexOwner
+        func checkOwner() throws {
+            guard !targetWindow.isClosing, try requireTargetWindow() === targetWindow,
+                  targetWindow.workspaceManager.activeWorkspace?.id == workspace.id,
+                  indexStore.sessionIndexOwner == owner, indexStore.latestSessionIndexOwner == latestOwner
+            else {
+                throw MCPError.invalidParams("Session discovery context changed while reading; retry the request.")
+            }
+        }
+        try checkOwner()
         let agentFilter = normalizedString(args["agent"])?.lowercased()
         let stateFilter = normalizedString(args["state"])
         let limit = max(1, args["limit"]?.intValue ?? 100)
 
         let persisted = try await AgentSessionDataService.shared.listAgentSessionsMeta(for: workspace)
+        #if DEBUG
+            await testAfterListMetadata?()
+        #endif
+        try Task.checkCancellation()
+        let currentCaller = await operationCaller(metadata: metadata, targetWindow: targetWindow)
+        try checkOwner()
+        guard currentCaller == caller else {
+            throw MCPError.invalidParams("Session discovery caller changed while reading; retry the request.")
+        }
+        // Everything below is synchronous: captured metadata cannot be mixed with another
+        // activation's live/index rows or disclosed after the requesting caller changed.
         var entriesByID: [UUID: [String: Value]] = [:]
         for meta in persisted {
-            entriesByID[meta.id] = sessionSummaryObject(
+            entriesByID[meta.id] = AgentManageSessionSummary.object(
                 sessionID: meta.id,
                 name: meta.name,
                 lastModified: meta.lastModified,
@@ -241,12 +768,13 @@ struct AgentManageMCPToolService {
                 stateRaw: meta.lastRunState,
                 isLive: false,
                 parentSessionID: meta.parentSessionID,
-                isMCPOriginated: meta.isMCPOriginated
+                isMCPOriginated: meta.isMCPOriginated,
+                modelParameterSelections: meta.acpModelParameterSelections
             )
         }
 
         for entry in agentModeVM.sessionIndex.values {
-            entriesByID[entry.id] = sessionSummaryObject(
+            entriesByID[entry.id] = AgentManageSessionSummary.object(
                 sessionID: entry.id,
                 name: entry.name,
                 lastModified: entry.savedAt,
@@ -255,15 +783,16 @@ struct AgentManageMCPToolService {
                 modelRaw: entry.agentModelRaw,
                 stateRaw: entry.lastRunStateRaw,
                 isLive: agentModeVM.sessions[entry.tabID] != nil,
-                parentSessionID: entry.parentSessionID,
-                isMCPOriginated: entry.isMCPOriginated
+                parentSessionID: entry.parentSessionID ?? entriesByID[entry.id]?["parent_session_id"]?.stringValue.flatMap(UUID.init(uuidString:)),
+                isMCPOriginated: entry.isMCPOriginated,
+                modelParameterSelections: entry.acpModelParameterSelections
             )
         }
 
         for session in agentModeVM.sessions.values {
             guard let activeSessionID = session.activeAgentSessionID else { continue }
             let tabName = targetWindow.workspaceManager.composeTab(with: session.tabID)?.name
-            entriesByID[activeSessionID] = sessionSummaryObject(
+            entriesByID[activeSessionID] = AgentManageSessionSummary.object(
                 sessionID: activeSessionID,
                 name: tabName ?? "Agent Session",
                 lastModified: session.lastActivityAt,
@@ -272,18 +801,28 @@ struct AgentManageMCPToolService {
                 modelRaw: session.selectedModelRaw,
                 stateRaw: session.runState.rawValue,
                 isLive: true,
-                parentSessionID: session.parentSessionID,
-                isMCPOriginated: session.isMCPOriginated
+                // A loading carrier has no provenance yet. Do not erase the persisted immutable
+                // spawn parent with its default nil. A completed load remains authoritative, even nil.
+                parentSessionID: session.hasLoadedPersistedState ? session.parentSessionID
+                    : entriesByID[activeSessionID]?["parent_session_id"]?.stringValue.flatMap(UUID.init(uuidString:)),
+                isMCPOriginated: session.isMCPOriginated,
+                modelParameterSelections: session.acpModelParameterSelections
             )
         }
 
-        // Scope to direct children when called from agent mode
-        let scoped: [[String: Value]] = {
-            guard let parentID = scopedParentSessionID else { return Array(entriesByID.values) }
-            return entriesByID.values.filter { object in
+        // Agent-origin discovery is filtered to the caller's direct children so an unrelated sibling
+        // cannot be enumerated before a target operation is attempted. An Agent Mode run whose
+        // routing did not resolve exactly sees nothing rather than everything.
+        let scoped: [[String: Value]] = switch discoveryScope {
+        case .unrestricted:
+            Array(entriesByID.values)
+        case let .directChildren(parentID):
+            entriesByID.values.filter { object in
                 object["parent_session_id"]?.stringValue == parentID.uuidString
             }
-        }()
+        case .none:
+            []
+        }
 
         let filtered = scoped.filter { object in
             let agentObject = object["agent"]?.objectValue
@@ -294,7 +833,7 @@ struct AgentManageMCPToolService {
                     ?? ""
             ).lowercased()
             if let agentFilter, agent != agentFilter { return false }
-            if let stateFilter, !sessionStateMatches(object: object, filter: stateFilter) { return false }
+            if let stateFilter, !AgentManageSessionSummary.matchesState(object: object, filter: stateFilter) { return false }
             return true
         }
         .sorted {
@@ -303,13 +842,172 @@ struct AgentManageMCPToolService {
             return lhs > rhs
         }
 
-        return .object([
+        var result: [String: Value] = [
             "sessions": .array(Array(filtered.prefix(limit)).map(Value.object))
+        ]
+        switch discoveryScope {
+        case .unrestricted:
+            break // Preserve the external administrative result shape.
+        case .directChildren:
+            result["scope"] = .string("spawned_by_caller")
+            result["workspace_id"] = .string(workspace.id.uuidString)
+            result["returned_count"] = .int(min(filtered.count, limit))
+            result["matching_child_count"] = .int(filtered.count)
+            result["truncated"] = .bool(filtered.count > limit)
+            result["note"] = .string(
+                "These are matching direct child sessions only, not a workspace inventory; zero children does not mean this workspace is empty. "
+                    + OverseerAuthorizationEngine.current.childListingGuidance(workspaceID: workspace.id)
+                    + "Tool discovery grants no authority."
+            )
+        case .none:
+            result["scope"] = .string("unresolved_caller")
+            result["note"] = .string("Caller routing is unresolved; no sessions can be listed. This does not mean the workspace is empty.")
+        }
+        return .object(result)
+    }
+
+    /// Sidebar pin state is workspace-wide UI state, not a child-session control capability.
+    /// A model-run connection cannot mutate or enumerate another user's pinned rows.
+    func requireAdministrativePinCaller(targetWindow: WindowState) async throws {
+        let metadata = await captureRequestMetadata()
+        guard await operationCaller(metadata: metadata, targetWindow: targetWindow) == .administrativePrincipal else {
+            throw MCPError.invalidParams("Session pin management requires an external administrative MCP connection.")
+        }
+    }
+
+    func pinnedSessionRows(
+        targetWindow: WindowState,
+        workspace: WorkspaceModel
+    ) -> [AgentModeViewModel.SidebarSession] {
+        targetWindow.agentModeViewModel.sidebarSessions(for: workspace.composeTabs)
+            .filter { $0.isPinned && $0.sessionID != nil }
+    }
+
+    func executeListPinnedSessions() async throws -> Value {
+        let targetWindow = try requireTargetWindow()
+        try await requireAdministrativePinCaller(targetWindow: targetWindow)
+        guard let workspace = targetWindow.workspaceManager.activeWorkspace else {
+            throw MCPError.invalidParams("No active workspace available for agent_manage.list_pinned_sessions.")
+        }
+        let tabsByID = Dictionary(uniqueKeysWithValues: workspace.composeTabs.map { ($0.id, $0) })
+        let rows = pinnedSessionRows(targetWindow: targetWindow, workspace: workspace)
+        return .object([
+            "workspace_id": .string(workspace.id.uuidString),
+            "session_ids": .array(rows.compactMap { $0.sessionID.map { .string($0.uuidString) } }),
+            "sessions": .array(rows.compactMap { row in
+                guard let sessionID = row.sessionID else { return nil }
+                return .object([
+                    "session_id": .string(sessionID.uuidString),
+                    "tab_id": .string(row.tabID.uuidString),
+                    "name": .string(row.title),
+                    "pinned_order": tabsByID[row.tabID]?.pinnedOrder.map(Value.int) ?? .null
+                ])
+            })
         ])
     }
 
-    private func executeGetLog(args: [String: Value]) async throws -> Value {
+    func executeSetSessionPin(args: [String: Value]) async throws -> Value {
+        let targetWindow = try requireTargetWindow()
+        try await requireAdministrativePinCaller(targetWindow: targetWindow)
+        let reference = try requireNonEmptyString(args["session_id"], name: "session_id")
+        guard let sessionID = UUID(uuidString: reference),
+              let workspace = targetWindow.workspaceManager.activeWorkspace,
+              let row = targetWindow.agentModeViewModel.sidebarSessions(for: workspace.composeTabs)
+              .first(where: { $0.sessionID == sessionID })
+        else {
+            throw AgentSessionTargetOperationGuard.denialError(reference: reference)
+        }
+        guard let requested = args["pinned"] else {
+            throw MCPError.invalidParams("pinned is required.")
+        }
+        let pinned = try parseBool(requested, name: "pinned", defaultValue: false)
+        let report = targetWindow.promptManager.setComposeTabsPinned(
+            pinned,
+            for: [row.tabID],
+            isMutationContextCurrent: { targetWindow.workspaceManager.activeWorkspaceID == workspace.id }
+        )
+        guard !report.contextRejected else {
+            throw MCPError.invalidParams("The active workspace or session changed before pinning.")
+        }
+        return .object([
+            "session_id": .string(sessionID.uuidString),
+            "pinned": .bool(pinned),
+            "changed": .bool(!report.updatedTabIDs.isEmpty)
+        ])
+    }
+
+    /// Full-list compare-and-swap prevents a second MCP writer from silently displacing pins.
+    /// All validation and the workspace mutation run on the MainActor without suspension.
+    func executeReorderPinnedSessions(args: [String: Value]) async throws -> Value {
+        let targetWindow = try requireTargetWindow()
+        try await requireAdministrativePinCaller(targetWindow: targetWindow)
+        let expectedIDs = try parseSessionIDs(args["expected_session_ids"], name: "expected_session_ids")
+        let desiredIDs = try parseSessionIDs(args["session_ids"], name: "session_ids")
+        guard Set(expectedIDs) == Set(desiredIDs) else {
+            throw MCPError.invalidParams("session_ids must contain exactly the expected pinned sessions.")
+        }
+        guard let workspace = targetWindow.workspaceManager.activeWorkspace else {
+            throw MCPError.invalidParams("No active workspace available for agent_manage.reorder_pinned_sessions.")
+        }
+        let rows = pinnedSessionRows(targetWindow: targetWindow, workspace: workspace)
+        let currentIDs = rows.compactMap(\.sessionID)
+        guard currentIDs == expectedIDs else {
+            throw MCPError.invalidParams("Pinned session order changed; call list_pinned_sessions and retry with its current order.")
+        }
+        let tabIDBySessionID = Dictionary(rows.compactMap { row in
+            row.sessionID.map { ($0, row.tabID) }
+        }, uniquingKeysWith: { first, _ in first })
+        guard tabIDBySessionID.count == rows.count else {
+            throw MCPError.invalidParams("Pinned sessions contain duplicate identities.")
+        }
+        let orderedTabIDs = desiredIDs.compactMap { tabIDBySessionID[$0] }
+        guard orderedTabIDs.count == desiredIDs.count else {
+            throw MCPError.invalidParams("The pinned session set changed before reordering.")
+        }
+        let rankByTabID = Dictionary(uniqueKeysWithValues: orderedTabIDs.enumerated().map { ($0.element, $0.offset) })
+        let previewTabs = workspace.composeTabs.map { tab -> ComposeTabState in
+            var preview = tab
+            if let rank = rankByTabID[tab.id] {
+                preview.pinnedOrder = rank
+            }
+            return preview
+        }
+        let projectedIDs = targetWindow.agentModeViewModel.sidebarSessions(for: previewTabs)
+            .filter(\.isPinned)
+            .compactMap(\.sessionID)
+        guard projectedIDs == desiredIDs else {
+            throw MCPError.invalidParams("Thread grouping prevents the requested pinned order from being displayed.")
+        }
+        guard targetWindow.promptManager.setPinnedComposeTabOrder(orderedTabIDs, workspaceID: workspace.id) else {
+            throw MCPError.invalidParams("The active workspace or pinned sessions changed before reordering.")
+        }
+        return .object([
+            "workspace_id": .string(workspace.id.uuidString),
+            "session_ids": .array(desiredIDs.map { .string($0.uuidString) })
+        ])
+    }
+
+    func parseSessionIDs(_ value: Value?, name: String) throws -> [UUID] {
+        guard let values = value?.arrayValue else {
+            throw MCPError.invalidParams("\(name) must be an array of session UUIDs.")
+        }
+        var ids: [UUID] = []
+        var seen = Set<UUID>()
+        for item in values {
+            guard let raw = item.stringValue,
+                  let id = UUID(uuidString: raw),
+                  seen.insert(id).inserted
+            else {
+                throw MCPError.invalidParams("\(name) must contain unique session UUIDs.")
+            }
+            ids.append(id)
+        }
+        return ids
+    }
+
+    func executeGetLog(args: [String: Value]) async throws -> Value {
         let sessionReference = try requireNonEmptyString(args["session_id"], name: "session_id")
+        let metadata = await captureRequestMetadata()
         let targetWindow = try requireTargetWindow()
         guard let workspace = targetWindow.workspaceManager.activeWorkspace else {
             throw MCPError.invalidParams("No active workspace available for agent_manage.get_log.")
@@ -318,6 +1016,17 @@ struct AgentManageMCPToolService {
         let limit = max(1, args["limit"]?.intValue ?? 20)
 
         let agentModeVM = targetWindow.agentModeViewModel
+        // Authorize *before* touching the target. `resolveTranscript` hydrates a live session or
+        // loads its full persisted transcript, so running it first performs target-side work — and
+        // surfaces target-specific errors — on behalf of a caller that may be about to be denied.
+        try await authorizeSessionReference(
+            operation: .manageGetLog,
+            reference: sessionReference,
+            metadata: metadata,
+            targetWindow: targetWindow,
+            agentModeVM: agentModeVM,
+            workspace: workspace
+        )
         let transcriptInfo = try await resolveTranscript(
             reference: sessionReference,
             workspace: workspace,
@@ -348,8 +1057,9 @@ struct AgentManageMCPToolService {
         return .object(result)
     }
 
-    private func executeExtractHandoff(args: [String: Value]) async throws -> Value {
+    func executeExtractHandoff(args: [String: Value]) async throws -> Value {
         let sessionReference = try requireNonEmptyString(args["session_id"], name: "session_id")
+        let metadata = await captureRequestMetadata()
         let targetWindow = try requireTargetWindow()
         guard let workspace = targetWindow.workspaceManager.activeWorkspace else {
             throw MCPError.invalidParams("No active workspace available for agent_manage.extract_handoff.")
@@ -360,7 +1070,7 @@ struct AgentManageMCPToolService {
             name: "include_file_contents",
             defaultValue: false
         )
-        let outputPath = normalizedString(args["output_path"])
+        let outputPath = try AgentHandoffOutputFile.pathArgument(args["output_path"])
         let inline = try parseBool(
             args["inline"],
             name: "inline",
@@ -371,14 +1081,14 @@ struct AgentManageMCPToolService {
             name: "overwrite",
             defaultValue: true
         )
-        let maxTranscriptItems = try clampedInt(
+        let maxTranscriptItems = try Self.clampedInt(
             args["max_transcript_items"],
             name: "max_transcript_items",
             defaultValue: 200,
             minValue: 1,
             maxValue: 1000
         )
-        let maxToolArgsCharacters = try clampedInt(
+        let maxToolArgsCharacters = try Self.clampedInt(
             args["max_tool_args_characters"],
             name: "max_tool_args_characters",
             defaultValue: 2000,
@@ -396,6 +1106,16 @@ struct AgentManageMCPToolService {
         }
 
         let agentModeVM = targetWindow.agentModeViewModel
+        // Authorize *before* touching the target, for the same reason as `get_log`:
+        // `resolveHandoffSession` hydrates a live session or loads its full persisted transcript.
+        try await authorizeSessionReference(
+            operation: .manageExtractHandoff,
+            reference: sessionReference,
+            metadata: metadata,
+            targetWindow: targetWindow,
+            agentModeVM: agentModeVM,
+            workspace: workspace
+        )
         let sessionInfo = try await resolveHandoffSession(
             reference: sessionReference,
             workspace: workspace,
@@ -466,973 +1186,15 @@ struct AgentManageMCPToolService {
             result["handoff_xml"] = .string(handoffXML)
         }
         if let outputPath {
-            let writeResult = try await writeHandoffPayload(handoffXML, to: outputPath, overwrite: overwrite)
+            let writeResult = try await AgentHandoffOutputFile.write(
+                handoffXML,
+                to: outputPath,
+                overwrite: overwrite,
+                homeDirectory: FileManager.default.homeDirectoryForCurrentUser
+            )
             result["output_path"] = .string(writeResult.path)
             result["bytes_written"] = .int(writeResult.bytes)
         }
         return .object(result)
-    }
-
-    private func executeCreateSession(args: [String: Value]) async throws -> Value {
-        let metadata = await captureRequestMetadata()
-        let targetWindow = try requireTargetWindow()
-        let agentModeVM = targetWindow.agentModeViewModel
-        let sourceTabID = await resolveSpawnSourceTabID(metadata)
-        try agentModeVM.mcpValidateAgentRunSpawnAllowed(sourceTabID: sourceTabID)
-        let spawnParentSessionID = await resolveSpawnParentSessionID(metadata, targetWindow)
-        // create_session always creates a new session — default to the effective engineer role when model_id is omitted.
-        // Validate selection before creating a target to avoid phantom sessions on bad model_id.
-        let selection = try AgentMCPSelectionResolver.resolve(
-            modelID: normalizedString(args["model_id"]),
-            defaultTaskLabel: .engineer,
-            availability: targetWindow.apiSettingsViewModel.agentModeAvailabilityContext,
-            workspaceID: targetWindow.workspaceManager.activeWorkspace?.id
-        )
-        let resolved = resolvedModelAndEffort(agentRaw: selection.agentRaw, modelRaw: selection.modelRaw, args: args)
-        let target = try await agentModeVM.mcpResolveOrCreateSessionTarget(
-            tabID: nil,
-            sessionID: nil,
-            createIfNeeded: true,
-            sessionName: normalizedString(args["session_name"]),
-            parentSessionID: spawnParentSessionID,
-            inheritWorktreeBindings: false
-        )
-        do {
-            try await agentModeVM.mcpConfigureSession(
-                tabID: target.tabID,
-                agentRaw: resolved.agent,
-                modelRaw: resolved.model,
-                reasoningEffortRaw: resolved.effort
-            )
-            try await bindCurrentRequestToTab(target.tabID, metadata)
-            guard let sessionID = target.sessionID else {
-                throw MCPError.internalError("Failed to resolve created agent session ID.")
-            }
-            try await agentModeVM.mcpActivateControlContext(
-                forTabID: target.tabID,
-                sessionID: sessionID,
-                originatingConnectionID: metadata.connectionID,
-                taskLabelKind: selection.taskLabelKind,
-                startPending: false
-            )
-        } catch {
-            await agentModeVM.mcpDiscardSessionTarget(target)
-            throw error
-        }
-        guard let session = agentModeVM.session(for: target.tabID, createIfNeeded: false) else {
-            await agentModeVM.mcpDiscardSessionTarget(target)
-            throw MCPError.internalError("Failed to create agent session state.")
-        }
-        let sessionName = targetWindow.workspaceManager.composeTab(with: target.tabID)?.name ?? "Agent Session"
-        return .object(sessionSummaryObject(
-            sessionID: session.activeAgentSessionID,
-            name: sessionName,
-            lastModified: session.lastActivityAt,
-            itemCount: session.transcriptProjectionCounts.canonicalVisibleRowCount,
-            agentRaw: session.selectedAgent.rawValue,
-            modelRaw: session.selectedModelRaw,
-            stateRaw: session.runState.rawValue,
-            isLive: true,
-            parentSessionID: session.parentSessionID,
-            isMCPOriginated: session.isMCPOriginated
-        ))
-    }
-
-    private func executeResumeSession(args: [String: Value]) async throws -> Value {
-        let metadata = await captureRequestMetadata()
-        let targetWindow = try requireTargetWindow()
-        guard let workspace = targetWindow.workspaceManager.activeWorkspace else {
-            throw MCPError.invalidParams("No active workspace available for agent_manage.resume_session.")
-        }
-        let sessionReference = try requireNonEmptyString(args["session_id"], name: "session_id")
-        let agentModeVM = targetWindow.agentModeViewModel
-        let sourceTabID = await resolveSpawnSourceTabID(metadata)
-        try agentModeVM.mcpValidateAgentRunSpawnAllowed(sourceTabID: sourceTabID)
-        let spawnParentSessionID = await resolveSpawnParentSessionID(metadata, targetWindow)
-        guard let sessionID = try await agentModeVM.mcpResolveSessionID(reference: sessionReference, workspace: workspace) else {
-            throw MCPError.invalidParams("Session '\(sessionReference)' was not found in the active workspace.")
-        }
-        let selection = try AgentMCPSelectionResolver.resolve(
-            modelID: normalizedString(args["model_id"]),
-            availability: targetWindow.apiSettingsViewModel.agentModeAvailabilityContext,
-            workspaceID: workspace.id
-        )
-        let resolved = resolvedModelAndEffort(agentRaw: selection.agentRaw, modelRaw: selection.modelRaw, args: args)
-        let target = try await agentModeVM.mcpResolveOrCreateSessionTarget(
-            tabID: nil,
-            sessionID: sessionID,
-            createIfNeeded: true,
-            sessionName: nil,
-            parentSessionID: spawnParentSessionID,
-            inheritWorktreeBindings: false
-        )
-        let hadMatchingMCPControl = agentModeVM.session(for: target.tabID, createIfNeeded: false)?.mcpControlContext?.sessionID == sessionID
-        do {
-            // Resume adopts the live session's existing control registration. Re-registering the
-            // same persistent session expires in-flight waiters and splits poll state from the UI.
-            if !hadMatchingMCPControl {
-                try await agentModeVM.mcpActivateControlContext(
-                    forTabID: target.tabID,
-                    sessionID: sessionID,
-                    originatingConnectionID: metadata.connectionID,
-                    taskLabelKind: selection.taskLabelKind,
-                    startPending: false
-                )
-            }
-            try await agentModeVM.mcpConfigureSession(
-                tabID: target.tabID,
-                agentRaw: resolved.agent,
-                modelRaw: resolved.model,
-                reasoningEffortRaw: resolved.effort
-            )
-            try await bindCurrentRequestToTab(target.tabID, metadata)
-        } catch {
-            if !hadMatchingMCPControl {
-                await agentModeVM.mcpDeactivateControlContext(
-                    sessionID: sessionID,
-                    cleanupSessionStore: true
-                )
-            }
-            await agentModeVM.mcpDiscardSessionTarget(target)
-            throw error
-        }
-        guard let session = agentModeVM.session(for: target.tabID, createIfNeeded: false) else {
-            await agentModeVM.mcpDiscardSessionTarget(target)
-            throw MCPError.internalError("Failed to hydrate resumed session.")
-        }
-        let sessionName = targetWindow.workspaceManager.composeTab(with: target.tabID)?.name ?? "Agent Session"
-        return .object(sessionSummaryObject(
-            sessionID: sessionID,
-            name: sessionName,
-            lastModified: session.lastActivityAt,
-            itemCount: session.transcriptProjectionCounts.canonicalVisibleRowCount,
-            agentRaw: session.selectedAgent.rawValue,
-            modelRaw: session.selectedModelRaw,
-            stateRaw: session.runState.rawValue,
-            isLive: true,
-            parentSessionID: session.parentSessionID,
-            isMCPOriginated: session.isMCPOriginated
-        ))
-    }
-
-    private func executeStopSession(args: [String: Value]) async throws -> Value {
-        let targetWindow = try requireTargetWindow()
-        guard let workspace = targetWindow.workspaceManager.activeWorkspace else {
-            throw MCPError.invalidParams("No active workspace available for agent_manage.stop_session.")
-        }
-        let sessionReference = try requireNonEmptyString(args["session_id"], name: "session_id")
-        let agentModeVM = targetWindow.agentModeViewModel
-        guard let sessionID = try await agentModeVM.mcpResolveSessionID(reference: sessionReference, workspace: workspace) else {
-            throw MCPError.invalidParams("Session '\(sessionReference)' was not found in the active workspace.")
-        }
-
-        let target: AgentModeViewModel.MCPSessionTarget
-        do {
-            target = try await agentModeVM.mcpResolveOrCreateSessionTarget(
-                tabID: nil,
-                sessionID: sessionID,
-                createIfNeeded: false,
-                sessionName: nil
-            )
-        } catch {
-            throw MCPError.invalidParams("Session '\(sessionReference)' is not currently live and cannot be stopped.")
-        }
-
-        let session = await agentModeVM.ensureSessionReady(tabID: target.tabID)
-        let wasActive = session.runState.isActive
-        if wasActive {
-            await agentModeVM.cancelAgentRun(tabID: target.tabID, completion: .terminalPublished)
-            await Task.yield()
-        }
-
-        let tabName = targetWindow.workspaceManager.composeTab(with: target.tabID)?.name ?? "Agent Session"
-        var summary = sessionSummaryObject(
-            sessionID: sessionID,
-            name: tabName,
-            lastModified: session.lastActivityAt,
-            itemCount: session.transcriptProjectionCounts.canonicalVisibleRowCount,
-            agentRaw: session.selectedAgent.rawValue,
-            modelRaw: session.selectedModelRaw,
-            stateRaw: session.runState.rawValue,
-            isLive: true
-        )
-        summary["stop_requested"] = .bool(wasActive)
-        return .object(summary)
-    }
-
-    private func executeCleanupSessions(args: [String: Value]) async throws -> Value {
-        let targetWindow = try requireTargetWindow()
-        guard let workspace = targetWindow.workspaceManager.activeWorkspace else {
-            throw MCPError.invalidParams("No active workspace available for agent_manage.cleanup_sessions.")
-        }
-        let agentModeVM = targetWindow.agentModeViewModel
-
-        // Require explicit session IDs
-        guard let sessionIDValues = args["session_ids"]?.arrayValue, !sessionIDValues.isEmpty else {
-            throw MCPError.invalidParams("cleanup_sessions requires a non-empty `session_ids` array of session UUIDs to delete.")
-        }
-        guard sessionIDValues.count <= Self.maxCleanupSessionIDs else {
-            throw MCPError.invalidParams(
-                "cleanup_sessions accepts at most \(Self.maxCleanupSessionIDs) session_ids per call; received \(sessionIDValues.count). Split the request into bounded batches."
-            )
-        }
-        var firstIndexBySessionID: [UUID: Int] = [:]
-        var requestedIDs: [UUID] = []
-        requestedIDs.reserveCapacity(sessionIDValues.count)
-        for (index, value) in sessionIDValues.enumerated() {
-            guard let raw = value.stringValue else {
-                throw MCPError.invalidParams(
-                    "cleanup_sessions session_ids[\(index)] must be a UUID string; received a non-string value."
-                )
-            }
-            guard let sessionID = UUID(uuidString: raw) else {
-                let preview = String(raw.prefix(64)).debugDescription + (raw.count > 64 ? "…" : "")
-                throw MCPError.invalidParams(
-                    "cleanup_sessions session_ids[\(index)] has invalid UUID value \(preview)."
-                )
-            }
-            if let firstIndex = firstIndexBySessionID[sessionID] {
-                throw MCPError.invalidParams(
-                    "cleanup_sessions session_ids[\(index)] duplicates UUID \(sessionID.uuidString) from index \(firstIndex)."
-                )
-            }
-            firstIndexBySessionID[sessionID] = index
-            requestedIDs.append(sessionID)
-        }
-
-        #if DEBUG
-            let cleanupStartMS = AgentModePerfDiagnostics.timestampMSIfEnabled()
-            var debugOpenDeletedCount = 0
-            var debugPersistedDeletedCount = 0
-        #endif
-        var deletedSessions: [[String: Value]] = []
-        var skippedSessions: [[String: Value]] = []
-        var unprocessedSessions: [[String: Value]] = []
-        var retrySessionIDs: [UUID] = []
-        var wasCancelled = false
-
-        for (index, sessionID) in requestedIDs.enumerated() {
-            do {
-                try cleanupDependencies.checkCancellation()
-            } catch is CancellationError {
-                wasCancelled = true
-                let remainingIDs = requestedIDs[index...]
-                unprocessedSessions = remainingIDs.map { remainingID in
-                    [
-                        "session_id": .string(remainingID.uuidString),
-                        "reason": .string("cancelled_before_processing")
-                    ]
-                }
-                retrySessionIDs.append(contentsOf: remainingIDs)
-                break
-            }
-
-            let candidate: CleanupSessionCandidate?
-            do {
-                if let liveSession = try agentModeVM.authoritativeLiveSession(for: sessionID) {
-                    let snapshotStatus = agentModeVM.mcpSnapshot(for: liveSession)?.status
-                    let isEffectivelyActive = snapshotStatus.map { !$0.isTerminal }
-                        ?? (
-                            liveSession.runState.isActive
-                                || liveSession.mcpFollowUpRunPending
-                                || liveSession.pendingSupersedingTurnCompletions > 0
-                        )
-                    candidate = CleanupSessionCandidate(
-                        sessionID: sessionID,
-                        name: targetWindow.workspaceManager.composeTab(with: liveSession.tabID)?.name ?? "Agent Session",
-                        tabID: liveSession.tabID,
-                        isLive: true,
-                        isMCPOriginated: liveSession.isMCPOriginated,
-                        runStateRaw: liveSession.runState.rawValue,
-                        isEffectivelyActive: isEffectivelyActive
-                    )
-                } else {
-                    #if DEBUG
-                        let persistedLoadStartMS = AgentModePerfDiagnostics.timestampMSIfEnabled()
-                    #endif
-                    let meta = try await cleanupDependencies.loadPersistedMetadata(sessionID, workspace)
-                    #if DEBUG
-                        AgentModePerfDiagnostics.durationEvent(
-                            "cleanup.sessions.loadPersistedMeta",
-                            startMS: persistedLoadStartMS,
-                            fields: [
-                                "workspaceID": workspace.id.uuidString,
-                                "sessionID": sessionID.uuidString,
-                                "found": String(meta != nil)
-                            ]
-                        )
-                    #endif
-                    if let meta {
-                        let runState = meta.lastRunState.flatMap(AgentSessionRunState.init(rawValue:))
-                        candidate = CleanupSessionCandidate(
-                            sessionID: sessionID,
-                            name: meta.name,
-                            tabID: meta.composeTabID,
-                            isLive: false,
-                            isMCPOriginated: meta.isMCPOriginated,
-                            runStateRaw: meta.lastRunState,
-                            isEffectivelyActive: runState?.isActive == true
-                        )
-                    } else {
-                        candidate = nil
-                    }
-                }
-            } catch is CancellationError {
-                wasCancelled = true
-                let remainingIDs = requestedIDs[index...]
-                unprocessedSessions = remainingIDs.map { remainingID in
-                    [
-                        "session_id": .string(remainingID.uuidString),
-                        "reason": .string("cancelled_before_mutation")
-                    ]
-                }
-                retrySessionIDs.append(contentsOf: remainingIDs)
-                break
-            } catch {
-                skippedSessions.append([
-                    "session_id": .string(sessionID.uuidString),
-                    "name": .string("Unknown"),
-                    "reason": .string("resolution_failed"),
-                    "message": .string(error.localizedDescription)
-                ])
-                retrySessionIDs.append(sessionID)
-                continue
-            }
-
-            do {
-                try cleanupDependencies.checkCancellation()
-            } catch is CancellationError {
-                wasCancelled = true
-                let remainingIDs = requestedIDs[index...]
-                unprocessedSessions = remainingIDs.map { remainingID in
-                    [
-                        "session_id": .string(remainingID.uuidString),
-                        "reason": .string("cancelled_before_mutation")
-                    ]
-                }
-                retrySessionIDs.append(contentsOf: remainingIDs)
-                break
-            }
-
-            guard let candidate else {
-                skippedSessions.append([
-                    "session_id": .string(sessionID.uuidString),
-                    "name": .string("Unknown"),
-                    "reason": .string("already_absent")
-                ])
-                continue
-            }
-
-            guard candidate.isMCPOriginated else {
-                skippedSessions.append([
-                    "session_id": .string(sessionID.uuidString),
-                    "name": .string(candidate.name),
-                    "reason": .string("not_mcp_originated")
-                ])
-                continue
-            }
-
-            if candidate.isEffectivelyActive {
-                skippedSessions.append([
-                    "session_id": .string(sessionID.uuidString),
-                    "name": .string(candidate.name),
-                    "reason": .string("skipped_active")
-                ])
-                continue
-            }
-
-            var usedOpenTabAuthority = false
-            var mutationStarted = false
-            var durableDeletionCommitted = false
-            var providerCleanupOutcome: ProviderConversationCleanupOutcome?
-            do {
-                let openTabID = candidate.tabID.flatMap { tabID -> UUID? in
-                    guard targetWindow.workspaceManager.activeWorkspace?.id == workspace.id,
-                          workspace.composeTabs.contains(where: { $0.id == tabID })
-                    else { return nil }
-                    let liveSessionID = agentModeVM.sessions[tabID]?.activeAgentSessionID
-                    let liveBindingMatches = liveSessionID == sessionID
-                    let hasDifferentLiveBinding = liveSessionID != nil && liveSessionID != sessionID
-                    let workspaceBindingMatches = targetWindow.workspaceManager.activeAgentSessionID(
-                        forTabID: tabID,
-                        inWorkspaceID: workspace.id
-                    ) == sessionID
-                    return !hasDifferentLiveBinding && (liveBindingMatches || workspaceBindingMatches) ? tabID : nil
-                }
-                if let openTabID {
-                    usedOpenTabAuthority = true
-                    #if DEBUG
-                        let deleteOpenStartMS = AgentModePerfDiagnostics.timestampMSIfEnabled()
-                    #endif
-                    mutationStarted = true
-                    providerCleanupOutcome = try await cleanupDependencies.deleteOpenSession(
-                        agentModeVM,
-                        openTabID,
-                        workspace
-                    )
-                    durableDeletionCommitted = true
-                    #if DEBUG
-                        AgentModePerfDiagnostics.durationEvent(
-                            "cleanup.sessions.deleteOpen",
-                            startMS: deleteOpenStartMS,
-                            tabID: openTabID,
-                            fields: [
-                                "sessionID": sessionID.uuidString,
-                                "tabID": openTabID.uuidString
-                            ]
-                        )
-                    #endif
-                    #if DEBUG
-                        debugOpenDeletedCount += 1
-                    #endif
-                } else {
-                    let persistedSession = try await cleanupDependencies.loadPersistedSession(sessionID, workspace)
-                    try cleanupDependencies.checkCancellation()
-                    #if DEBUG
-                        let deletePersistedStartMS = AgentModePerfDiagnostics.timestampMSIfEnabled()
-                    #endif
-                    mutationStarted = true
-                    try await cleanupDependencies.deletePersistedSession(sessionID, workspace)
-                    durableDeletionCommitted = true
-                    #if DEBUG
-                        AgentModePerfDiagnostics.durationEvent(
-                            "cleanup.sessions.deletePersisted",
-                            startMS: deletePersistedStartMS,
-                            fields: ["sessionID": sessionID.uuidString]
-                        )
-                        debugPersistedDeletedCount += 1
-                    #endif
-                    #if DEBUG
-                        let finalizeStartMS = AgentModePerfDiagnostics.timestampMSIfEnabled()
-                    #endif
-                    let affectedTabCount = await cleanupDependencies.finalizePersistedReferences(
-                        agentModeVM,
-                        sessionID,
-                        workspace.id
-                    )
-                    #if DEBUG
-                        AgentModePerfDiagnostics.durationEvent(
-                            "cleanup.sessions.finalize",
-                            startMS: finalizeStartMS,
-                            fields: [
-                                "sessionID": sessionID.uuidString,
-                                "knownTabCount": "0",
-                                "affectedTabCount": String(affectedTabCount)
-                            ]
-                        )
-                    #endif
-                    if let persistedSession {
-                        providerCleanupOutcome = await agentModeVM.cleanupProviderConversationForPersistedAgentSession(persistedSession)
-                    }
-                }
-                var cancelledAfterCommittedDeletion = providerCleanupOutcome?.isCancelled == true
-                if !cancelledAfterCommittedDeletion {
-                    do {
-                        try cleanupDependencies.checkCancellation()
-                    } catch is CancellationError {
-                        cancelledAfterCommittedDeletion = true
-                    }
-                }
-                var deletedSession: [String: Value] = [
-                    "session_id": .string(sessionID.uuidString),
-                    "name": .string(candidate.name),
-                    "durable": .bool(true)
-                ]
-                if let providerCleanupOutcome {
-                    var cleanupObject: [String: Value] = [
-                        "status": .string(providerCleanupOutcome.status)
-                    ]
-                    if let message = providerCleanupOutcome.message {
-                        cleanupObject["message"] = .string(message)
-                    }
-                    deletedSession["provider_cleanup"] = .object(cleanupObject)
-                }
-                deletedSessions.append(deletedSession)
-                if cancelledAfterCommittedDeletion {
-                    wasCancelled = true
-                    let remainingIDs = requestedIDs.dropFirst(index + 1)
-                    unprocessedSessions = remainingIDs.map { remainingID in
-                        [
-                            "session_id": .string(remainingID.uuidString),
-                            "reason": .string("cancelled_after_committed_deletion")
-                        ]
-                    }
-                    retrySessionIDs.append(contentsOf: remainingIDs)
-                    break
-                }
-            } catch is CancellationError {
-                wasCancelled = true
-                let remainingIDs = requestedIDs.dropFirst(index + 1)
-                if durableDeletionCommitted {
-                    var deletedSession: [String: Value] = [
-                        "session_id": .string(sessionID.uuidString),
-                        "name": .string(candidate.name),
-                        "durable": .bool(true)
-                    ]
-                    if let providerCleanupOutcome {
-                        var cleanupObject: [String: Value] = [
-                            "status": .string(providerCleanupOutcome.status)
-                        ]
-                        if let message = providerCleanupOutcome.message {
-                            cleanupObject["message"] = .string(message)
-                        }
-                        deletedSession["provider_cleanup"] = .object(cleanupObject)
-                    }
-                    deletedSessions.append(deletedSession)
-                    unprocessedSessions = remainingIDs.map { remainingID in
-                        [
-                            "session_id": .string(remainingID.uuidString),
-                            "reason": .string("cancelled_after_committed_deletion")
-                        ]
-                    }
-                } else if mutationStarted {
-                    skippedSessions.append([
-                        "session_id": .string(sessionID.uuidString),
-                        "name": .string(candidate.name),
-                        "reason": .string("mutation_cancelled"),
-                        "durable": .bool(false),
-                        "mutation_started": .bool(true)
-                    ])
-                    retrySessionIDs.append(sessionID)
-                    unprocessedSessions = remainingIDs.map { remainingID in
-                        [
-                            "session_id": .string(remainingID.uuidString),
-                            "reason": .string("cancelled_after_mutation_started")
-                        ]
-                    }
-                } else {
-                    let unprocessedIDs = [sessionID] + remainingIDs
-                    unprocessedSessions = unprocessedIDs.map { remainingID in
-                        [
-                            "session_id": .string(remainingID.uuidString),
-                            "reason": .string("cancelled_before_mutation")
-                        ]
-                    }
-                    retrySessionIDs.append(sessionID)
-                }
-                retrySessionIDs.append(contentsOf: remainingIDs)
-                break
-            } catch {
-                if usedOpenTabAuthority {
-                    skippedSessions.append([
-                        "session_id": .string(sessionID.uuidString),
-                        "name": .string(candidate.name),
-                        "reason": .string("delete_failed"),
-                        "message": .string(error.localizedDescription),
-                        "durable": .bool(false),
-                        "local_cleanup_completed": .bool(false)
-                    ])
-                } else if mutationStarted {
-                    skippedSessions.append([
-                        "session_id": .string(sessionID.uuidString),
-                        "name": .string(candidate.name),
-                        "reason": .string("delete_failed"),
-                        "message": .string(error.localizedDescription)
-                    ])
-                } else {
-                    skippedSessions.append([
-                        "session_id": .string(sessionID.uuidString),
-                        "name": .string(candidate.name),
-                        "reason": .string("resolution_failed"),
-                        "message": .string(error.localizedDescription)
-                    ])
-                }
-                retrySessionIDs.append(sessionID)
-            }
-        }
-
-        #if DEBUG
-            AgentModePerfDiagnostics.durationEvent(
-                "cleanup.sessions.execute",
-                startMS: cleanupStartMS,
-                fields: [
-                    "requested": String(sessionIDValues.count),
-                    "validRequested": String(requestedIDs.count),
-                    "deleted": String(deletedSessions.count),
-                    "skipped": String(skippedSessions.count),
-                    "unprocessed": String(unprocessedSessions.count),
-                    "cancelled": String(wasCancelled),
-                    "openDeleted": String(debugOpenDeletedCount),
-                    "persistedDeleted": String(debugPersistedDeletedCount)
-                ]
-            )
-        #endif
-        let status = if wasCancelled {
-            "cancelled"
-        } else if skippedSessions.allSatisfy({ $0["reason"]?.stringValue == "already_absent" }) {
-            "completed"
-        } else {
-            "partial"
-        }
-        return .object([
-            "status": .string(status),
-            "cancelled": .bool(wasCancelled),
-            "processed_count": .int(deletedSessions.count + skippedSessions.count),
-            "deleted_count": .int(deletedSessions.count),
-            "skipped_count": .int(skippedSessions.count),
-            "unprocessed_count": .int(unprocessedSessions.count),
-            "deleted_sessions": .array(deletedSessions.map(Value.object)),
-            "skipped_sessions": .array(skippedSessions.map(Value.object)),
-            "unprocessed_sessions": .array(unprocessedSessions.map(Value.object)),
-            "retry_session_ids": .array(retrySessionIDs.map { .string($0.uuidString) })
-        ])
-    }
-
-    private func executeListWorkflows() async throws -> Value {
-        let workflows = AgentWorkflowStore.shared.allWorkflows.map { workflow in
-            Value.object([
-                "id": .string(workflow.id),
-                "name": .string(workflow.displayName),
-                "source": .string(workflow.isBuiltIn ? "built_in" : "custom"),
-                "icon": .string(workflow.iconName),
-                "description": workflow.descriptionText.map(Value.string) ?? .null,
-                "tooltip": workflow.tooltipText.map(Value.string) ?? .null
-            ])
-        }
-        return .object([
-            "workflows": .array(workflows)
-        ])
-    }
-
-    private func resolveTranscript(
-        reference: String,
-        workspace: WorkspaceModel,
-        agentModeVM: AgentModeViewModel
-    ) async throws -> (sessionID: UUID, name: String?, transcript: AgentTranscript) {
-        let normalizedReference = reference.trimmingCharacters(in: .whitespacesAndNewlines)
-        let referenceUUID = UUID(uuidString: normalizedReference)
-        if let referenceUUID,
-           let snapshot = try await loadAuthoritySnapshot(referenceUUID)
-        {
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            let items = snapshot.session.transcript.compactMap { entry in
-                entry.presentationPayload.flatMap { try? decoder.decode(AgentChatItem.self, from: $0) }
-            }
-            if !items.isEmpty || snapshot.session.transcript.isEmpty {
-                let name = agentModeVM.sessionIndex[referenceUUID]?.name
-                return (
-                    referenceUUID,
-                    name,
-                    AgentTranscriptIO.importLegacyItems(
-                        items,
-                        terminalState: Self.runState(snapshot.session.state)
-                    )
-                )
-            }
-        }
-        if let referenceUUID,
-           let liveSession = try agentModeVM.authoritativeLiveSession(for: referenceUUID),
-           let sessionID = liveSession.activeAgentSessionID
-        {
-            let hydrated = await agentModeVM.ensureSessionReady(tabID: liveSession.tabID)
-            let liveName = agentModeVM.sessionIndex[sessionID]?.name
-            return (sessionID, liveName, hydrated.transcript)
-        }
-        guard let persisted = try await AgentSessionDataService.shared.loadAgentSession(reference: reference, for: workspace) else {
-            throw MCPError.invalidParams("Session '\(reference)' was not found in the active workspace.")
-        }
-        return (persisted.id, persisted.name, persisted.transcript ?? .empty)
-    }
-
-    private static func runState(_ state: SessionLifecycleState) -> AgentSessionRunState {
-        switch state {
-        case .idle, .preparing: .idle
-        case .running: .running
-        case .waiting: .waitingForUser
-        case .completed: .completed
-        case .failed, .interrupted: .failed
-        case .canceled, .archived: .cancelled
-        }
-    }
-
-    private func resolveHandoffSession(
-        reference: String,
-        workspace: WorkspaceModel,
-        targetWindow: WindowState,
-        agentModeVM: AgentModeViewModel
-    ) async throws -> HandoffSessionInfo {
-        let normalizedReference = reference.trimmingCharacters(in: .whitespacesAndNewlines)
-        let referenceUUID = UUID(uuidString: normalizedReference)
-        if let referenceUUID,
-           let liveSession = try agentModeVM.authoritativeLiveSession(for: referenceUUID),
-           let sessionID = liveSession.activeAgentSessionID
-        {
-            let hydrated = await agentModeVM.ensureSessionReady(tabID: liveSession.tabID)
-            let liveName = targetWindow.workspaceManager.composeTab(with: hydrated.tabID)?.name
-                ?? agentModeVM.sessionIndex[sessionID]?.name
-                ?? "Agent Session"
-            return HandoffSessionInfo(
-                sessionID: sessionID,
-                name: liveName,
-                transcript: hydrated.transcript,
-                sourceTabID: hydrated.tabID,
-                sourceTabName: liveName,
-                sourceAgentName: hydrated.selectedAgent.displayName,
-                sourceModelName: agentModeVM.modelDisplayName(
-                    rawModel: hydrated.selectedModelRaw,
-                    agentKind: hydrated.selectedAgent
-                ),
-                isLive: true
-            )
-        }
-
-        guard let persisted = try await AgentSessionDataService.shared.loadAgentSession(reference: reference, for: workspace) else {
-            throw MCPError.invalidParams("Session '\(reference)' was not found in the active workspace.")
-        }
-        let agentKind = persisted.agentKind.flatMap { AgentProviderKind(rawValue: $0) }
-        let agentName = agentKind?.displayName
-            ?? persisted.agentKind?.trimmingCharacters(in: .whitespacesAndNewlines)
-            ?? "Agent"
-        let modelRaw = persisted.agentModel?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveModelRaw = modelRaw?.isEmpty == false ? modelRaw! : AgentModel.defaultModel.rawValue
-        let modelName: String = {
-            guard let agentKind else { return modelRaw?.isEmpty == false ? modelRaw! : "unknown model" }
-            return agentModeVM.modelDisplayName(
-                rawModel: effectiveModelRaw,
-                agentKind: agentKind
-            )
-        }()
-        let transcript = persisted.transcript
-            ?? AgentTranscriptIO.importLegacyItems(persisted.items.map { $0.toItem() })
-        let sourceTabName = persisted.composeTabID.flatMap { targetWindow.workspaceManager.composeTab(with: $0)?.name }
-            ?? persisted.name
-        return HandoffSessionInfo(
-            sessionID: persisted.id,
-            name: persisted.name,
-            transcript: transcript,
-            sourceTabID: nil,
-            sourceTabName: sourceTabName,
-            sourceAgentName: agentName,
-            sourceModelName: modelName,
-            isLive: false
-        )
-    }
-
-    private func sessionSummaryObject(
-        sessionID: UUID?,
-        name: String,
-        lastModified: Date,
-        itemCount: Int,
-        agentRaw: String?,
-        modelRaw: String?,
-        stateRaw: String?,
-        isLive: Bool,
-        parentSessionID: UUID? = nil,
-        isMCPOriginated: Bool = false
-    ) -> [String: Value] {
-        let publicState = publicSessionState(raw: stateRaw)
-        var obj: [String: Value] = [
-            "session_id": sessionID.map { .string($0.uuidString) } ?? .null,
-            "name": .string(name),
-            "last_modified": .string(timestamp(lastModified)),
-            "item_count": .int(itemCount),
-            "state": publicState.map(Value.string) ?? .null,
-            "is_live": .bool(isLive)
-        ]
-        if let stateRaw, let publicState,
-           normalizedStateToken(stateRaw) != normalizedStateToken(publicState)
-        {
-            obj["raw_state"] = .string(stateRaw)
-        }
-        if agentRaw != nil || modelRaw != nil {
-            obj["agent"] = .object([
-                "id": agentRaw.map(Value.string) ?? .null,
-                "model": modelRaw.map(Value.string) ?? .null
-            ])
-        }
-        if let parentSessionID {
-            obj["parent_session_id"] = .string(parentSessionID.uuidString)
-        }
-        if isMCPOriginated {
-            obj["is_mcp_originated"] = .bool(true)
-        }
-        return obj
-    }
-
-    private func sessionStateMatches(object: [String: Value], filter: String) -> Bool {
-        let filterAliases = sessionStateAliases(for: filter)
-        guard !filterAliases.isEmpty else { return false }
-        let stateAliases = sessionStateAliases(for: object["state"]?.stringValue)
-        let rawStateAliases = sessionStateAliases(for: object["raw_state"]?.stringValue)
-        return !stateAliases.isDisjoint(with: filterAliases)
-            || !rawStateAliases.isDisjoint(with: filterAliases)
-    }
-
-    private func sessionStateAliases(for raw: String?) -> Set<String> {
-        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return [] }
-        let compact = normalizedStateToken(raw)
-        var aliases: Set<String> = [compact]
-        if let publicState = publicSessionState(raw: raw) {
-            aliases.insert(normalizedStateToken(publicState))
-        }
-        if aliases.contains(where: isWaitingStateToken) {
-            aliases.formUnion([
-                normalizedStateToken(AgentRunMCPSnapshot.Status.waitingForInput.rawValue),
-                normalizedStateToken(AgentSessionRunState.waitingForUser.rawValue),
-                normalizedStateToken(AgentSessionRunState.waitingForQuestion.rawValue),
-                normalizedStateToken(AgentSessionRunState.waitingForApproval.rawValue)
-            ])
-        }
-        return aliases
-    }
-
-    private func publicSessionState(raw stateRaw: String?) -> String? {
-        guard let stateRaw = stateRaw?.trimmingCharacters(in: .whitespacesAndNewlines), !stateRaw.isEmpty else { return nil }
-        if let runState = AgentSessionRunState(rawValue: stateRaw) {
-            switch runState {
-            case .waitingForUser, .waitingForQuestion, .waitingForApproval:
-                return AgentRunMCPSnapshot.Status.waitingForInput.rawValue
-            case .idle, .running, .completed, .cancelled, .failed:
-                return runState.rawValue
-            }
-        }
-        let compact = normalizedStateToken(stateRaw)
-        if isWaitingStateToken(compact) {
-            return AgentRunMCPSnapshot.Status.waitingForInput.rawValue
-        }
-        return stateRaw
-    }
-
-    private func normalizedStateToken(_ state: String) -> String {
-        state
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-            .replacingOccurrences(of: "_", with: "")
-            .replacingOccurrences(of: "-", with: "")
-    }
-
-    private func isWaitingStateToken(_ token: String) -> Bool {
-        [
-            normalizedStateToken(AgentRunMCPSnapshot.Status.waitingForInput.rawValue),
-            normalizedStateToken(AgentSessionRunState.waitingForUser.rawValue),
-            normalizedStateToken(AgentSessionRunState.waitingForQuestion.rawValue),
-            normalizedStateToken(AgentSessionRunState.waitingForApproval.rawValue)
-        ].contains(token)
-    }
-
-    private func parseBool(_ value: Value?, name: String, defaultValue: Bool) throws -> Bool {
-        guard let value else { return defaultValue }
-        guard let parsed = AgentMCPToolHelpers.parseBool(value) else {
-            throw MCPError.invalidParams("\(name) must be a boolean value.")
-        }
-        return parsed
-    }
-
-    private func clampedInt(
-        _ value: Value?,
-        name: String,
-        defaultValue: Int,
-        minValue: Int,
-        maxValue: Int
-    ) throws -> Int {
-        guard let value else { return defaultValue }
-        let parsed: Int?
-        switch value {
-        case let .int(intValue):
-            parsed = intValue
-        case let .double(doubleValue):
-            guard doubleValue.isFinite else { parsed = nil
-                break
-            }
-            parsed = Int(doubleValue)
-        case let .string(stringValue):
-            parsed = Int(stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
-        default:
-            parsed = nil
-        }
-        guard let parsed else {
-            throw MCPError.invalidParams("\(name) must be an integer.")
-        }
-        return min(max(parsed, minValue), maxValue)
-    }
-
-    private func writeHandoffPayload(
-        _ payload: String,
-        to rawPath: String,
-        overwrite: Bool
-    ) async throws -> (path: String, bytes: Int) {
-        let url = try resolveSafeOutputURL(rawPath, paramName: "output_path")
-        let data = Data(payload.utf8)
-        let bytes = data.count
-        try await Task.detached(priority: .utility) {
-            let fileManager = FileManager.default
-            var isDirectory: ObjCBool = false
-            if fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory) {
-                if isDirectory.boolValue {
-                    throw MCPError.invalidParams("output_path points to a directory: \(url.path)")
-                }
-                if !overwrite {
-                    throw MCPError.invalidParams("output_path already exists and overwrite=false: \(url.path)")
-                }
-            }
-            let parent = url.deletingLastPathComponent()
-            try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
-            let options: Data.WritingOptions = overwrite ? [.atomic] : [.withoutOverwriting]
-            do {
-                try data.write(to: url, options: options)
-            } catch {
-                if !overwrite, fileManager.fileExists(atPath: url.path) {
-                    throw MCPError.invalidParams("output_path already exists and overwrite=false: \(url.path)")
-                }
-                throw error
-            }
-        }.value
-        return (url.path, bytes)
-    }
-
-    private func resolveSafeOutputURL(_ rawPath: String, paramName: String) throws -> URL {
-        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            throw MCPError.invalidParams("\(paramName) must not be empty.")
-        }
-        guard trimmed.rangeOfCharacter(from: CharacterSet(charactersIn: "\0\n\r")) == nil else {
-            throw MCPError.invalidParams("\(paramName) must be a single filesystem path.")
-        }
-
-        let path: String
-        if trimmed == "~" {
-            path = FileManager.default.homeDirectoryForCurrentUser.path
-        } else if trimmed.hasPrefix("~/") {
-            path = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent(String(trimmed.dropFirst(2)))
-                .path
-        } else if trimmed.hasPrefix("~") {
-            throw MCPError.invalidParams("\(paramName) supports '~' or '~/' only; use an absolute path otherwise.")
-        } else {
-            path = trimmed
-        }
-        guard path.hasPrefix("/") else {
-            throw MCPError.invalidParams("\(paramName) must be absolute. CLI shorthand resolves relative paths before calling MCP.")
-        }
-        return URL(fileURLWithPath: path).standardizedFileURL
-    }
-
-    /// Resolves agent, model, and reasoning effort from pre-resolved selection + raw args.
-    private func resolvedModelAndEffort(
-        agentRaw: String?,
-        modelRaw: String?,
-        args: [String: Value]
-    ) -> (agent: String?, model: String?, effort: String?) {
-        let explicitEffort = normalizedString(args["reasoning_effort"])
-        if let explicitEffort {
-            return (agentRaw, modelRaw, explicitEffort)
-        }
-        let extracted = AgentExternalMCPRunStarter.extractReasoningEffort(from: modelRaw)
-        return (agentRaw, extracted.model, extracted.effort)
-    }
-
-    // MARK: - Delegated helpers (via AgentMCPToolHelpers)
-
-    private func requireNonEmptyString(_ value: Value?, name: String) throws -> String {
-        try AgentMCPToolHelpers.requireNonEmptyString(value, name: name)
-    }
-
-    private func normalizedString(_ value: Value?) -> String? {
-        AgentMCPToolHelpers.normalizedString(value)
-    }
-
-    private func timestamp(_ date: Date) -> String {
-        AgentMCPToolHelpers.timestamp(date)
     }
 }

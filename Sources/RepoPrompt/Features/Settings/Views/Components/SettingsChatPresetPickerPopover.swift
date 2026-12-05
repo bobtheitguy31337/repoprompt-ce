@@ -1,3 +1,5 @@
+import RepoPromptAIContracts
+import RepoPromptSettingsCore
 import SwiftUI
 
 struct SettingsChatPresetPickerPopover<Preview: View>: View {

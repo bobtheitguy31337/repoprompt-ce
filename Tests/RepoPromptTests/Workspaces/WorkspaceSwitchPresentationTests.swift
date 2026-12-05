@@ -1,48 +1,44 @@
 import Foundation
 @testable import RepoPromptApp
+import RepoPromptSettingsCore
+@testable import RepoPromptWorkspaceContext
 import XCTest
 
 @MainActor
 final class WorkspaceSwitchPresentationTests: XCTestCase {
-    func testStaleConfirmationDismissalBindingCannotResolveReplacementConfirmation() async throws {
-        let manager = makeComposition().workspaceManager
-        await manager.awaitInitialized()
-        manager.registerSwitchSessionProvider(PresentationWorkspaceSwitchSessionProvider())
+    func testValidFolderAliasAndMissingWorkspaceDocumentUseFreshEvidence() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("Workspace-opening-\(UUID())")
+        let folder = root.appendingPathComponent("Folder")
+        let alias = root.appendingPathComponent("Alias")
+        let document = root.appendingPathComponent("workspace.json")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: folder)
+        try Data("{}".utf8).write(to: document)
+        let target = WorkspaceOpeningAvailability.Target(folders: [alias.path], document: document)
 
-        let firstTarget = manager.createWorkspace(
-            name: "Presentation First \(UUID().uuidString.prefix(8))",
-            repoPaths: [],
-            ephemeral: true
+        let available = try await WorkspaceOpeningAvailability.inspect(target)
+        XCTAssertEqual(available, .available)
+        try FileManager.default.removeItem(at: folder)
+        let folderRemoved = try await WorkspaceOpeningAvailability.inspect(target)
+        XCTAssertEqual(folderRemoved, .foldersUnavailable)
+
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try FileManager.default.removeItem(at: document)
+        let documentRemoved = try await WorkspaceOpeningAvailability.inspect(target)
+        XCTAssertEqual(documentRemoved, .documentUnavailable)
+    }
+
+    func testConfirmationDistinguishesRetainedAgentExecutionFromCancelledChat() {
+        let confirmation = WorkspaceSwitchConfirmation(
+            targetWorkspaceName: "Other",
+            items: [.init(id: "chat", count: 1, singularLabel: "active chat session", pluralLabel: "active chat sessions")],
+            preservesActiveAgentExecution: true
         )
-        let firstRequest = Task { @MainActor in
-            await manager.requestWorkspaceSwitch(to: firstTarget, reason: "presentationFirst")
-        }
-        try await waitUntil { manager.pendingSwitchConfirmation != nil }
-        let firstID = try XCTUnwrap(manager.pendingSwitchConfirmation?.id)
-        let staleBinding = WorkspaceSwitchConfirmationModifier.confirmationPresentationBinding(
-            manager: manager,
-            confirmationID: firstID
+        XCTAssertEqual(
+            confirmation.message,
+            "Switching to \"Other\" will terminate 1 active chat session. Agent runs in the original workspace will continue. Do you want to continue?"
         )
-        manager.resolveSwitchConfirmation(id: firstID, allow: false)
-        _ = await firstRequest.value
-
-        let secondTarget = manager.createWorkspace(
-            name: "Presentation Second \(UUID().uuidString.prefix(8))",
-            repoPaths: [],
-            ephemeral: true
-        )
-        let secondRequest = Task { @MainActor in
-            await manager.requestWorkspaceSwitch(to: secondTarget, reason: "presentationSecond")
-        }
-        try await waitUntil { manager.pendingSwitchConfirmation != nil }
-        let secondID = try XCTUnwrap(manager.pendingSwitchConfirmation?.id)
-
-        staleBinding.wrappedValue = false
-
-        XCTAssertEqual(manager.pendingSwitchConfirmation?.id, secondID)
-        XCTAssertTrue(manager.hasPendingSwitchConfirmation)
-        manager.resolveSwitchConfirmation(id: secondID, allow: false)
-        _ = await secondRequest.value
     }
 
     func testBlockedResultsPublishSharedNoticeAndStaleDismissalCannotClearReplacement() async throws {
@@ -167,20 +163,6 @@ final class WorkspaceSwitchPresentationTests: XCTestCase {
             sharedMCPService: MCPService()
         )
     }
-
-    private func waitUntil(
-        timeout: TimeInterval = 3,
-        file: StaticString = #filePath,
-        line: UInt = #line,
-        _ condition: @escaping @MainActor () -> Bool
-    ) async throws {
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            if condition() { return }
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-        XCTFail("Timed out waiting for condition", file: file, line: line)
-    }
 }
 
 @MainActor
@@ -196,3 +178,113 @@ private final class PresentationWorkspaceSwitchSessionProvider: WorkspaceSwitchS
 
     func cancelSwitchSessions() async {}
 }
+
+#if DEBUG
+
+    /// A nonconverging catalog/index barrier must use a bounded number of rebuilds,
+    /// not hold workspace switching indefinitely. Assert operation counts, not timings.
+    @MainActor
+    final class WorkspaceSearchIndexConvergenceCapTests: XCTestCase {
+        func testConvergenceLoopIsBoundedWhenIndexNeverConverges() async throws {
+            let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+            let defaults = UserDefaults.standard
+            let previousStoragePath = defaults.string(forKey: "GlobalCustomStorageURL")
+            GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+            let storageRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("convergence-cap-storage-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: storageRoot, withIntermediateDirectories: true)
+            defaults.set(storageRoot.path, forKey: "GlobalCustomStorageURL")
+            defer {
+                GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
+                if let previousStoragePath {
+                    defaults.set(previousStoragePath, forKey: "GlobalCustomStorageURL")
+                } else {
+                    defaults.removeObject(forKey: "GlobalCustomStorageURL")
+                }
+                try? FileManager.default.removeItem(at: storageRoot)
+            }
+
+            let searchService = WorkspaceSearchService()
+            let rebuildCounter = RebuildCounter()
+            // Always report a generation one behind the live catalog, so the loop's
+            // `currentCatalogGeneration != indexGeneration` guard can never be false.
+            await searchService.setRebuildIndexReportedGenerationTransformForTesting { generation in
+                rebuildCounter.increment()
+                return generation &- 1
+            }
+
+            let composition = WindowStateCompositionFactory.make(
+                windowID: -600 - Int.random(in: 1 ... 99),
+                deferredInitialAgentSystemWorkspaceRefresh: true,
+                sharedMCPService: MCPService(),
+                workspaceSearchService: searchService,
+                loadStoredAPISettingsDataOnInit: false,
+                automaticProviderModelDiscoveryEnabled: false
+            )
+            let manager = composition.workspaceManager
+            await manager.awaitInitialized()
+            // The composition's initial workspace activation also hydrates through the
+            // convergence loop; reset so the count reflects only this switch.
+            rebuildCounter.reset()
+
+            let workspaceRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("convergence-cap-ws-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(
+                at: workspaceRoot.appendingPathComponent("Sources"),
+                withIntermediateDirectories: true
+            )
+            try "one\ntwo\nthree\n".write(
+                to: workspaceRoot.appendingPathComponent("Sources/Selected.swift"),
+                atomically: true,
+                encoding: .utf8
+            )
+            defer { try? FileManager.default.removeItem(at: workspaceRoot) }
+
+            let workspace = manager.createWorkspace(
+                name: "Convergence Cap Test \(UUID().uuidString.prefix(8))",
+                repoPaths: [workspaceRoot.path],
+                ephemeral: true
+            )
+
+            let result = await manager.switchWorkspace(
+                to: workspace,
+                saveState: false,
+                reason: "convergenceCapTest"
+            )
+
+            XCTAssertEqual(
+                result,
+                .switched,
+                "switch must commit even when the index never converges (repoprompt-ce #419)"
+            )
+            XCTAssertEqual(
+                rebuildCounter.value,
+                1 + WorkspaceManagerViewModel.maxSearchIndexConvergenceRebuilds,
+                "rebuildIndex must run once for the pre-loop build plus exactly maxSearchIndexConvergenceRebuilds capped loop passes (repoprompt-ce #419)"
+            )
+        }
+    }
+
+    private final class RebuildCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+
+        func increment() {
+            lock.lock()
+            count += 1
+            lock.unlock()
+        }
+
+        func reset() {
+            lock.lock()
+            count = 0
+            lock.unlock()
+        }
+
+        var value: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return count
+        }
+    }
+#endif

@@ -36,15 +36,16 @@ struct ChatMessagesView: View {
     /// Controls which message actions this transcript presentation exposes.
     let actionPolicy: ChatTranscriptActionPolicy
 
-    private let contentAnimationDuration: Double = 0.2
+    /// Supplied only by the multi-Oracle result popover; exact reply identity gates its footer.
+    let oracleResult: OracleMemberPresentation?
 
     /// Tracks if we're near the bottom of the scrollable area.
     @State private var isNearBottom = false
 
     @State private var didChatChange = false
 
-    @State private var scrollDebounceWorkItem: DispatchWorkItem? = nil
     @State private var scrollWorkGate = WorkItemGate()
+    @State private var transcriptRevision = 0
 
     @State private var loadingSessionID: UUID?
     @State private var pinnedOverrideSessionID: UUID?
@@ -67,7 +68,8 @@ struct ChatMessagesView: View {
         showsScrollControls: Bool = true,
         autoScrollOnAppear: Bool = true,
         sessionIDOverride: UUID? = nil,
-        actionPolicy: ChatTranscriptActionPolicy = .standard
+        actionPolicy: ChatTranscriptActionPolicy = .standard,
+        oracleResult: OracleMemberPresentation? = nil
     ) {
         self.viewModel = viewModel
         _autoScrollEnabled = autoScrollEnabled
@@ -76,6 +78,7 @@ struct ChatMessagesView: View {
         self.autoScrollOnAppear = autoScrollOnAppear
         self.sessionIDOverride = sessionIDOverride
         self.actionPolicy = actionPolicy
+        self.oracleResult = oracleResult
     }
 
     private var renderedSessionID: UUID? {
@@ -84,7 +87,7 @@ struct ChatMessagesView: View {
 
     private var renderedMessages: [AIChatMessage] {
         guard let sessionIDOverride else { return viewModel.messages }
-        _ = viewModel.messageStoreRevision
+        _ = transcriptRevision
         return viewModel.messagesSnapshot(for: sessionIDOverride)
     }
 
@@ -132,6 +135,9 @@ struct ChatMessagesView: View {
                     scrollToBottom(proxy, true, false)
                 }
             }
+            .onReceive(viewModel.transcriptChanges(for: sessionIDOverride)) { _ in
+                transcriptRevision &+= 1
+            }
             .task(id: sessionIDOverride) {
                 guard let sessionIDOverride else {
                     loadingSessionID = nil
@@ -139,13 +145,15 @@ struct ChatMessagesView: View {
                     return
                 }
                 pinOverrideSession(sessionIDOverride)
+                didChatChange = autoScrollOnAppear && renderedMessages.isEmpty
                 loadingSessionID = sessionIDOverride
                 _ = await viewModel.ensureSessionMessagesLoaded(sessionIDOverride)
-                if loadingSessionID == sessionIDOverride {
+                if !Task.isCancelled, loadingSessionID == sessionIDOverride {
                     loadingSessionID = nil
                 }
             }
             .onDisappear {
+                scrollWorkGate.cancel()
                 loadingSessionID = nil
                 releasePinnedOverrideSession()
             }
@@ -175,6 +183,8 @@ struct ChatMessagesView: View {
 
             // If the session changes, we reset layout, re-enable auto-scroll (if allowed), and scroll down.
             .onChange(of: renderedSessionID) { _, _ in
+                guard sessionIDOverride == nil else { return }
+                scrollWorkGate.cancel()
                 didChatChange = true
                 refreshToken = UUID() // force view refresh
                 if isRenderedSessionStreaming {
@@ -199,7 +209,9 @@ struct ChatMessagesView: View {
             }
             .onScrollPhaseChange { _, newPhase in
                 if newPhase == .interacting {
-                    // User manually scrolled => disable auto-scroll
+                    // Manual scrolling takes precedence over a queued follow request.
+                    scrollWorkGate.cancel()
+                    didChatChange = false
                     setAutoScrollEnabled(false)
                 }
             }
@@ -223,17 +235,25 @@ struct ChatMessagesView: View {
     }
 
     private func messagesStack() -> some View {
-        VStack(alignment: .leading, spacing: 20) {
-            topSentinel
-            ForEach(renderedMessages) { message in
-                MessageBubble(
-                    message: message,
-                    viewModel: viewModel,
-                    isLatestMessage: message.id == renderedMessages.last?.id,
-                    actionPolicy: actionPolicy
-                )
-                .id(message.id)
-                .animation(.default, value: message.revisionCount)
+        // Lazy so only visible rows are materialized; an eager VStack built the entire
+        // transcript every scroll frame, which dominated main-thread layout/CA work.
+        // Read the rendered messages and latest id once so both stay coherent.
+        let messages = renderedMessages
+        let latestMessageID = messages.last?.id
+        return VStack(alignment: .leading, spacing: 20) {
+            LazyVStack(alignment: .leading, spacing: 20) {
+                topSentinel
+                ForEach(messages) { message in
+                    MessageBubble(
+                        message: message,
+                        viewModel: viewModel,
+                        isLatestMessage: message.id == latestMessageID,
+                        actionPolicy: actionPolicy,
+                        oracleElapsedSeconds: oracleResult?.completedElapsedSeconds(for: message)
+                    )
+                    .id(message.id)
+                    .animation(.default, value: message.revisionCount)
+                }
             }
             bottomTarget
             versionedBottomSentinel
@@ -321,21 +341,17 @@ struct ChatMessagesView: View {
 
     /// Scrolls to the "bottomTarget" with an animation.
     private func scrollToBottom(_ proxy: ScrollViewProxy, _ didChange: Bool, _ animate: Bool = true) {
-        // Cancel any pending scroll work.
-        scrollDebounceWorkItem?.cancel()
-        scrollWorkGate.cancel()
-
         let delay = didChange ? 0 : 0.2
 
         // Schedule the scroll call with a short delay.
         if animate {
-            scrollDebounceWorkItem = scrollWorkGate.schedule(after: delay) {
+            scrollWorkGate.schedule(after: delay) {
                 withAnimation(.easeOut(duration: 0.2)) {
                     proxy.scrollTo("bottomSentinel", anchor: .bottom)
                 }
             }
         } else {
-            scrollDebounceWorkItem = scrollWorkGate.schedule(after: delay) {
+            scrollWorkGate.schedule(after: delay) {
                 proxy.scrollTo("bottomSentinel", anchor: .bottom)
             }
         }

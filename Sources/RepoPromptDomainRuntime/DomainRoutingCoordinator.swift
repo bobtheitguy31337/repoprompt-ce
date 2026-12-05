@@ -45,6 +45,17 @@ package enum DomainBinding: Codable, Equatable {
     case context(DomainContextIdentity, explicit: Bool)
     case appPresentationWindow(Int)
     case runScoped(runID: UUID, context: DomainContextIdentity)
+    /// App-managed canonical host run; resolves against canonical records, never read overlays.
+    case canonicalRunScoped(runID: UUID, context: DomainContextIdentity)
+    /// App-managed saved carrier; never a presentation context or direct-headless launch token.
+    case savedRunScoped(runID: UUID, context: DomainContextIdentity, sessionID: UUID)
+
+    var isRunScoped: Bool {
+        switch self {
+        case .runScoped, .canonicalRunScoped, .savedRunScoped: true
+        default: false
+        }
+    }
 }
 
 package extension DomainBinding {
@@ -89,6 +100,10 @@ package struct DomainRunLaunchToken {
 
 package struct DomainRunLaunchReservationRequest {
     package let runID: UUID
+    package let launchID: UUID
+    package let oracleGroupID: OracleGroupID?
+    package let oracleLaneID: OracleLaneID?
+    package let oracleGroupClaimID: UUID?
     package let context: DomainContextIdentity
     package let expectedContextRevision: UInt64
     package let windowID: Int?
@@ -102,6 +117,10 @@ package struct DomainRunLaunchReservationRequest {
 
     package init(
         runID: UUID,
+        launchID: UUID = UUID(),
+        oracleGroupID: OracleGroupID? = nil,
+        oracleLaneID: OracleLaneID? = nil,
+        oracleGroupClaimID: UUID? = nil,
         context: DomainContextIdentity,
         expectedContextRevision: UInt64,
         windowID: Int?,
@@ -114,6 +133,10 @@ package struct DomainRunLaunchReservationRequest {
         lifetime: Duration = .seconds(60)
     ) {
         self.runID = runID
+        self.launchID = launchID
+        self.oracleGroupID = oracleGroupID
+        self.oracleLaneID = oracleLaneID
+        self.oracleGroupClaimID = oracleGroupClaimID
         self.context = context
         self.expectedContextRevision = expectedContextRevision
         self.windowID = windowID
@@ -129,15 +152,27 @@ package struct DomainRunLaunchReservationRequest {
 
 package struct DomainRunLaunchRedemption: Equatable {
     package let binding: DomainConnectionBindingSnapshot
+    package let launchID: UUID
+    package let oracleGroupID: OracleGroupID?
+    package let oracleLaneID: OracleLaneID?
+    package let oracleGroupClaimID: UUID?
     package let restrictedTools: Set<String>
     package let additionalTools: Set<String>
 
     package init(
         binding: DomainConnectionBindingSnapshot,
+        launchID: UUID,
+        oracleGroupID: OracleGroupID? = nil,
+        oracleLaneID: OracleLaneID? = nil,
+        oracleGroupClaimID: UUID? = nil,
         restrictedTools: Set<String>,
         additionalTools: Set<String>
     ) {
         self.binding = binding
+        self.launchID = launchID
+        self.oracleGroupID = oracleGroupID
+        self.oracleLaneID = oracleLaneID
+        self.oracleGroupClaimID = oracleGroupClaimID
         self.restrictedTools = restrictedTools
         self.additionalTools = additionalTools
     }
@@ -157,6 +192,8 @@ package enum DomainRunLaunchTokenError: Error, Equatable {
     case runtimeStopped
     case contextUnavailable
     case staleContextRevision(expected: UInt64, actual: UInt64)
+    case runContextConflict
+    case incompleteOracleIdentity
     case randomGenerationFailed
 }
 
@@ -190,6 +227,7 @@ package actor DomainRoutingCoordinator {
     private var connections: [UUID: DomainConnectionBindingSnapshot] = [:]
     private var nextConnectionGeneration: [UUID: UInt64] = [:]
     private var pendingRunContexts: [UUID: DomainContextIdentity] = [:]
+    private var pendingLaunchCountsByRunID: [UUID: Int] = [:]
     private var tokenRecords: [String: TokenRecord] = [:]
     private var tokenDigestsByID: [UUID: String] = [:]
     private var tokenIssueOrder: [String] = []
@@ -220,6 +258,15 @@ package actor DomainRoutingCoordinator {
         )
     }
 
+    /// Point lookup for route-owner validation; tool dispatch must not snapshot all connections.
+    package func windowDescriptor(windowID: Int) -> DomainWindowDescriptor? {
+        windows[windowID]
+    }
+
+    package func windowDescriptors(for routeIDs: [Int]) -> [DomainWindowDescriptor] {
+        routeIDs.compactMap { windows[$0] }
+    }
+
     /// Returns the coordinator-owned registration token for the live connection incarnation.
     /// Callers must never synthesize a generation from transport lifecycle counters.
     package func currentRegistration(connectionID: UUID) throws -> DomainConnectionRegistration {
@@ -232,6 +279,12 @@ package actor DomainRoutingCoordinator {
     package func resolveReadContext(
         connection registration: DomainConnectionRegistration
     ) async throws -> DomainReadContextHandle {
+        try await resolveReadContextWithWorkspace(connection: registration).handle
+    }
+
+    package func resolveReadContextWithWorkspace(
+        connection registration: DomainConnectionRegistration
+    ) async throws -> (handle: DomainReadContextHandle, workspace: DomainWorkspaceSnapshot) {
         guard registration.runtimeID == identity.runtimeID else {
             throw DomainReadContextResolutionError.runtimeGenerationMismatch
         }
@@ -253,6 +306,43 @@ package actor DomainRoutingCoordinator {
         case let .runScoped(runID, context):
             contextIdentity = context
             bindingKind = .runScoped(runID: runID)
+        case let .canonicalRunScoped(runID, context):
+            guard let resolved = await canonicalContextSnapshot(context) else {
+                throw DomainReadContextResolutionError.contextUnavailable
+            }
+            if case .removed = resolved.context.health {
+                throw DomainReadContextResolutionError.contextRemoved
+            }
+            guard !isStopped, connections[registration.connectionID] == current else {
+                throw DomainReadContextResolutionError.staleConnectionGeneration
+            }
+            let handle = DomainReadContextHandle(
+                runtimeID: identity.runtimeID,
+                runtimeGeneration: identity.lifecycleGeneration,
+                connectionID: registration.connectionID,
+                connectionGeneration: registration.generation,
+                context: context,
+                workspaceRevision: resolved.workspace.revisions.workingRevision,
+                contextRevision: resolved.context.revisions.workingRevision,
+                routingRevision: revision,
+                bindingKind: .canonicalRunScoped(runID: runID)
+            )
+            return (handle, resolved.workspace)
+        case let .savedRunScoped(runID, context, sessionID):
+            guard let workspace = await savedCarrierWorkspace(context, sessionID: sessionID) else {
+                throw DomainReadContextResolutionError.contextUnavailable
+            }
+            guard !isStopped, connections[registration.connectionID] == current else {
+                throw DomainReadContextResolutionError.staleConnectionGeneration
+            }
+            let handle = DomainReadContextHandle(
+                runtimeID: identity.runtimeID, runtimeGeneration: identity.lifecycleGeneration,
+                connectionID: registration.connectionID, connectionGeneration: registration.generation,
+                context: context, workspaceRevision: workspace.revisions.workingRevision,
+                contextRevision: workspace.revisions.workingRevision, routingRevision: revision,
+                bindingKind: .savedRunScoped(runID: runID, sessionID: sessionID)
+            )
+            return (handle, workspace)
         case let .appPresentationWindow(windowID):
             guard let window = windows[windowID], !window.isClosing else {
                 throw DomainReadContextResolutionError.presentationWindowUnavailable
@@ -277,7 +367,7 @@ package actor DomainRoutingCoordinator {
         if case .removed = context.health {
             throw DomainReadContextResolutionError.contextRemoved
         }
-        return DomainReadContextHandle(
+        let handle = DomainReadContextHandle(
             runtimeID: identity.runtimeID,
             runtimeGeneration: identity.lifecycleGeneration,
             connectionID: registration.connectionID,
@@ -288,6 +378,25 @@ package actor DomainRoutingCoordinator {
             routingRevision: revision,
             bindingKind: bindingKind
         )
+        return (handle, workspace)
+    }
+
+    private func canonicalContextSnapshot(
+        _ context: DomainContextIdentity
+    ) async -> (workspace: DomainWorkspaceSnapshot, context: DomainContextSnapshot)? {
+        guard let workspace = await contextStore.canonicalWorkspaceSnapshot(context.workspaceID),
+              workspace.health != .removed,
+              let matched = workspace.contexts.first(where: { $0.metadata.identity == context })
+        else { return nil }
+        return (workspace, matched)
+    }
+
+    private func savedCarrierWorkspace(_ context: DomainContextIdentity, sessionID: UUID) async -> DomainWorkspaceSnapshot? {
+        guard let workspace = await contextStore.canonicalWorkspaceSnapshot(context.workspaceID), workspace.health != .removed else { return nil }
+        let claims = workspace.document.metadata.agentIdentityClaims
+        guard claims.count(where: { $0.tabID == context.contextID }) == 1,
+              !claims.contains(where: { $0.tabID != context.contextID && $0.activeAgentSessionID == sessionID }) else { return nil }
+        return workspace
     }
 
     /// Revalidates only the authority actually consumed by a read: runtime generation,
@@ -451,6 +560,14 @@ package actor DomainRoutingCoordinator {
         switch binding {
         case let .context(context, _), let .runScoped(_, context):
             contextExists = await contextStore.snapshot(context) != nil
+        case let .canonicalRunScoped(_, context):
+            if let resolved = await canonicalContextSnapshot(context), resolved.context.health != .removed {
+                contextExists = true
+            } else {
+                contextExists = false
+            }
+        case let .savedRunScoped(_, context, sessionID):
+            contextExists = await savedCarrierWorkspace(context, sessionID: sessionID) != nil
         case .appPresentationWindow, .unbound:
             break
         }
@@ -465,13 +582,12 @@ package actor DomainRoutingCoordinator {
         guard expectedBinding == nil || current.binding == expectedBinding else {
             return finish(operationID, disposition: .conflict, diagnostic: "connection_binding_mismatch")
         }
-        if case .runScoped = current.binding,
-           current.binding != binding
+        if current.binding.isRunScoped, current.binding != binding
         {
             return finish(operationID, disposition: .rejected, diagnostic: "run_scoped_binding_is_immutable")
         }
         switch binding {
-        case .context, .runScoped:
+        case .context, .runScoped, .canonicalRunScoped, .savedRunScoped:
             guard contextExists else {
                 return finish(operationID, disposition: .rejected, diagnostic: "context_unavailable")
             }
@@ -497,6 +613,14 @@ package actor DomainRoutingCoordinator {
         _ request: DomainRunLaunchReservationRequest
     ) async throws -> DomainRunLaunchToken {
         guard !isStopped else { throw DomainRunLaunchTokenError.runtimeStopped }
+        let oracleIdentityCount = [
+            request.oracleGroupID != nil,
+            request.oracleLaneID != nil,
+            request.oracleGroupClaimID != nil,
+        ].count(where: { $0 })
+        guard oracleIdentityCount == 0 || oracleIdentityCount == 3 else {
+            throw DomainRunLaunchTokenError.incompleteOracleIdentity
+        }
         guard let context = await contextStore.snapshot(request.context) else {
             throw DomainRunLaunchTokenError.contextUnavailable
         }
@@ -506,6 +630,13 @@ package actor DomainRoutingCoordinator {
                 expected: request.expectedContextRevision,
                 actual: context.revisions.workingRevision
             )
+        }
+        let now = clock.now
+        sweepExpiredTokens(now: now)
+        if pendingLaunchCountsByRunID[request.runID, default: 0] > 0,
+           pendingRunContexts[request.runID] != request.context
+        {
+            throw DomainRunLaunchTokenError.runContextConflict
         }
         var bytes = [UInt8](repeating: 0, count: 32)
         #if canImport(Security)
@@ -523,9 +654,7 @@ package actor DomainRoutingCoordinator {
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
         let digest = DomainContentDigest.sha256(Data(material.utf8))
-        let now = clock.now
         let tokenID = UUID()
-        sweepExpiredTokens(now: now)
         tokenRecords[digest] = TokenRecord(
             tokenID: tokenID,
             digest: digest,
@@ -538,6 +667,7 @@ package actor DomainRoutingCoordinator {
         tokenIssueOrder.append(digest)
         enforceTokenCapacity()
         pendingRunContexts[request.runID] = request.context
+        pendingLaunchCountsByRunID[request.runID, default: 0] += 1
         revision &+= 1
         metrics.record(DomainRuntimeMetric(
             phase: .backend,
@@ -546,7 +676,9 @@ package actor DomainRoutingCoordinator {
                 "runtime_id": identity.runtimeID.uuidString,
                 "runtime_generation": "\(identity.lifecycleGeneration)",
                 "routing_revision": "\(revision)",
-                "run_id": request.runID.uuidString
+                "run_id": request.runID.uuidString,
+                "launch_id": request.launchID.uuidString,
+                "oracle_lane": request.oracleLaneID.map { "\($0.index)" } ?? "none"
             ]
         ))
         return DomainRunLaunchToken(tokenID: tokenID, material: material)
@@ -573,7 +705,7 @@ package actor DomainRoutingCoordinator {
         }
         guard clock.now < record.expiresAt else {
             record.state = .revoked
-            pendingRunContexts.removeValue(forKey: record.request.runID)
+            releasePendingLaunch(for: record.request.runID)
             tokenRecords[digest] = record
             return .expired
         }
@@ -604,10 +736,14 @@ package actor DomainRoutingCoordinator {
         connections[connectionID] = binding
         record.state = .consumed
         tokenRecords[digest] = record
-        pendingRunContexts.removeValue(forKey: record.request.runID)
+        releasePendingLaunch(for: record.request.runID)
         revision &+= 1
         return .accepted(DomainRunLaunchRedemption(
             binding: binding,
+            launchID: record.request.launchID,
+            oracleGroupID: record.request.oracleGroupID,
+            oracleLaneID: record.request.oracleLaneID,
+            oracleGroupClaimID: record.request.oracleGroupClaimID,
             restrictedTools: record.request.restrictedTools,
             additionalTools: record.request.additionalTools
         ))
@@ -615,9 +751,9 @@ package actor DomainRoutingCoordinator {
 
     package func revokeLaunchToken(_ tokenID: UUID) {
         guard !isStopped else { return }
-        if let digest = tokenDigestsByID[tokenID], var record = tokenRecords[digest] {
+        if let digest = tokenDigestsByID[tokenID], var record = tokenRecords[digest], record.state == .active {
             record.state = .revoked
-            pendingRunContexts.removeValue(forKey: record.request.runID)
+            releasePendingLaunch(for: record.request.runID)
             tokenRecords[digest] = record
         }
         revision &+= 1
@@ -629,7 +765,7 @@ package actor DomainRoutingCoordinator {
         guard !tokenRecords.isEmpty else { return }
         for (digest, record) in tokenRecords where now >= record.expiresAt {
             if record.state == .active {
-                pendingRunContexts.removeValue(forKey: record.request.runID)
+                releasePendingLaunch(for: record.request.runID)
             }
             removeTokenRecord(digest: digest)
         }
@@ -642,7 +778,7 @@ package actor DomainRoutingCoordinator {
             tokenIssueOrderHead += 1
             guard let record = tokenRecords[digest] else { continue }
             if record.state == .active {
-                pendingRunContexts.removeValue(forKey: record.request.runID)
+                releasePendingLaunch(for: record.request.runID)
             }
             removeTokenRecord(digest: digest)
         }
@@ -665,6 +801,16 @@ package actor DomainRoutingCoordinator {
         (tokenRecords.count, tokenIssueOrder.count, pendingRunContexts.count)
     }
 
+    private func releasePendingLaunch(for runID: UUID) {
+        guard let count = pendingLaunchCountsByRunID[runID] else { return }
+        if count <= 1 {
+            pendingLaunchCountsByRunID.removeValue(forKey: runID)
+            pendingRunContexts.removeValue(forKey: runID)
+        } else {
+            pendingLaunchCountsByRunID[runID] = count - 1
+        }
+    }
+
     private func removeTokenRecord(digest: String) {
         guard let record = tokenRecords.removeValue(forKey: digest) else { return }
         tokenDigestsByID.removeValue(forKey: record.tokenID)
@@ -680,6 +826,7 @@ package actor DomainRoutingCoordinator {
             }
         }
         pendingRunContexts.removeAll()
+        pendingLaunchCountsByRunID.removeAll()
         windows.removeAll()
         connections.removeAll()
         revision &+= 1

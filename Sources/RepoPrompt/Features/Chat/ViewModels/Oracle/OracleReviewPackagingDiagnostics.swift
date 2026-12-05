@@ -1,11 +1,9 @@
 import CryptoKit
 import Foundation
-
-enum OracleSendOrigin: String {
-    case askOracle
-    case oracleSend
-    case compatibility
-}
+import RepoPromptAIContracts
+import RepoPromptFoundation
+import RepoPromptShared
+import RepoPromptWorkspaceContext
 
 #if DEBUG
     struct OracleReviewPackagingContentFingerprint: Equatable {
@@ -112,11 +110,15 @@ enum OracleSendOrigin: String {
     }
 
     enum OracleReviewPackagingDiagnostics {
-        @TaskLocal static var current: OracleReviewPackagingTraceContext?
+        // Boxed: runtime-sized payloads must not use `@TaskLocal` directly (#1039).
+        static let currentTaskLocal = BoxedTaskLocal<OracleReviewPackagingTraceContext?>(nil)
+        static var current: OracleReviewPackagingTraceContext? {
+            currentTaskLocal.get()
+        }
 
         @MainActor
         static func makeTraceContext(
-            tabContext: OracleViewModel.OracleSendTabContext?,
+            tabContext: OracleSendTabContext?,
             observer: OracleReviewPackagingTraceContext.Observer?
         ) -> OracleReviewPackagingTraceContext? {
             guard let tabContext, let observer else { return nil }
@@ -163,7 +165,7 @@ enum OracleSendOrigin: String {
             operation: () async throws -> T
         ) async rethrows -> T {
             guard let trace else { return try await operation() }
-            return try await $current.withValue(trace) {
+            return try await currentTaskLocal.withValue(trace) {
                 trace.observer(.contextFrozen(
                     correlationID: trace.correlationID,
                     snapshot: trace.frozenSnapshot

@@ -1,183 +1,11 @@
 import Foundation
+import RepoPromptAIContracts
 
 enum CodexAgentToolPreferences {
-    enum AppServerRequestValueStyle: CaseIterable {
-        case configStyle
-        case camelCase
-    }
-
-    enum ApprovalPolicy: CaseIterable {
-        case onRequest
-        case unlessTrusted
-        case never
-
-        var displayName: String {
-            switch self {
-            case .onRequest:
-                "On Request"
-            case .unlessTrusted:
-                "Unless Trusted"
-            case .never:
-                "Never"
-            }
-        }
-
-        var persistedValue: String {
-            switch self {
-            case .onRequest:
-                "on-request"
-            case .unlessTrusted:
-                "unless-trusted"
-            case .never:
-                "never"
-            }
-        }
-
-        func appServerRequestValue(style: AppServerRequestValueStyle) -> String {
-            switch style {
-            case .configStyle:
-                switch self {
-                case .onRequest:
-                    "on-request"
-                case .unlessTrusted:
-                    "untrusted"
-                case .never:
-                    "never"
-                }
-            case .camelCase:
-                switch self {
-                case .onRequest:
-                    "onRequest"
-                case .unlessTrusted:
-                    "unlessTrusted"
-                case .never:
-                    "never"
-                }
-            }
-        }
-
-        init?(storedValue: String) {
-            switch storedValue {
-            case "onRequest", "on-request":
-                self = .onRequest
-            case "onFailure", "on-failure":
-                self = .onRequest
-            case "unlessTrusted", "unless-trusted", "untrusted":
-                self = .unlessTrusted
-            case "never":
-                self = .never
-            default:
-                return nil
-            }
-        }
-    }
-
-    enum SandboxMode: CaseIterable {
-        case readOnly
-        case workspaceWrite
-        case dangerFullAccess
-
-        var displayName: String {
-            switch self {
-            case .readOnly:
-                "Read Only"
-            case .workspaceWrite:
-                "Workspace Write"
-            case .dangerFullAccess:
-                "Danger Full Access"
-            }
-        }
-
-        var persistedValue: String {
-            switch self {
-            case .readOnly:
-                "read-only"
-            case .workspaceWrite:
-                "workspace-write"
-            case .dangerFullAccess:
-                "danger-full-access"
-            }
-        }
-
-        func appServerRequestValue(style: AppServerRequestValueStyle) -> String {
-            switch style {
-            case .configStyle:
-                switch self {
-                case .readOnly:
-                    "read-only"
-                case .workspaceWrite:
-                    "workspace-write"
-                case .dangerFullAccess:
-                    "danger-full-access"
-                }
-            case .camelCase:
-                switch self {
-                case .readOnly:
-                    "readOnly"
-                case .workspaceWrite:
-                    "workspaceWrite"
-                case .dangerFullAccess:
-                    "dangerFullAccess"
-                }
-            }
-        }
-
-        init?(storedValue: String) {
-            switch storedValue {
-            case "readOnly", "read-only":
-                self = .readOnly
-            case "workspaceWrite", "workspace-write":
-                self = .workspaceWrite
-            case "dangerFullAccess", "danger-full-access":
-                self = .dangerFullAccess
-            default:
-                return nil
-            }
-        }
-    }
-
-    enum ApprovalReviewer: CaseIterable {
-        case user
-        case autoReview
-
-        var displayName: String {
-            switch self {
-            case .user:
-                "User"
-            case .autoReview:
-                "Auto Review"
-            }
-        }
-
-        var persistedValue: String {
-            switch self {
-            case .user:
-                "user"
-            case .autoReview:
-                "auto-review"
-            }
-        }
-
-        var appServerRequestValue: String {
-            switch self {
-            case .user:
-                "user"
-            case .autoReview:
-                "auto_review"
-            }
-        }
-
-        init?(storedValue: String) {
-            switch storedValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-            case "user":
-                self = .user
-            case "autoreview", "auto-review", "auto_review", "guardian_subagent", "guardiansubagent":
-                self = .autoReview
-            default:
-                return nil
-            }
-        }
-    }
+    typealias AppServerRequestValueStyle = CodexAppServerRequestValueStyle
+    typealias ApprovalPolicy = CodexApprovalPolicy
+    typealias SandboxMode = CodexSandboxMode
+    typealias ApprovalReviewer = CodexApprovalReviewer
 
     enum PermissionLevel: String, CaseIterable {
         case readOnly
@@ -249,6 +77,45 @@ enum CodexAgentToolPreferences {
         let sandboxMode: SandboxMode
         let approvalReviewer: ApprovalReviewer
         let enabledMCPServerNames: Set<String>
+    }
+
+    typealias RequestPermissions = (
+        approvalPolicy: ApprovalPolicy,
+        sandboxMode: SandboxMode,
+        approvalReviewer: ApprovalReviewer
+    )
+
+    /// Resolves Codex launch and request decisions through the canonical secure store.
+    struct SecurePermissionReader {
+        private let secureStore: AgentPermissionSecureStore
+
+        init(secureStore: AgentPermissionSecureStore = .shared) {
+            self.secureStore = secureStore
+        }
+
+        func snapshot(for entries: [MCPIntegrationHelper.CodexServerEntry]) async -> Snapshot {
+            let document = await secureStore.readOffMain { $0.codexPermissions() }
+            return Snapshot(
+                bashToolEnabled: document.bashToolEnabled ?? false,
+                searchToolEnabled: CodexAgentToolPreferences.searchToolEnabled(),
+                approvalPolicy: document.approvalPolicy(),
+                sandboxMode: document.sandboxMode(),
+                approvalReviewer: document.approvalReviewer(),
+                enabledMCPServerNames: CodexAgentToolPreferences.enabledMCPServerNames(for: entries, document: document)
+            )
+        }
+
+        func prepareRequestPermissions() async {
+            _ = await secureStore.readOffMain { $0.codexPermissions() }
+        }
+
+        func cachedRequestPermissions() -> RequestPermissions {
+            guard let document = secureStore.cachedCodexPermissions() else {
+                // Invalidation after preparation must never broaden the in-flight turn's access.
+                return (.onRequest, .readOnly, .user)
+            }
+            return (document.approvalPolicy(), document.sandboxMode(), document.approvalReviewer())
+        }
     }
 
     private static let bashToolEnabledKey = "codexAgentTools.bash.enabled"
@@ -530,6 +397,10 @@ enum CodexAgentToolPreferences {
         return storedMCPServerToggles(defaults: defaults)[key] ?? false
     }
 
+    static func mcpServerEnabled(normalizedName: String, document: SecureCodexPermissionDocument) -> Bool {
+        isRepoPromptServer(normalizedName) || document.mcpServerEnabled(normalizedName: normalizedName)
+    }
+
     static func setMCPServerEnabled(
         normalizedName: String,
         isEnabled: Bool,
@@ -553,6 +424,26 @@ enum CodexAgentToolPreferences {
         defaults.set(toggles, forKey: mcpServerTogglesKey)
     }
 
+    /// A removed server may leave an old enabled toggle behind. New imports never inherit it.
+    static func disableImportedMCPServers(_ names: [String], defaults: UserDefaults = .standard, secureStore: AgentPermissionSecureStore? = nil) -> Bool {
+        let keys = names.filter { !MCPIntegrationHelper.isReservedMCPServerIdentifier($0) }.map(normalizedKey)
+        if let store = resolvedSecureStore(defaults: defaults, secureStore: secureStore) {
+            return store.updateCodexPermissions { document in
+                var toggles = document.mcpServerTogglesByNormalizedName ?? [:]
+                for key in keys {
+                    toggles[key] = false
+                }
+                document.mcpServerTogglesByNormalizedName = toggles
+            }
+        }
+        var toggles = storedMCPServerToggles(defaults: defaults)
+        for key in keys {
+            toggles[key] = false
+        }
+        defaults.set(toggles, forKey: mcpServerTogglesKey)
+        return true
+    }
+
     static func enabledMCPServerNames(
         for entries: [MCPIntegrationHelper.CodexServerEntry],
         defaults: UserDefaults = .standard,
@@ -565,6 +456,15 @@ enum CodexAgentToolPreferences {
             }
         }
         return enabled
+    }
+
+    static func enabledMCPServerNames(
+        for entries: [MCPIntegrationHelper.CodexServerEntry],
+        document: SecureCodexPermissionDocument
+    ) -> Set<String> {
+        Set(entries.lazy.filter {
+            mcpServerEnabled(normalizedName: $0.normalizedName, document: document)
+        }.map(\.normalizedName)).union([MCPIntegrationHelper.repoPromptMCPServerName])
     }
 
     private static func storedMCPServerToggles(defaults: UserDefaults) -> [String: Bool] {

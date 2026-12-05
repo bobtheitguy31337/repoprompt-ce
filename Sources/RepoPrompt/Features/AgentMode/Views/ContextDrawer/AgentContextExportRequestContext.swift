@@ -1,9 +1,23 @@
 import Combine
 import Foundation
+import RepoPromptSettingsCore
+import RepoPromptVCS
+import RepoPromptWorkspaceContext
 
 struct AgentContextSelectionMutationTarget {
     let identity: WorkspaceSelectionIdentity
     let expectedSelection: StoredSelection
+}
+
+/// One immutable projection for a selected-files SwiftUI render transaction.
+///
+/// Constructing the export source resolves persistent worktree-binding authority. Keeping the
+/// source and its derived values together lets one body evaluation reuse that resolution without
+/// caching authority across mutations or event-handler transactions.
+struct AgentContextExportRenderSnapshot {
+    let source: AgentContextExportSource
+    let selectionSummary: AgentContextSelectionSummary
+    let modelRequestIdentity: AgentSelectedFilesModelIdentity
 }
 
 @MainActor
@@ -35,7 +49,7 @@ struct AgentContextExportViewContext {
             await AgentContextExportResolver.lookupContext(source: source, store: store)
         },
         completeGitDiffResolver: @escaping CompleteGitDiffResolver = { rootPath, compareIntent in
-            await AgentContextExportViewContext.resolveCompleteGitDiff(
+            await OraclePromptPackaging.resolveCompleteGitDiff(
                 rootPath: rootPath,
                 compareIntent: compareIntent
             )
@@ -51,9 +65,7 @@ struct AgentContextExportViewContext {
     }
 
     var selectionSummary: AgentContextSelectionSummary {
-        AgentContextExportResolver.selectionSummary(
-            for: makeExportSource(flushPendingUI: false).selection
-        )
+        makeRenderSnapshot().selectionSummary
     }
 
     var selectionChangesPublisher: AnyPublisher<WorkspaceSelectionCoordinator.Change, Never> {
@@ -62,19 +74,31 @@ struct AgentContextExportViewContext {
     }
 
     var modelRequestIdentity: AgentSelectedFilesModelIdentity {
-        makeModelRequest(flushPendingUI: false).identity
+        makeRenderSnapshot().modelRequestIdentity
     }
 
-    func makeModelRequest(flushPendingUI: Bool = true) -> AgentSelectedFilesModelRequest {
+    func makeRenderSnapshot(flushPendingUI: Bool = false) -> AgentContextExportRenderSnapshot {
         let source = makeExportSource(flushPendingUI: flushPendingUI)
         let cfg = promptManager.resolvePromptContext()
         let filePathDisplay = promptManager.filePathDisplayOption
-        return AgentSelectedFilesModelRequest(
-            identity: AgentSelectedFilesModelIdentity(
+        return AgentContextExportRenderSnapshot(
+            source: source,
+            selectionSummary: AgentContextExportResolver.selectionSummary(for: source.selection),
+            modelRequestIdentity: AgentSelectedFilesModelIdentity(
                 exportContextIdentity: source.exportContextIdentity,
                 filePathDisplay: filePathDisplay,
                 codeMapUsage: cfg.codeMapUsage
-            ),
+            )
+        )
+    }
+
+    func makeModelRequest(flushPendingUI: Bool = true) -> AgentSelectedFilesModelRequest {
+        let renderSnapshot = makeRenderSnapshot(flushPendingUI: flushPendingUI)
+        let source = renderSnapshot.source
+        let cfg = promptManager.resolvePromptContext()
+        let filePathDisplay = promptManager.filePathDisplayOption
+        return AgentSelectedFilesModelRequest(
+            identity: renderSnapshot.modelRequestIdentity,
             source: source,
             store: promptManager.workspaceFileContextStore,
             filePathDisplay: filePathDisplay,
@@ -211,32 +235,6 @@ struct AgentContextExportViewContext {
         }
         return {
             await resolver(rootPath, compareIntent) ?? ""
-        }
-    }
-
-    private static func resolveCompleteGitDiff(
-        rootPath: String,
-        compareIntent: ReviewGitCompareIntent
-    ) async -> String? {
-        guard let resolvedRepo = await VCSService.shared.resolveRepo(
-            from: URL(fileURLWithPath: rootPath, isDirectory: true)
-        ) else { return nil }
-        let target: GitDiffTarget = switch compareIntent {
-        case .uncommittedHEAD:
-            .uncommitted(base: "HEAD")
-        case let .uncommittedMergeBase(symbolicBase):
-            .uncommittedMergeBase(base: symbolicBase)
-        }
-        do {
-            let result = try await GitDiffEngine.shared.diffText(
-                target: target,
-                scope: .all,
-                selectedAbsolutePaths: [],
-                repoURL: resolvedRepo.rootURL
-            )
-            return result.text.isEmpty ? nil : result.text
-        } catch {
-            return nil
         }
     }
 }

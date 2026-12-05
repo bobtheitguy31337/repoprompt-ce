@@ -1,4 +1,6 @@
 import Foundation
+import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 
 /// Bookkeeping snapshot captured by the first, prepare phase of workspace-switch
 /// discard, before the canonical cancellation awaits run. Provider/controller
@@ -193,38 +195,18 @@ final class AgentModeWorkspaceSwitchCleanupProvider {
         func test_drainBackgroundCleanup(timeoutNanoseconds: UInt64) async throws {
             let cleanupIDs = Array(test_backgroundCleanupDrainTasks.keys)
             for cleanupID in cleanupIDs {
-                guard let task = test_backgroundCleanupDrainTasks[cleanupID] else { continue }
-                // Poll for the cleanup task's completion by yielding the main actor.
-                // The cleanup task is a `Task { @MainActor ... }` that may not get
-                // scheduled automatically even when the main actor is suspended via
-                // a task group. Yielding in a loop gives the Swift runtime repeated
-                // opportunities to schedule the pending @MainActor task. Once the
-                // task completes, its defer removes it from
-                // test_backgroundCleanupDrainTasks, which the poll detects.
+                let started = DispatchTime.now().uptimeNanoseconds
                 let pollIntervalNanoseconds: UInt64 = 10_000_000 // 10ms
-                let deadline = DispatchTime.now().uptimeNanoseconds &+ timeoutNanoseconds
-                while DispatchTime.now().uptimeNanoseconds < deadline {
-                    if test_backgroundCleanupDrainTasks[cleanupID] == nil {
-                        // Task completed and was removed by test_completeBackgroundCleanup.
-                        break
+                while test_backgroundCleanupDrainTasks[cleanupID] != nil {
+                    try Task.checkCancellation()
+                    let elapsed = DispatchTime.now().uptimeNanoseconds &- started
+                    guard elapsed < timeoutNanoseconds else {
+                        throw AgentModeWorkspaceSwitchCleanupDrainTimeoutError(timeoutNanoseconds: timeoutNanoseconds)
                     }
-                    await Task.yield()
-                    try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
-                }
-                // If the task still hasn't completed after polling, race its value
-                // against the remaining timeout as a final fallback.
-                if test_backgroundCleanupDrainTasks[cleanupID] != nil {
-                    let remaining = deadline &- DispatchTime.now().uptimeNanoseconds
-                    let fallbackTimeout = max(remaining, pollIntervalNanoseconds)
-                    try await withThrowingTaskGroup(of: Void.self) { group in
-                        group.addTask { await task.value }
-                        group.addTask {
-                            try await Task.sleep(nanoseconds: fallbackTimeout)
-                            throw AgentModeWorkspaceSwitchCleanupDrainTimeoutError(timeoutNanoseconds: timeoutNanoseconds)
-                        }
-                        try await group.next()
-                        group.cancelAll()
-                    }
+                    // Sleeping yields the main actor to cleanup. Do not race a second timer
+                    // after expiry: subtracting an expired deadline wraps UInt64, and a
+                    // cancelled timer must not become the drain's reported failure.
+                    try await Task.sleep(nanoseconds: min(pollIntervalNanoseconds, timeoutNanoseconds - elapsed))
                 }
                 test_backgroundCleanupDrainTasks.removeValue(forKey: cleanupID)
             }
@@ -234,11 +216,12 @@ final class AgentModeWorkspaceSwitchCleanupProvider {
     /// Stops tracking background cleanup tasks without cancelling them.
     ///
     /// Cancellation was previously used here, but the cleanup body calls
-    /// `ProcessTermination.terminateAndReap` which uses `try? Task.sleep` in
-    /// its polling loop — cancelling the parent task makes those sleeps return
-    /// immediately, turning a bounded wait into a busy poll on the main actor.
-    /// Instead of cancelling, we simply stop tracking the tasks and let them
-    /// drain naturally. The tasks hold their own references to sessions and
+    /// `ProcessTermination.terminateAndReap`, whose polling loop used to sleep
+    /// with `try? Task.sleep` — cancelling the parent task made those sleeps
+    /// return immediately, turning a bounded wait into a busy poll on the main
+    /// actor (#481). The reaper now sleeps independently of task cancellation,
+    /// but this path still lets the tasks drain naturally rather than
+    /// cancelling them: they hold their own references to sessions and
     /// coordinators (captured before the initial yield), so process
     /// termination completes even if the provider is deallocated.
     func cancelAllBackgroundCleanup() {
@@ -261,6 +244,8 @@ extension AgentTabSession {
     func teardownACPControllerIfPresent() async {
         acpSteeringFlushTask?.cancel()
         acpSteeringFlushTask = nil
+        acpSteeringFlushID = nil
+        settlePendingManagedACPSteeringAsNotAccepted()
         pendingACPSteeringInstructions.removeAll()
         guard let controller = acpController else { return }
         acpController = nil
@@ -271,7 +256,7 @@ extension AgentTabSession {
 }
 
 #if DEBUG
-    private struct AgentModeWorkspaceSwitchCleanupDrainTimeoutError: LocalizedError {
+    struct AgentModeWorkspaceSwitchCleanupDrainTimeoutError: LocalizedError {
         let timeoutNanoseconds: UInt64
 
         var errorDescription: String? {

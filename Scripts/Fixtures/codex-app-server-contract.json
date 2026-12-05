@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "minimumCodexVersion": "0.147.0",
+  "minimumCodexVersion": "0.170.0",
   "experimental": true,
   "methodChecks": [
     {
@@ -13,6 +13,9 @@
         "clientInfo.version",
         "capabilities",
         "capabilities.experimentalApi"
+      ],
+      "maySend": [
+        "capabilities.optOutNotificationMethods"
       ]
     },
     {
@@ -65,13 +68,154 @@
     },
     {
       "union": "ClientRequest.json",
+      "method": "account/rateLimits/read",
+      "alwaysSent": [],
+      "responseSchema": "v2/GetAccountRateLimitsResponse.json",
+      "consumedResponse": [
+        {
+          "path": "accountId",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "rateLimits",
+          "presence": "required",
+          "nullable": false
+        },
+        {
+          "path": "rateLimits.limitId",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "rateLimits.limitName",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "rateLimits.planType",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "rateLimits.rateLimitReachedType",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "rateLimits.spendControlReached",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "rateLimits.primary",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "rateLimits.primary.usedPercent",
+          "presence": "conditional",
+          "nullable": false
+        },
+        {
+          "path": "rateLimits.primary.windowDurationMins",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "rateLimits.primary.resetsAt",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "rateLimits.secondary",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "rateLimits.secondary.usedPercent",
+          "presence": "conditional",
+          "nullable": false
+        },
+        {
+          "path": "rateLimits.secondary.windowDurationMins",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "rateLimits.secondary.resetsAt",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "rateLimits.credits",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "rateLimits.credits.hasCredits",
+          "presence": "conditional",
+          "nullable": false
+        },
+        {
+          "path": "rateLimits.credits.unlimited",
+          "presence": "conditional",
+          "nullable": false
+        },
+        {
+          "path": "rateLimits.credits.balance",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "rateLimits.individualLimit",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "rateLimits.individualLimit.limit",
+          "presence": "conditional",
+          "nullable": false
+        },
+        {
+          "path": "rateLimits.individualLimit.used",
+          "presence": "conditional",
+          "nullable": false
+        },
+        {
+          "path": "rateLimits.individualLimit.remainingPercent",
+          "presence": "conditional",
+          "nullable": false
+        },
+        {
+          "path": "rateLimits.individualLimit.resetsAt",
+          "presence": "conditional",
+          "nullable": false
+        },
+        {
+          "path": "rateLimitsByLimitId",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "ordinaryUsageAllowed",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "rateLimits.normalModelSlug",
+          "presence": "optional",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "union": "ClientRequest.json",
       "method": "model/list",
       "alwaysSent": [
         "limit"
       ],
-      "maySend": [
-        "cursor"
-      ],
+      "maySend": ["cursor"],
       "responseSchema": "v2/ModelListResponse.json",
       "consumedResponse": [
         {
@@ -125,9 +269,169 @@
           "nullable": false
         },
         {
+          "path": "data[].serviceTiers",
+          "presence": "optional",
+          "nullable": false
+        },
+        {
+          "path": "data[].serviceTiers[].id",
+          "presence": "conditional",
+          "nullable": false
+        },
+        {
+          "path": "data[].serviceTiers[].name",
+          "presence": "conditional",
+          "nullable": false
+        },
+        {
+          "path": "data[].serviceTiers[].description",
+          "presence": "conditional",
+          "nullable": false
+        },
+        {
+          "path": "data[].additionalSpeedTiers",
+          "presence": "optional",
+          "nullable": false
+        },
+        {
           "path": "nextCursor",
           "presence": "optional",
           "nullable": true
+        }
+      ]
+    },
+    {
+      "union": "ClientRequest.json",
+      "method": "hooks/list",
+      "alwaysSent": [
+        "cwds"
+      ],
+      "responseSchema": "v2/HooksListResponse.json",
+      "consumedResponse": [
+        {
+          "path": "data",
+          "presence": "required",
+          "nullable": false
+        },
+        {
+          "path": "data[].cwd",
+          "presence": "required",
+          "nullable": false
+        },
+        {
+          "path": "data[].errors",
+          "presence": "required",
+          "nullable": false
+        },
+        {
+          "path": "data[].warnings",
+          "presence": "required",
+          "nullable": false
+        },
+        {
+          "path": "data[].hooks",
+          "presence": "required",
+          "nullable": false
+        },
+        {
+          "path": "data[].hooks[].key",
+          "presence": "required",
+          "nullable": false
+        },
+        {
+          "path": "data[].hooks[].currentHash",
+          "presence": "required",
+          "nullable": false
+        },
+        {
+          "path": "data[].hooks[].enabled",
+          "presence": "required",
+          "nullable": false
+        },
+        {
+          "path": "data[].hooks[].eventName",
+          "presence": "required",
+          "nullable": false
+        },
+        {
+          "path": "data[].hooks[].handlerType",
+          "presence": "required",
+          "nullable": false
+        },
+        {
+          "path": "data[].hooks[].command",
+          "presence": "conditional",
+          "nullable": false
+        },
+        {
+          "path": "data[].hooks[].sourcePath",
+          "presence": "required",
+          "nullable": false
+        },
+        {
+          "path": "data[].hooks[].source",
+          "presence": "required",
+          "nullable": false
+        },
+        {
+          "path": "data[].hooks[].trustStatus",
+          "presence": "required",
+          "nullable": false
+        }
+      ],
+      "consumedEnumValues": {
+        "data[].hooks[].trustStatus": [
+          "managed",
+          "untrusted",
+          "trusted",
+          "modified"
+        ]
+      }
+    },
+    {
+      "union": "ClientRequest.json",
+      "method": "config/read",
+      "alwaysSent": [
+        "includeLayers"
+      ],
+      "maySend": [
+        "cwd"
+      ],
+      "responseSchema": "v2/ConfigReadResponse.json",
+      "consumedResponse": [
+        {
+          "path": "config",
+          "presence": "required",
+          "nullable": false
+        },
+        {
+          "path": "config.developer_instructions",
+          "presence": "optional",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "union": "ClientRequest.json",
+      "method": "config/batchWrite",
+      "alwaysSent": [
+        "edits",
+        "edits[].keyPath",
+        "edits[].value",
+        "edits[].mergeStrategy",
+        "reloadUserConfig"
+      ],
+      "enumValues": {
+        "edits[].mergeStrategy": [
+          "upsert"
+        ]
+      },
+      "responseSchema": "v2/ConfigWriteResponse.json",
+      "consumedResponse": [
+        {
+          "path": "status",
+          "presence": "required",
+          "nullable": false
         }
       ]
     },
@@ -151,7 +455,14 @@
         "baseInstructions",
         "config",
         "cwd",
+        "developerInstructions",
+        "dynamicTools",
+        "environments",
+        "ephemeral",
+        "experimentalRawEvents",
         "model",
+        "modelProvider",
+        "runtimeWorkspaceRoots",
         "serviceTier"
       ],
       "responseSchema": "v2/ThreadStartResponse.json",
@@ -205,11 +516,52 @@
       "maySend": [
         "config",
         "cwd",
+        "developerInstructions",
         "model",
-        "serviceTier"
+        "serviceTier",
+        "path",
+        "excludeTurns",
+        "initialTurnsPage",
+        "initialTurnsPage.limit",
+        "initialTurnsPage.sortDirection",
+        "initialTurnsPage.itemsView"
       ],
+      "enumValues": {
+        "initialTurnsPage.sortDirection": ["desc"],
+        "initialTurnsPage.itemsView": ["notLoaded"]
+      },
       "responseSchema": "v2/ThreadResumeResponse.json",
       "consumedResponse": [
+        {
+          "path": "initialTurnsPage",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "initialTurnsPage.data",
+          "presence": "conditional",
+          "nullable": false
+        },
+        {
+          "path": "initialTurnsPage.nextCursor",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "initialTurnsPage.data[].id",
+          "presence": "conditional",
+          "nullable": false
+        },
+        {
+          "path": "initialTurnsPage.data[].status",
+          "presence": "conditional",
+          "nullable": false
+        },
+        {
+          "path": "initialTurnsPage.data[].error",
+          "presence": "optional",
+          "nullable": true
+        },
         {
           "path": "thread",
           "presence": "required",
@@ -351,8 +703,91 @@
           "completed",
           "declined",
           "failed",
-          "inProgress"
+          "inProgress",
+          "interrupted"
         ]
+      }
+    },
+    {
+      "union": "ClientRequest.json",
+      "method": "thread/turns/list",
+      "alwaysSent": [
+        "threadId",
+        "limit",
+        "sortDirection",
+        "itemsView"
+      ],
+      "enumValues": {
+        "sortDirection": ["desc"],
+        "itemsView": ["notLoaded", "full"]
+      },
+      "maySend": ["cursor"],
+      "responseSchema": "v2/ThreadTurnsListResponse.json",
+      "consumedResponse": [
+        {
+          "path": "data",
+          "presence": "required",
+          "nullable": false
+        },
+        {
+          "path": "nextCursor",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "data[].id",
+          "presence": "required",
+          "nullable": false
+        },
+        {
+          "path": "data[].status",
+          "presence": "required",
+          "nullable": false
+        },
+        {
+          "path": "data[].error",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "data[].itemsView",
+          "presence": "optional",
+          "nullable": false
+        },
+        {
+          "path": "data[].items",
+          "presence": "required",
+          "nullable": false
+        },
+        {
+          "path": "data[].items[].type",
+          "presence": "required",
+          "nullable": false
+        },
+        {
+          "path": "data[].items[].id",
+          "presence": "required",
+          "nullable": false
+        },
+        {
+          "path": "data[].items[].status",
+          "presence": "conditional",
+          "nullable": false
+        },
+        {
+          "path": "data[].items[].tool",
+          "presence": "conditional",
+          "nullable": false
+        },
+        {
+          "path": "data[].items[].processId",
+          "presence": "optional",
+          "nullable": true
+        }
+      ],
+      "consumedEnumValues": {
+        "data[].itemsView": ["full", "notLoaded", "summary"],
+        "data[].items[].status": ["completed", "declined", "failed", "inProgress", "interrupted"]
       }
     },
     {
@@ -693,6 +1128,132 @@
         },
         {
           "path": "error",
+          "presence": "optional",
+          "nullable": true
+        }
+      ]
+    },
+    {
+      "union": "ServerNotification.json",
+      "method": "account/rateLimits/updated",
+      "consumedParams": [
+        {
+          "path": "rateLimits",
+          "presence": "required",
+          "nullable": false
+        },
+        {
+          "path": "rateLimits.limitId",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "rateLimits.limitName",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "rateLimits.planType",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "rateLimits.rateLimitReachedType",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "rateLimits.spendControlReached",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "rateLimits.primary",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "rateLimits.primary.usedPercent",
+          "presence": "conditional",
+          "nullable": false
+        },
+        {
+          "path": "rateLimits.primary.windowDurationMins",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "rateLimits.primary.resetsAt",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "rateLimits.secondary",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "rateLimits.secondary.usedPercent",
+          "presence": "conditional",
+          "nullable": false
+        },
+        {
+          "path": "rateLimits.secondary.windowDurationMins",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "rateLimits.secondary.resetsAt",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "rateLimits.credits",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "rateLimits.credits.hasCredits",
+          "presence": "conditional",
+          "nullable": false
+        },
+        {
+          "path": "rateLimits.credits.unlimited",
+          "presence": "conditional",
+          "nullable": false
+        },
+        {
+          "path": "rateLimits.credits.balance",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "rateLimits.individualLimit",
+          "presence": "optional",
+          "nullable": true
+        },
+        {
+          "path": "rateLimits.individualLimit.limit",
+          "presence": "conditional",
+          "nullable": false
+        },
+        {
+          "path": "rateLimits.individualLimit.used",
+          "presence": "conditional",
+          "nullable": false
+        },
+        {
+          "path": "rateLimits.individualLimit.remainingPercent",
+          "presence": "conditional",
+          "nullable": false
+        },
+        {
+          "path": "rateLimits.individualLimit.resetsAt",
+          "presence": "conditional",
+          "nullable": false
+        },
+        {
+          "path": "rateLimits.normalModelSlug",
           "presence": "optional",
           "nullable": true
         }
@@ -1415,6 +1976,11 @@
           "presence": "required",
           "nullable": true
         }
+      ],
+      "responseSchema": "DynamicToolCallResponse.json",
+      "alwaysSentResponse": [
+        "success",
+        "contentItems"
       ]
     },
     {
@@ -1482,6 +2048,110 @@
           "cancel"
         ]
       }
+    },
+    {
+      "union": "ClientRequest.json",
+      "method": "thread/realtime/start",
+      "alwaysSent": [
+        "threadId",
+        "voiceSessionId",
+        "version",
+        "outputModality",
+        "transport",
+        "transport.type",
+        "transport.sdp",
+        "includeStartupContext",
+        "codexResponseHandoffMode",
+        "prompt"
+      ],
+      "maySend": ["voice"]
+    },
+    {
+      "union": "ClientRequest.json",
+      "method": "thread/realtime/stop",
+      "alwaysSent": [
+        "threadId"
+      ]
+    },
+    {
+      "union": "ServerNotification.json",
+      "method": "thread/realtime/sdp",
+      "consumedParams": [
+        {
+          "path": "threadId",
+          "presence": "required",
+          "nullable": false
+        },
+        {
+          "path": "sdp",
+          "presence": "required",
+          "nullable": false
+        }
+      ]
+    },
+    {
+      "union": "ServerNotification.json",
+      "method": "thread/realtime/transcript/delta",
+      "consumedParams": [
+        {
+          "path": "threadId",
+          "presence": "required",
+          "nullable": false
+        },
+        {
+          "path": "role",
+          "presence": "required",
+          "nullable": false
+        }
+      ]
+    },
+    {
+      "union": "ServerNotification.json",
+      "method": "thread/realtime/transcript/done",
+      "consumedParams": [
+        {
+          "path": "threadId",
+          "presence": "required",
+          "nullable": false
+        },
+        {
+          "path": "role",
+          "presence": "required",
+          "nullable": false
+        },
+        {
+          "path": "text",
+          "presence": "required",
+          "nullable": false
+        }
+      ]
+    },
+    {
+      "union": "ServerNotification.json",
+      "method": "thread/realtime/error",
+      "consumedParams": [
+        {
+          "path": "threadId",
+          "presence": "required",
+          "nullable": false
+        },
+        {
+          "path": "message",
+          "presence": "required",
+          "nullable": false
+        }
+      ]
+    },
+    {
+      "union": "ServerNotification.json",
+      "method": "thread/realtime/closed",
+      "consumedParams": [
+        {
+          "path": "threadId",
+          "presence": "required",
+          "nullable": false
+        }
+      ]
     }
   ]
 }

@@ -37,3 +37,17 @@ int rp_filesystem_birth_identity(const char *path, uint64_t *seconds, uint32_t *
     return -1;
 #endif
 }
+
+
+#if defined(__linux__)
+int rp_descriptor_birth_identity(int descriptor, uint64_t *seconds, uint32_t *nanoseconds) {
+    struct statx info;
+    if (statx(descriptor, "", AT_EMPTY_PATH, STATX_BTIME, &info) != 0 ||
+        (info.stx_mask & STATX_BTIME) == 0) {
+        return -1;
+    }
+    *seconds = (uint64_t)info.stx_btime.tv_sec;
+    *nanoseconds = info.stx_btime.tv_nsec;
+    return 0;
+}
+#endif

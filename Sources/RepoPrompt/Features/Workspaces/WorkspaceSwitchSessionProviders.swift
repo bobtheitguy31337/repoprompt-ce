@@ -22,10 +22,26 @@ final class ChatWorkspaceSwitchSessionProvider: WorkspaceSwitchSessionProvider {
     }
 
     func cancelSwitchSessions() async {
-        guard let workspaceManager, let oracleViewModel else { return }
+        await cancelSwitchSessions(for: nil)
+    }
+
+    func cancelSwitchSessions(for deletionToken: WorkspaceDeletionCancellationToken?) async {
+        guard deletionToken?.isActive ?? true, let workspaceManager, let oracleViewModel else { return }
+        let expectedWorkspaceID = workspaceManager.activeWorkspaceID
+        if let deletionToken, let expectedWorkspaceID {
+            guard deletionToken.workspaceID == expectedWorkspaceID else { return }
+            let registry = OracleBackgroundInvocationRegistry.shared
+            let drain = registry.closeAll(workspaceID: expectedWorkspaceID)
+            // The deletion coordinator owns the deadline and cancels this token on timeout.
+            if !registry.isShuttingDown { await drain.value }
+            guard deletionToken.isActive, workspaceManager.activeWorkspaceID == expectedWorkspaceID else { return }
+        }
         guard activeChatCount() > 0 else { return }
 
         await oracleViewModel.cancelAllActiveSessionStreams()
+        guard deletionToken?.isActive ?? true,
+              workspaceManager.activeWorkspaceID == expectedWorkspaceID
+        else { return }
         workspaceManager.setActiveChatTabs([])
         workspaceManager.isChatBusy = false
     }
@@ -68,17 +84,26 @@ final class ContextBuilderWorkspaceSwitchSessionProvider: WorkspaceSwitchSession
 
 @MainActor
 final class AgentModeWorkspaceSwitchSessionProvider: WorkspaceSwitchSessionProvider {
+    static let activityID = "agent-mode"
+
     private weak var agentModeViewModel: AgentModeViewModel?
 
     init(agentModeViewModel: AgentModeViewModel) {
         self.agentModeViewModel = agentModeViewModel
     }
 
+    /// Admission follows the exact executing host, not the workspace already selected by
+    /// the UI. A newer switch may supersede a destination whose host is still composing.
+    func preservedExecutionHost() -> AgentSessionRuntimeHost? {
+        guard let agentModeViewModel, agentModeViewModel.canonicalWorkspaceHostPreparation != nil else { return nil }
+        return agentModeViewModel.preservableExecutionHost()
+    }
+
     func switchSessionItems() -> [WorkspaceSwitchSessionItem] {
         let count = activeAgentCount()
         guard count > 0 else { return [] }
         return [WorkspaceSwitchSessionItem(
-            id: "agent-mode",
+            id: Self.activityID,
             count: count,
             singularLabel: "active agent session",
             pluralLabel: "active agent sessions"
@@ -86,10 +111,29 @@ final class AgentModeWorkspaceSwitchSessionProvider: WorkspaceSwitchSessionProvi
     }
 
     func cancelSwitchSessions() async {
-        guard let agentModeViewModel else { return }
+        await cancelSwitchSessions(for: nil)
+    }
+
+    func cancelSwitchSessions(for deletionToken: WorkspaceDeletionCancellationToken?) async {
+        guard deletionToken?.isActive ?? true, let agentModeViewModel else { return }
+        // Independent window close is presentation-only; explicit deletion carries its own token.
+        if deletionToken == nil, agentModeViewModel.workspaceManager?.isPreparingForWindowClose == true,
+           agentModeViewModel.runtimeHost.workspaceActivation != nil
+        {
+            return
+        }
+        let expectedWorkspaceID = agentModeViewModel.workspaceManager?.activeWorkspaceID
+        if let deletionToken, deletionToken.workspaceID != expectedWorkspaceID { return }
+        await agentModeViewModel.joinOracleBackgroundWindowDrain()
+        guard deletionToken?.isActive ?? true,
+              agentModeViewModel.workspaceManager?.activeWorkspaceID == expectedWorkspaceID
+        else { return }
         let activeTabs = agentModeViewModel.tabsWithActiveAgentRun
         for tabID in activeTabs {
             await agentModeViewModel.cancelAgentRun(tabID: tabID, completion: .terminalPublished)
+            guard deletionToken?.isActive ?? true,
+                  agentModeViewModel.workspaceManager?.activeWorkspaceID == expectedWorkspaceID
+            else { return }
         }
     }
 

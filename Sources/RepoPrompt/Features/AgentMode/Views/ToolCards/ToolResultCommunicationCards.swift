@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptDomainRuntime
 import SwiftUI
 
 func oracleToolResultPopoverUserInfo(
@@ -10,6 +11,14 @@ func oracleToolResultPopoverUserInfo(
         openContext: openContext,
         chatID: chatID
     )
+}
+
+@MainActor
+func agentOraclePopoverAction(userInfo: [AnyHashable: Any]?) -> (() -> Void)? {
+    guard let userInfo else { return nil }
+    return {
+        NotificationCenter.default.post(name: .showAgentOraclePopover, object: nil, userInfo: userInfo)
+    }
 }
 
 struct ChatSendResultCard: View {
@@ -25,12 +34,18 @@ struct ChatSendResultCard: View {
         ToolJSON.decode(ToolResultDTOs.ChatSendDTO.self, from: item.toolResultJSON)
     }
 
+    private var laneCoverage: OracleLaneCoverage? {
+        isOracleTool ? OracleLaneCoverage(lanes: dto?.oracleResults, oracleCount: dto?.oracleCount) : nil
+    }
+
     /// Compact summary showing mode and a small amount of result context
     private var summary: String {
         guard let dto else { return "" }
         var parts: [String] = []
         if let mode = dto.mode { parts.append(mode) }
-        if let chatID = dto.chatID, !chatID.isEmpty, parts.isEmpty || dto.diffs?.isEmpty != false {
+        if let laneCoverage {
+            parts.append(laneCoverage.summaryText)
+        } else if let chatID = dto.chatID, !chatID.isEmpty, parts.isEmpty || dto.diffs?.isEmpty != false {
             parts.append(chatID)
         }
         if let diffs = dto.diffs, !diffs.isEmpty {
@@ -39,10 +54,17 @@ struct ChatSendResultCard: View {
         return parts.joined(separator: " • ")
     }
 
-    private var status: ToolCardStatus {
+    var status: ToolCardStatus {
+        if isOracleTool, dto?.status == "partial_failure" { return .warning }
         if item.toolIsError == true { return .failure }
         if let dto {
             if let errors = dto.errors, !errors.isEmpty { return .failure }
+            // A failed primary determines the canonical group outcome even when
+            // additional lanes completed. Coverage still supplies the subtitle.
+            if isOracleTool, dto.status == "failed" { return .failure }
+            if let coverageStatus = laneCoverage?.cardStatus { return coverageStatus }
+            // Invalid lane identities suppress the fraction, not the group's known warning.
+            if isOracleTool, dto.status == "partial_failure" || dto.status == "warning" { return .warning }
             if dto.response == nil || dto.response?.isEmpty == true,
                let diffs = dto.diffs,
                !diffs.isEmpty
@@ -54,16 +76,6 @@ struct ChatSendResultCard: View {
         return ToolResultStatusResolver.resolve(toolIsError: item.toolIsError, raw: item.toolResultJSON, fallback: .neutral)
     }
 
-    private var onTap: (() -> Void)? {
-        guard let userInfo = oracleToolResultPopoverUserInfo(
-            item: item,
-            openContext: oracleOpenContext
-        ) else { return nil }
-        return {
-            NotificationCenter.default.post(name: .showAgentOraclePopover, object: nil, userInfo: userInfo)
-        }
-    }
-
     var body: some View {
         StaticToolCardContainer(
             iconName: toolIcon(for: item.toolName),
@@ -72,7 +84,7 @@ struct ChatSendResultCard: View {
             subtitle: summary,
             status: status,
             timestamp: item.timestamp,
-            onTap: onTap
+            onTap: agentOraclePopoverAction(userInfo: oracleToolResultPopoverUserInfo(item: item, openContext: oracleOpenContext))
         ) {
             EmptyView()
         }
@@ -81,7 +93,7 @@ struct ChatSendResultCard: View {
 
 struct ChatsResultCard: View {
     let item: AgentChatItem
-    @State private var isExpanded = false
+    @AgentTranscriptDisclosure("ChatsResultCard") private var isExpanded = false
 
     private var dto: ChatsReplyDTO? {
         ToolJSON.decode(ChatsReplyDTO.self, from: item.toolResultJSON)
@@ -145,18 +157,15 @@ struct ChatsResultCard: View {
             detailText: nil,
             subtitle: inlineToolCardSummary(summary, detailText),
             status: status,
-            timestamp: item.timestamp,
-            isExpandable: toolResultHasPayload(item),
+            item: item,
             isExpanded: $isExpanded
-        ) {
-            ToolMarkdownExpandedContent(item: item)
-        }
+        )
     }
 }
 
 struct ListModelsResultCard: View {
     let item: AgentChatItem
-    @State private var isExpanded = false
+    @AgentTranscriptDisclosure("ListModelsResultCard") private var isExpanded = false
 
     private var dto: ToolResultDTOs.ListModelsReply? {
         ToolJSON.decode(ToolResultDTOs.ListModelsReply.self, from: item.toolResultJSON)
@@ -193,18 +202,15 @@ struct ListModelsResultCard: View {
             detailText: nil,
             subtitle: inlineToolCardSummary(summary, detailText),
             status: status,
-            timestamp: item.timestamp,
-            isExpandable: toolResultHasPayload(item),
+            item: item,
             isExpanded: $isExpanded
-        ) {
-            ToolMarkdownExpandedContent(item: item)
-        }
+        )
     }
 }
 
 struct ManageWorkspacesResultCard: View {
     let item: AgentChatItem
-    @State private var isExpanded = false
+    @AgentTranscriptDisclosure("ManageWorkspacesResultCard") private var isExpanded = false
 
     private var dto: ManageWorkspacesResponse? {
         ToolJSON.decode(ManageWorkspacesResponse.self, from: item.toolResultJSON)
@@ -274,12 +280,9 @@ struct ManageWorkspacesResultCard: View {
             detailText: nil,
             subtitle: inlineToolCardSummary(summary, detailText),
             status: status,
-            timestamp: item.timestamp,
-            isExpandable: toolResultHasPayload(item),
+            item: item,
             isExpanded: $isExpanded
-        ) {
-            ToolMarkdownExpandedContent(item: item)
-        }
+        )
     }
 }
 

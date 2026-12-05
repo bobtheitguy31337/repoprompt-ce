@@ -1,9 +1,21 @@
 import Foundation
 import MCP
 import OSLog
+import RepoPromptAgentProviderContracts
+import RepoPromptAIContracts
+import RepoPromptClaudeProvider
+import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 
 @MainActor
 final class ClaudeAgentModeCoordinator {
+    static let inputNotSentMessage = "Claude dispatch was cancelled or its configuration changed. No message was sent; retry the turn."
+    static let unexpectedStreamEndMessage = "Claude events stream ended unexpectedly. The run may need to be restarted."
+
+    static func mcpInitializationFailureMessage(sessionID: String?) -> String {
+        "RepoPrompt MCP failed to initialize for Claude (session \(sessionID ?? "unknown"))."
+    }
+
     typealias ClaudeControllerFactory = (
         _ runID: UUID,
         _ tabID: UUID,
@@ -34,7 +46,9 @@ final class ClaudeAgentModeCoordinator {
         }
 
         var allowsFreshStartRecovery: Bool {
-            if case .runAttempt = self { return true }
+            if case .runAttempt = self {
+                return true
+            }
             return false
         }
 
@@ -55,37 +69,126 @@ final class ClaudeAgentModeCoordinator {
         }
     }
 
-    enum EnsureSessionOutcome: Equatable {
-        case ready
-        case failed(message: String)
-        case superseded
-    }
-
-    enum NativeSendOutcome: Equatable {
-        case sent
-        case failed(message: String)
-        case superseded
-    }
+    typealias EnsureSessionOutcome = ClaudeEnsureSessionOutcome
+    typealias NativeSendOutcome = ClaudeNativeSendOutcome
 
     struct HostCapabilities {
         let isSessionCurrent: @MainActor (_ session: AgentTabSession) -> Bool
         let requestUIRefresh: @MainActor (_ session: AgentTabSession, _ urgent: Bool) -> Void
         let scheduleSave: @MainActor (_ session: AgentTabSession) -> Void
-        let stageClaudeResumeRecoveryHandoff: @MainActor (_ session: AgentTabSession) async -> Void
+        var cleanupProviderRun: @MainActor (AgentSessionRuntimeHost.RunRoutingCleanup) async -> Void = { _ in }
+        var legacyRunRoutingCleanup: @MainActor (UUID) -> AgentSessionRuntimeHost.RunRoutingCleanup? = { .legacyWindow(runID: $0) }
+        var prepareAdoptedRunRoute: @MainActor (AgentTabSession, UUID, UUID, AgentSessionRuntimeHost.RunRoutingCleanup) -> AdoptedRunRoutePreparation = { _, runID, _, cleanup in
+            guard case let .legacyWindow(ownerRunID) = cleanup, ownerRunID == runID else { return .refused }
+            return .unchanged
+        }
+
+        weak var sessionRuntime: AgentSessionRuntimeStore.Scope?
+        let stageClaudeResumeRecoveryHandoff: @MainActor (_ session: AgentTabSession) async -> Bool
         let prependPendingHandoff: @MainActor (_ text: String, _ session: AgentTabSession) -> String
+        /// `routeWait` is non-nil only for a controller this send launched; see
+        /// `AgentModeViewModel.qualifyProviderInputRoute(for:routeWait:)`.
+        let qualifyAgentSessionLinkProviderInputRoute: @MainActor (
+            _ session: AgentTabSession,
+            _ routeWait: AgentSessionLinkExecutionRuntime.ProviderInputRouteWait?
+        ) async -> AgentSessionLinkExecutionRuntime.ProviderInputRouteReadiness
+        let hasCurrentAgentSessionLinkProviderInputRoute: @MainActor (
+            _ session: AgentTabSession,
+            _ qualification: AgentSessionLinkExecutionRuntime.ProviderInputRouteReadiness
+        ) -> Bool
+        let decorateAgentSessionLinkPrompt: @MainActor (
+            _ text: String,
+            _ session: AgentTabSession,
+            _ dispatchID: AgentSessionLinkPromptDispatchID
+        ) -> AgentSessionLinkDecoratedProviderText
+        let acquireAgentSessionLinkPhysicalDispatch: @MainActor (
+            _ session: AgentTabSession,
+            _ dispatchID: AgentSessionLinkPromptDispatchID
+        ) -> Bool
+        let recordAgentSessionLinkPhysicalDispatchNotAttempted: @MainActor (
+            _ session: AgentTabSession,
+            _ dispatchID: AgentSessionLinkPromptDispatchID
+        ) -> Void
+        let recordAgentSessionLinkPhysicalDispatchFailure: @MainActor (
+            _ session: AgentTabSession,
+            _ dispatchID: AgentSessionLinkPromptDispatchID
+        ) -> Void
+        let proveLocalInput: @MainActor (AgentTabSession, AgentSessionLinkOutboundPromptClaim?) async -> AgentSessionLinkProviderInputRelease.Proof
+        let handoffLocalInput: @MainActor (AgentTabSession, AgentSessionLinkPromptDispatchID, AgentSessionLinkOutboundPromptClaim?, AgentSessionLinkProviderInputRelease.Proof) -> AgentSessionLinkProviderInputRelease.ReleasedDispatchContext
+        let acceptAgentSessionLinkPromptClaim: @MainActor (AgentTabSession, AgentSessionLinkDispatchContext?, AgentSessionLinkOutboundPromptClaim?) -> Void
+
+        init(
+            isSessionCurrent: @escaping @MainActor (_ session: AgentTabSession) -> Bool,
+            requestUIRefresh: @escaping @MainActor (_ session: AgentTabSession, _ urgent: Bool) -> Void,
+            scheduleSave: @escaping @MainActor (_ session: AgentTabSession) -> Void,
+            stageClaudeResumeRecoveryHandoff: @escaping @MainActor (_ session: AgentTabSession) async -> Bool,
+            prependPendingHandoff: @escaping @MainActor (_ text: String, _ session: AgentTabSession) -> String,
+            qualifyAgentSessionLinkProviderInputRoute: @escaping @MainActor (
+                _ session: AgentTabSession,
+                _ routeWait: AgentSessionLinkExecutionRuntime.ProviderInputRouteWait?
+            ) async -> AgentSessionLinkExecutionRuntime.ProviderInputRouteReadiness = { _, _ in .notRequired },
+            hasCurrentAgentSessionLinkProviderInputRoute: @escaping @MainActor (
+                _ session: AgentTabSession,
+                _ qualification: AgentSessionLinkExecutionRuntime.ProviderInputRouteReadiness
+            ) -> Bool = { _, _ in true },
+            decorateAgentSessionLinkPrompt: @escaping @MainActor (
+                _ text: String,
+                _ session: AgentTabSession,
+                _ dispatchID: AgentSessionLinkPromptDispatchID
+            ) -> AgentSessionLinkDecoratedProviderText,
+            acquireAgentSessionLinkPhysicalDispatch: @escaping @MainActor (
+                _ session: AgentTabSession,
+                _ dispatchID: AgentSessionLinkPromptDispatchID
+            ) -> Bool,
+            recordAgentSessionLinkPhysicalDispatchNotAttempted: @escaping @MainActor (
+                _ session: AgentTabSession,
+                _ dispatchID: AgentSessionLinkPromptDispatchID
+            ) -> Void,
+            recordAgentSessionLinkPhysicalDispatchFailure: @escaping @MainActor (
+                _ session: AgentTabSession,
+                _ dispatchID: AgentSessionLinkPromptDispatchID
+            ) -> Void,
+            proveLocalInput: @escaping @MainActor (AgentTabSession, AgentSessionLinkOutboundPromptClaim?) async -> AgentSessionLinkProviderInputRelease.Proof = { _, claim in await AgentSessionLinkProviderInputRelease.prove(claim) { _ in false } },
+            handoffLocalInput: @escaping @MainActor (AgentTabSession, AgentSessionLinkPromptDispatchID, AgentSessionLinkOutboundPromptClaim?, AgentSessionLinkProviderInputRelease.Proof) -> AgentSessionLinkProviderInputRelease.ReleasedDispatchContext = { _, _, claim, proof in AgentSessionLinkProviderInputRelease.handoff(original: claim, proof: proof, current: { claim.map { .claimed($0) } ?? .nothingOwed }, isPending: { _ in false }, consume: { _ in false }) },
+            acceptAgentSessionLinkPromptClaim: @escaping @MainActor (AgentTabSession, AgentSessionLinkDispatchContext?, AgentSessionLinkOutboundPromptClaim?) -> Void
+        ) {
+            self.isSessionCurrent = isSessionCurrent
+            self.requestUIRefresh = requestUIRefresh
+            self.scheduleSave = scheduleSave
+            self.stageClaudeResumeRecoveryHandoff = stageClaudeResumeRecoveryHandoff
+            self.prependPendingHandoff = prependPendingHandoff
+            self.qualifyAgentSessionLinkProviderInputRoute = qualifyAgentSessionLinkProviderInputRoute
+            self.hasCurrentAgentSessionLinkProviderInputRoute = hasCurrentAgentSessionLinkProviderInputRoute
+            self.proveLocalInput = proveLocalInput
+            self.handoffLocalInput = handoffLocalInput
+            self.decorateAgentSessionLinkPrompt = decorateAgentSessionLinkPrompt
+            self.acquireAgentSessionLinkPhysicalDispatch = acquireAgentSessionLinkPhysicalDispatch
+            self.recordAgentSessionLinkPhysicalDispatchNotAttempted = recordAgentSessionLinkPhysicalDispatchNotAttempted
+            self.recordAgentSessionLinkPhysicalDispatchFailure = recordAgentSessionLinkPhysicalDispatchFailure
+            self.acceptAgentSessionLinkPromptClaim = acceptAgentSessionLinkPromptClaim
+        }
 
         static var noOp: Self {
             Self(
                 isSessionCurrent: { _ in true },
                 requestUIRefresh: { _, _ in },
                 scheduleSave: { _ in },
-                stageClaudeResumeRecoveryHandoff: { _ in },
-                prependPendingHandoff: { text, _ in text }
+                stageClaudeResumeRecoveryHandoff: { _ in false },
+                prependPendingHandoff: { text, _ in text },
+                qualifyAgentSessionLinkProviderInputRoute: { _, _ in .notRequired },
+                hasCurrentAgentSessionLinkProviderInputRoute: { _, _ in true },
+                decorateAgentSessionLinkPrompt: { text, _, _ in
+                    .init(text: text, claim: nil, mustAbortDispatch: false)
+                },
+                acquireAgentSessionLinkPhysicalDispatch: { _, _ in true },
+                recordAgentSessionLinkPhysicalDispatchNotAttempted: { _, _ in },
+                recordAgentSessionLinkPhysicalDispatchFailure: { _, _ in },
+                acceptAgentSessionLinkPromptClaim: { _, _, _ in }
             )
         }
     }
 
-    private enum SteeringInterruptSafePointResult {
+    enum SteeringInterruptSafePointResult {
         case ready
         case cancelled
         case timedOut(
@@ -100,23 +203,42 @@ final class ClaudeAgentModeCoordinator {
     }
 
     struct DetachedClaudeController {
-        fileprivate let controller: any NativeAgentRuntimeControlling
-        fileprivate let toolHandler: ClaudeAgentToolTrackingHandler?
+        let controller: any NativeAgentRuntimeControlling
+        let toolHandler: ClaudeAgentToolTrackingHandler?
+        /// The Claude runtime context epoch captured when this controller was
+        /// detached; travels with the owner so a late transfer registration
+        /// cannot inherit a successor cancellation's epoch.
+        let contextEpoch: UUID?
+        let pendingPermissionIDs: [String]
+
+        fileprivate init(
+            controller: any NativeAgentRuntimeControlling,
+            toolHandler: ClaudeAgentToolTrackingHandler?,
+            contextEpoch: UUID?,
+            pendingPermissionIDs: [String] = []
+        ) {
+            self.controller = controller
+            self.toolHandler = toolHandler
+            self.contextEpoch = contextEpoch
+            self.pendingPermissionIDs = pendingPermissionIDs
+        }
     }
 
     struct ControllerLaunchSettings: Equatable {
         let runtimeVariant: ClaudeCodeRuntimeVariant
         let workspacePath: String?
-        let permissionMode: String?
+        var permissionMode: String?
         let allowNativeBashTool: Bool?
         let mcpStrictMode: Bool?
+        var allowsSessionToolGrants = true
     }
 
     private static let logger = Logger(subsystem: "com.repoprompt.agents", category: "ClaudeSteering")
     private static let flagSettingsLogger = Logger(subsystem: "com.repoprompt.agents", category: "ClaudeFlagSettings")
 
-    private weak var providerBindingService: AgentModeProviderBindingService?
-    private var hostCapabilities: HostCapabilities = .noOp
+    var controllerListeners: [UUID: ClaudeControllerEventListener] = [:]
+    private(set) weak var providerBindingService: AgentModeProviderBindingService?
+    private(set) var hostCapabilities: HostCapabilities = .noOp
     private let windowID: Int
     private let workspacePathProvider: (AgentTabSession) throws -> String?
     private let claudeControllerFactory: ClaudeControllerFactory
@@ -125,15 +247,29 @@ final class ClaudeAgentModeCoordinator {
     private let hasActiveMCPTools: MCPActiveToolQuery
     private let hasActiveChildAgentRunWaits: ActiveAgentRunWaitQuery
     private let steeringInterruptSafePointTimeoutSeconds: TimeInterval
+    let autoEffortConfigurationProvider: @MainActor () -> AutoEffortConfiguration
+    /// Longest single wait for the exact oversight route of a controller this send launched.
+    private(set) var providerInputRouteWaitTimeoutSeconds: TimeInterval
+    /// Cap on the total route waiting one send may do across its controller attempts.
+    private(set) var providerInputRouteTotalWaitBudgetSeconds: TimeInterval
 
     /// Per-tab tool tracking handler for Claude sessions.
     /// Each tab gets its own handler instance to isolate correlation state across concurrent sessions.
-    private var toolHandlerByTabID: [UUID: ClaudeAgentToolTrackingHandler] = [:]
+    var toolHandlerByTabID: [UUID: ClaudeAgentToolTrackingHandler] = [:]
+    /// Tracks only a temporary Auto effort applied to this exact live controller.
+    /// The next ordinary turn restores the user's manual effort before dispatch.
+    var appliedAutoEffortByTabID: [UUID: (controllerID: ObjectIdentifier, effort: ClaudeCodeEffortLevel)] = [:]
     private var controllerLaunchSettingsByTabID: [UUID: ControllerLaunchSettings] = [:]
+    private var permissionUpdatesByTabID: [UUID: (id: UUID, task: Task<Void, Never>)] = [:]
     private var controllerRetirementGenerationByTabID: [UUID: UUID] = [:]
-    private var pendingResumeTransferTasksByTabID: [UUID: Task<NativeAgentRuntimeSessionRef, Never>] = [:]
-    private var pendingResumeTransferGenerationByTabID: [UUID: UUID] = [:]
-    private var retiredResumeTransferTasksByTabID: [UUID: [Task<NativeAgentRuntimeSessionRef, Never>]] = [:]
+    var pendingResumeTransferTasksByTabID: [UUID: Task<NativeAgentRuntimeSessionRef, Never>] = [:]
+    var pendingResumeTransferGenerationByTabID: [UUID: UUID] = [:]
+    var pendingResumeTransferEpochByTabID: [UUID: UUID] = [:]
+    var claudeRuntimeEpochByTabID: [UUID: UUID] = [:]
+    var retiredResumeTransferTasksByTabID: [UUID: [Task<NativeAgentRuntimeSessionRef, Never>]] = [:]
+    /// Exact retirements of withdrawn pending providers, retained until they finish so a later
+    /// teardown-completed cancellation can still join them after the listener was detached.
+    private var withdrawnProviderRetirementsByTabID: [UUID: [Task<NativeAgentRuntimeSessionRef, Never>]] = [:]
     var toolTrackingHooks: AgentToolTrackingHooks = .noOp {
         didSet {
             for handler in toolHandlerByTabID.values {
@@ -150,7 +286,10 @@ final class ClaudeAgentModeCoordinator {
         toolEndedCount: @escaping MCPToolEndedCountProvider = { _ in 0 },
         hasActiveMCPTools: @escaping MCPActiveToolQuery = { _ in false },
         hasActiveChildAgentRunWaits: @escaping ActiveAgentRunWaitQuery = { _ in false },
-        steeringInterruptSafePointTimeoutSeconds: TimeInterval = 2.0
+        steeringInterruptSafePointTimeoutSeconds: TimeInterval = 2.0,
+        autoEffortConfigurationProvider: @escaping @MainActor () -> AutoEffortConfiguration = { GlobalSettingsStore.shared.autoEffortConfiguration() },
+        providerInputRouteWaitTimeoutSeconds: TimeInterval = 10,
+        providerInputRouteTotalWaitBudgetSeconds: TimeInterval = 15
     ) {
         self.windowID = windowID
         self.workspacePathProvider = workspacePathProvider
@@ -160,6 +299,9 @@ final class ClaudeAgentModeCoordinator {
         self.hasActiveMCPTools = hasActiveMCPTools
         self.hasActiveChildAgentRunWaits = hasActiveChildAgentRunWaits
         self.steeringInterruptSafePointTimeoutSeconds = steeringInterruptSafePointTimeoutSeconds
+        self.autoEffortConfigurationProvider = autoEffortConfigurationProvider
+        self.providerInputRouteWaitTimeoutSeconds = providerInputRouteWaitTimeoutSeconds
+        self.providerInputRouteTotalWaitBudgetSeconds = providerInputRouteTotalWaitBudgetSeconds
     }
 
     private static func makeDefaultController(
@@ -175,19 +317,21 @@ final class ClaudeAgentModeCoordinator {
             mcpStrictMode: launchSettings.mcpStrictMode
         )
         let runtimeConfig = ClaudeCompatiblePluginBridge.runtimeConfig(from: coreConfig, mode: .agentMode)
-        return ClaudeCompatibleNativeSessionAdapter(runtimeConfig: runtimeConfig) {
+        return ClaudeCompatibleNativeSessionAdapter(runtimeConfig: runtimeConfig, routingIdentity: (runID, windowID)) {
             ClaudeNativeProcessSessionController(
+                host: ClaudeNativeSessionAppHost(),
                 runID: runID,
                 tabID: tabID,
                 windowID: windowID,
                 workspacePath: launchSettings.workspacePath,
-                config: coreConfig
+                config: coreConfig,
+                allowsSessionToolGrants: launchSettings.allowsSessionToolGrants
             )
         }
     }
 
     @discardableResult
-    private func updateProviderSessionIDIfNeeded(
+    func updateProviderSessionIDIfNeeded(
         _ candidate: String?,
         for session: AgentTabSession,
         scheduleSave: Bool = true
@@ -228,6 +372,8 @@ final class ClaudeAgentModeCoordinator {
         resumeTransferTasks.forEach { $0.cancel() }
         pendingResumeTransferTasksByTabID.removeAll()
         pendingResumeTransferGenerationByTabID.removeAll()
+        pendingResumeTransferEpochByTabID.removeAll()
+        claudeRuntimeEpochByTabID.removeAll()
         retiredResumeTransferTasksByTabID.removeAll()
     }
 
@@ -245,14 +391,257 @@ final class ClaudeAgentModeCoordinator {
         }
     }
 
-    func events(for session: AgentTabSession) async -> AsyncStream<NativeAgentRuntimeEvent>? {
-        guard let controller = session.claudeController else { return nil }
-        // Ensure the stream has a live continuation before returning. This
-        // handles the case where the stream was finished by handleStdoutEOF
-        // or another path that called finishEventsStreamIfNeeded. Without
-        // this, the runner would immediately see "stream ended unexpectedly".
+    #if DEBUG
+        func test_installEventListener(for session: AgentTabSession) async -> ClaudeControllerEventListener? {
+            guard let controller = session.claudeController else { return nil }
+            await reconcileEventListener(for: session, controller: controller)
+            return controllerListeners[session.tabID]
+        }
+    #endif
+
+    func notifySteeringSettlement(session: AgentTabSession, protectedIDs: Set<UUID>, inputWasAttempted: Bool = false) {
+        controllerListeners[session.tabID]?.subscription?.append(.steeringReleased(protectedIDs: protectedIDs, inputWasAttempted: inputWasAttempted))
+    }
+
+    func recheckSteeringSettlement(session: AgentTabSession) {
+        controllerListeners[session.tabID]?.subscription?.append(.settlementRecheck)
+    }
+
+    func pendingProviderAdoption(for session: AgentTabSession) -> Task<Void, Never>? {
+        controllerListeners[session.tabID]?.adoptionTask
+    }
+
+    func reserveEventsForHostPreparation(for session: AgentTabSession) -> ClaudeAttemptEventReservation? {
+        let listener = eventListener(for: session)
+        guard listener.isCurrent(), let subscription = listener.reserve() else { return nil }
+        return (listener, subscription)
+    }
+
+    func reserveEvents(for session: AgentTabSession) -> ClaudeAttemptEventReservation? {
+        reserveEventsForHostPreparation(for: session)
+    }
+
+    enum AdoptedRunRoutePreparation {
+        case unchanged, renewed, refused
+    }
+
+    func prepareAdoptedRunRoute(session: AgentTabSession, runID: UUID, attemptID: UUID, cleanup: AgentSessionRuntimeHost.RunRoutingCleanup) -> AdoptedRunRoutePreparation {
+        hostCapabilities.prepareAdoptedRunRoute(session, runID, attemptID, cleanup)
+    }
+
+    func cleanupAdoptedRun(session: AgentTabSession, runID: UUID, cleanup: AgentSessionRuntimeHost.RunRoutingCleanup) async {
+        guard !ClaudeIntegratedAgentModeRunner.cancellationPreservesRunRoute(session: session, runID: runID) else { return }
+        await hostCapabilities.cleanupProviderRun(cleanup)
+    }
+
+    func hasPendingProviderAdoption(for session: AgentTabSession) -> Bool {
+        guard session.activeRunOwnership == nil, let listener = controllerListeners[session.tabID] else { return false }
+        return listener.isBusy || listener.adoptionTask != nil
+    }
+
+    /// Withdraws a pending provider adoption, if any, and returns a join over every withdrawn
+    /// provider retirement for this tab that is still running — including ones withdrawn by an
+    /// earlier publication-only cancellation — or `nil` when there is nothing to join.
+    @discardableResult
+    func cancelPendingProviderAdoption(for session: AgentTabSession) -> (@MainActor () async -> Void)? {
+        if hasPendingProviderAdoption(for: session) {
+            if session.activeRunOwnership == nil {
+                session.mcpFollowUpRunPending = false
+                if !session.runLifecycle.terminalCommitInProgress { session.runState = .cancelled }
+            }
+            let runID = session.runID
+            let cleanup = controllerListeners[session.tabID]?.routingCleanup
+            let detached = prepareClaudeCancelSync(session)
+            if let retirement = beginClaudeResumeTransferIfNeeded(for: session, oldController: detached) {
+                retainWithdrawnProviderRetirement(retirement, tabID: session.tabID)
+            }
+            if let runID, let cleanup { Task { await self.cleanupAdoptedRun(session: session, runID: runID, cleanup: cleanup) } }
+        }
+        let retirements = withdrawnProviderRetirementsByTabID[session.tabID] ?? []
+        guard !retirements.isEmpty else { return nil }
+        return {
+            for task in retirements {
+                _ = await task.value
+            }
+        }
+    }
+
+    private func retainWithdrawnProviderRetirement(
+        _ retirement: Task<NativeAgentRuntimeSessionRef, Never>,
+        tabID: UUID
+    ) {
+        withdrawnProviderRetirementsByTabID[tabID, default: []].append(retirement)
+        Task { @MainActor [weak self] in
+            _ = await retirement.value
+            guard let self else { return }
+            withdrawnProviderRetirementsByTabID[tabID]?.removeAll { $0 == retirement }
+            if withdrawnProviderRetirementsByTabID[tabID]?.isEmpty == true {
+                withdrawnProviderRetirementsByTabID[tabID] = nil
+            }
+        }
+    }
+
+    func hasPendingProviderWork(for session: AgentTabSession) -> Bool {
+        controllerListeners[session.tabID]?.isBusy == true
+    }
+
+    private func eventListener(for session: AgentTabSession) -> ClaudeControllerEventListener {
+        if let listener = controllerListeners[session.tabID], listener.isCurrent() { return listener }
+        controllerListeners.removeValue(forKey: session.tabID)?.retire()
+        let binding = session.persistentSessionBindingIdentity
+        let runID = session.runID
+        let bindingGeneration = session.bindingTransitionGeneration
+        let listener = ClaudeControllerEventListener { [weak self, weak session] in
+            guard let self, let session else { return false }
+            return hostCapabilities.isSessionCurrent(session) && session.persistentSessionBindingIdentity == binding
+                && session.runID == runID && session.bindingTransitionGeneration == bindingGeneration
+                && !session.bindingTransitionInProgress
+        }
+        listener.routingCleanup = runID.flatMap(hostCapabilities.legacyRunRoutingCleanup)
+        controllerListeners[session.tabID] = listener
+        listener.onBusyChanged = { [weak self, weak session, weak listener] in
+            guard let self, let session, let listener else { return }
+            if listener.isBusy, session.activeRunOwnership == nil {
+                session.mcpFollowUpRunPending = true
+            }
+            hostCapabilities.requestUIRefresh(session, false)
+        }
+        listener.onProviderTurn = { [weak self, weak session, weak listener] id in
+            guard let self, let session, let listener else { return }
+            let fence = AgentRunStartStopFence(session: session)
+            if session.activeRunOwnership == nil {
+                session.mcpFollowUpRunPending = true
+                hostCapabilities.requestUIRefresh(session, false)
+            }
+            let installation = listener.installationWitness
+            let controller = session.claudeController
+            listener.adoptionTask = Task { [weak self, weak session, weak listener] in
+                guard let self, let session, let listener else { return }
+                let adoption = await hostCapabilities.sessionRuntime?.adoptClaudeProviderTurn(session: session, listener: listener, turnID: id, fence: fence) ?? .superseded
+                guard listener.hasInstallation(installation) else { return }
+                listener.adoptionTask = nil
+                let superseded: Bool = switch adoption {
+                case .superseded: true
+                case let .refused(writer): !writer.isCurrent
+                case .accepted: false
+                }
+                if superseded {
+                    // Retire only the captured, unadopted transport. No session failure,
+                    // payload save, follow-up flag or replacement controller is touched.
+                    guard listener.subscription == nil, listener.pendingProviderTurnID == id,
+                          session.activeRunOwnership == nil || session.claudeController.map(ObjectIdentifier.init) != controller.map(ObjectIdentifier.init)
+                    else { return }
+                    var detached: DetachedClaudeController?
+                    if let controller, sessionOwnsClaudeController(controller, for: session) {
+                        // Shutdown is terminal for the production adapter. Detach the exact old
+                        // controller before suspending, but never detach a successor's listener.
+                        guard controllerListeners[session.tabID] === listener else { return }
+                        detached = detachClaudeController(controller, from: session, removeToolTracking: true, preservingAttemptEvents: false)
+                    }
+                    if controllerListeners[session.tabID] === listener { controllerListeners.removeValue(forKey: session.tabID) }
+                    listener.onBusyChanged = nil
+                    listener.isCurrent = { false }
+                    listener.retire()
+                    if let retirement = beginClaudeResumeTransferIfNeeded(for: session, oldController: detached, captureProviderSessionID: false) {
+                        // Reuse the existing start/Stop joins without handing an unadopted
+                        // producer's conversation identity to a reacquired writer.
+                        retainWithdrawnProviderRetirement(retirement, tabID: session.tabID)
+                        _ = await retirement.value
+                    } else {
+                        await controller?.shutdown()
+                    }
+                    return
+                }
+                guard listener.isCurrent(), controllerListeners[session.tabID] === listener else { return }
+                if case let .refused(writer) = adoption, listener.pendingProviderTurnID == id {
+                    refuseProviderTurn(session, listener: listener, writer: writer)
+                }
+            }
+        }
+        listener.onIdleEvent = { [weak self, weak session, weak listener] event in
+            guard let self, let session, let listener, listener.isCurrent() else { return }
+            switch event {
+            case let .runtimeInit(status):
+                if observeRuntimeInit(status, session: session) { hostCapabilities.requestUIRefresh(session, false) }
+                if status.isRepoPromptServerFailed { scheduleIdleFailure(session, listener: listener, error: Self.mcpInitializationFailureMessage(sessionID: status.sessionID)) }
+            case let .error(message): scheduleIdleFailure(session, listener: listener, error: message)
+            default: break
+            }
+        }
+        listener.onStreamEnd = { [weak self, weak session, weak listener] endingInstallation in
+            guard let self, let session, let listener, let controller = session.claudeController else { return }
+            let handle = await controller.eventStreamHandle
+            guard listener.isCurrent(), listener.hasInstallation(endingInstallation), controllerListeners[session.tabID] === listener,
+                  sessionOwnsClaudeController(controller, for: session) else { return }
+            if !listener.matches(controller: controller, handle: handle) {
+                listener.install(controller: controller, handle: handle)
+                return
+            }
+            listener.subscription?.finish()
+            if listener.subscription == nil {
+                scheduleIdleFailure(session, listener: listener, error: Self.unexpectedStreamEndMessage)
+            }
+        }
+        return listener
+    }
+
+    func reconcileEventListener(for session: AgentTabSession, controller: any NativeAgentRuntimeControlling) async {
         await controller.ensureEventsStreamReady()
-        return await controller.events
+        let handle = await controller.eventStreamHandle
+        guard hostCapabilities.isSessionCurrent(session), sessionOwnsClaudeController(controller, for: session) else { return }
+        eventListener(for: session).install(controller: controller, handle: handle)
+    }
+
+    /// Records runtime-init state for both host-run and self-started (idle) events. Every init
+    /// recomputes the effective window, including one repeating the last cap: a reset conversation
+    /// or replaced process must not keep a stale or missing window. Returns `true` when the window
+    /// changed, so the host can refresh its presentation.
+    @discardableResult
+    func observeRuntimeInit(_ status: NativeAgentRuntimeRuntimeInitStatus, session: AgentTabSession) -> Bool {
+        if let id = status.sessionID, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            updateProviderSessionIDIfNeeded(id, for: session)
+        }
+        session.claudeAutoCompactWindowTokens = status.autoCompactWindowTokens
+        guard session.selectedAgent.usesClaudeNativeRuntime else { return false }
+        return ClaudeContextUsageEstimator.reconcileContextWindow(session: session, createsUsage: true)
+    }
+
+    private func scheduleIdleFailure(_ session: AgentTabSession, listener: ClaudeControllerEventListener, error: String) {
+        guard listener.runtimeFailure == nil else { return }
+        listener.runtimeFailure = error
+        let installation = listener.installationWitness
+        Task { [weak self, weak session, weak listener] in
+            guard let self, let session, let listener else { return }
+            await listener.awaitTerminalPublication()
+            guard listener.isCurrent(), listener.hasInstallation(installation) else { return }
+            if let subscription = listener.subscription {
+                subscription.append(.native(.error(error)))
+                subscription.finish()
+            } else {
+                retireIdleController(session, listener: listener, error: error)
+            }
+        }
+    }
+
+    private func retireIdleController(_ session: AgentTabSession, listener: ClaudeControllerEventListener, error: String) {
+        guard controllerListeners[session.tabID] === listener, listener.isCurrent() else { return }
+        session.appendItem(.error(error, sequenceIndex: session.nextSequenceIndex))
+        session.runState = .failed
+        hostCapabilities.scheduleSave(session)
+        let runID = session.runID
+        let cleanup = listener.routingCleanup
+        let detached = prepareClaudeCancelSync(session)
+        beginClaudeResumeTransferIfNeeded(for: session, oldController: detached)
+        if let runID, let cleanup { Task { await self.cleanupAdoptedRun(session: session, runID: runID, cleanup: cleanup) } }
+        hostCapabilities.requestUIRefresh(session, true)
+    }
+
+    private func refuseProviderTurn(_ session: AgentTabSession, listener: ClaudeControllerEventListener, writer: AgentSessionRuntimeStore.Writer) {
+        guard writer.session === session, writer.isCurrent,
+              listener.isCurrent(), controllerListeners[session.tabID] === listener else { return }
+        // Retiring this exact controller cancels every pending permission without authorizing tools.
+        session.mcpFollowUpRunPending = false
+        retireIdleController(session, listener: listener, error: "RepoPrompt stopped Claude work because it could not attach it to this session.")
     }
 
     func hasTurnInFlight(for session: AgentTabSession) async -> Bool {
@@ -288,6 +677,9 @@ final class ClaudeAgentModeCoordinator {
         let effortLevel = currentClaudeEffortLevel(for: session)
         do {
             try await controller.applyModelAndEffort(model: model, effortLevel: effortLevel)
+            if session.claudeController.map(ObjectIdentifier.init) == ObjectIdentifier(controller) {
+                appliedAutoEffortByTabID.removeValue(forKey: session.tabID)
+            }
             Self.flagSettingsLogger.debug(
                 "Applied Claude flag settings for tab=\(session.tabID.uuidString, privacy: .public) reason=\(reason, privacy: .public) model=\(model ?? "default", privacy: .public) effort=\(effortLevel.rawValue, privacy: .public)"
             )
@@ -298,12 +690,49 @@ final class ClaudeAgentModeCoordinator {
         }
     }
 
+    func bindingQuietDeclarationObservations(
+        _ binding: AgentRunTerminalSessionBinding, session: AgentTabSession,
+        owner: AgentRunOwnership, runID: UUID
+    ) -> AgentRunTerminalSessionBinding {
+        #if DEBUG
+            if session.test_flushQuietToolObservations != nil { return binding }
+        #endif
+        var binding = binding
+        binding.hooks.flushQuietToolObservations = { [weak self, weak session] in
+            guard let self, let session, session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID),
+                  session.quietLedger.acceptedDeclarationInvocationID(owner: owner) != nil,
+                  !hasActiveMCPTools(runID),
+                  !ServerNetworkManager.shared.hasPendingToolCardObservations(windowID: windowID, runID: runID),
+                  let handler = toolHandlerByTabID[session.tabID] else { return false }
+            // Returned MCP calls may have enqueued their first host callback without delivering it.
+            // Drain that existing FIFO before requiring its exact native/host join at the second cut.
+            await handler.waitForPendingEventDeliveries()
+            return true
+        }
+        binding.hooks.quietToolObservationsAreComplete = { [weak self, weak session] in
+            guard let self, let session, session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID),
+                  let id = session.quietLedger.acceptedDeclarationInvocationID(owner: owner),
+                  !hasActiveMCPTools(runID),
+                  !ServerNetworkManager.shared.hasPendingToolCardObservations(windowID: windowID, runID: runID),
+                  let handler = toolHandlerByTabID[session.tabID] else { return false }
+            return handler.hasCompleteExactAssociation(hostInvocationID: id, owner: owner, session: session)
+                && session.quietLedger.declarationMaySeal(owner: owner, canonicalInvocations: [id])
+        }
+        return binding
+    }
+
     func ensureClaudeToolTrackingIfNeeded(for session: AgentTabSession, runID: UUID) async {
         let handler = toolHandler(for: session)
         await handler.startTracking(runID: runID, session: session, clientNameHint: session.selectedAgent.mcpClientNameHint)
     }
 
-    private func toolHandler(for session: AgentTabSession) -> ClaudeAgentToolTrackingHandler {
+    #if DEBUG
+        func testToolTrackingHandler(for session: AgentTabSession) -> ClaudeAgentToolTrackingHandler {
+            toolHandler(for: session)
+        }
+    #endif
+
+    func toolHandler(for session: AgentTabSession) -> ClaudeAgentToolTrackingHandler {
         if let existing = toolHandlerByTabID[session.tabID] {
             existing.hooks = toolTrackingHooks
             return existing
@@ -313,11 +742,15 @@ final class ClaudeAgentModeCoordinator {
         return handler
     }
 
-    private func intentIsCurrent(
+    func intentIsCurrent(
         _ intent: NativeSessionIntent,
-        for session: AgentTabSession
+        for session: AgentTabSession,
+        providerLaunchInput: AgentProviderLaunchInput? = nil
     ) -> Bool {
-        hostCapabilities.isSessionCurrent(session) && intent.isCurrent(for: session)
+        hostCapabilities.isSessionCurrent(session)
+            && session.operationAdmissionFailureMessage == nil
+            && intent.isCurrent(for: session)
+            && providerLaunchInput?.isCurrent(for: session) != false
     }
 
     func runAttemptIsCurrent(
@@ -331,12 +764,75 @@ final class ClaudeAgentModeCoordinator {
         )
     }
 
+    func handlePermissionPreferencesChanged(for session: AgentTabSession, allowPrivilegeIncrease: Bool = true) {
+        guard session.selectedAgent.usesClaudeNativeRuntime, let controller = session.claudeController,
+              let launch = controllerLaunchSettingsByTabID[session.tabID] else { return }
+
+        let runtime = effectiveClaudeRuntimePermission(for: session)
+        let mode = effectiveClaudePermissionResolution(
+            for: session, selectedModelRaw: session.selectedModelRaw, runtimePermission: runtime
+        ).effectiveMode
+        let disablesBash = runtime.allowNativeBashTool == false && launch.allowNativeBashTool != false
+        let enablesStrictMCP = runtime.mcpStrictMode == true && launch.mcpStrictMode != true
+        let profileChangesMode = !allowPrivilegeIncrease
+            && (launch.permissionMode != mode || permissionUpdatesByTabID[session.tabID] != nil)
+        let policy = NativeAgentRuntimePermissionPolicy(
+            mode: mode,
+            allowsSessionToolGrants: session.permissionProfile != .mcpSafeDefaults,
+            requiresRestart: disablesBash || enablesStrictMCP || profileChangesMode
+        )
+        guard let revision = controller.stagePermissionPolicy(policy) else { return }
+
+        let tabID = session.tabID
+        let updateID = UUID()
+        let task = Task { [weak self, weak session] in
+            let applied = await controller.applyStagedPermissionPolicy(revision: revision)
+            guard let self, permissionUpdatesByTabID[tabID]?.id == updateID else { return }
+            defer {
+                if permissionUpdatesByTabID[tabID]?.id == updateID {
+                    permissionUpdatesByTabID.removeValue(forKey: tabID)
+                }
+            }
+            guard applied, let session, sessionOwnsClaudeController(controller, for: session) else { return }
+            controllerLaunchSettingsByTabID[tabID]?.permissionMode = mode
+            controllerLaunchSettingsByTabID[tabID]?.allowsSessionToolGrants = policy.allowsSessionToolGrants
+
+            guard allowPrivilegeIncrease, ClaudeAgentToolPreferences.PermissionLevel.from(permissionMode: mode) == .fullAccess,
+                  let approval = session.pendingApproval, case let .claudeControl(receipt) = approval.requestID,
+                  let runID = session.runID, let owner = session.activeRunOwnership
+            else { return }
+            _ = await controller.autoApproveAdmittedPermissionRequest(id: receipt) { appliedMode in
+                guard self.sessionOwnsClaudeController(controller, for: session),
+                      session.pendingApproval?.requestID == .claudeControl(receipt),
+                      session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID)
+                else { return .stale }
+                return self.claudeToolPermissionAdmission(for: session, appliedMode: appliedMode)
+            }
+        }
+        permissionUpdatesByTabID[tabID] = (updateID, task)
+    }
+
+    func claudeToolPermissionAdmission(
+        for session: AgentTabSession, appliedMode: String
+    ) -> NativeAgentRuntimePermissionAdmission {
+        guard session.permissionProfile != .mcpSafeDefaults,
+              effectiveClaudePermissionResolution(for: session, selectedModelRaw: session.selectedModelRaw).effectiveMode == appliedMode
+        else { return .manual }
+        return .automatic
+    }
+
     func ensureClaudeNativeSession(
         session: AgentTabSession,
-        intent: NativeSessionIntent
+        intent: NativeSessionIntent,
+        providerLaunchInput: AgentProviderLaunchInput? = nil,
+        routingLease: MCPBootstrapLease? = nil,
+        controlCommand: AgentProviderControlCommand? = nil
     ) async -> EnsureSessionOutcome {
+        if let message = session.operationAdmissionFailureMessage {
+            return intent.allowsFreshStartRecovery ? .superseded : .failed(message: message)
+        }
         guard session.selectedAgent.usesClaudeNativeRuntime,
-              intentIsCurrent(intent, for: session)
+              intentIsCurrent(intent, for: session, providerLaunchInput: providerLaunchInput)
         else {
             return .superseded
         }
@@ -347,8 +843,13 @@ final class ClaudeAgentModeCoordinator {
         case .reconnect:
             guard !hasPendingResumeTransfer(for: session) else { return .superseded }
         }
-        guard intentIsCurrent(intent, for: session) else { return .superseded }
+        while let update = permissionUpdatesByTabID[session.tabID] {
+            await update.task.value
+            guard intentIsCurrent(intent, for: session, providerLaunchInput: providerLaunchInput) else { return .superseded }
+        }
+        guard intentIsCurrent(intent, for: session, providerLaunchInput: providerLaunchInput) else { return .superseded }
 
+        if let controlCommand, session.providerSessionID != controlCommand.expectedProviderConversation { return .superseded }
         let runID = intent.runID
         let launchModelRaw = session.selectedModelRaw
         let runtimeVariant = session.selectedAgent.claudeRuntimeVariant ?? .standard
@@ -371,11 +872,12 @@ final class ClaudeAgentModeCoordinator {
         let permissionModeChanged = currentLaunchSettings?.permissionMode != effectivePermissionMode
         let bashToolChanged = currentLaunchSettings?.allowNativeBashTool != effectiveAllowNativeBashTool
         let mcpStrictModeChanged = currentLaunchSettings?.mcpStrictMode != effectiveMCPStrictMode
+        let sessionToolScopeChanged = currentLaunchSettings?.allowsSessionToolGrants != (session.permissionProfile != .mcpSafeDefaults)
         if let existingController = session.claudeController,
-           runtimeVariantChanged || permissionModeChanged || bashToolChanged || mcpStrictModeChanged
+           runtimeVariantChanged || permissionModeChanged || bashToolChanged || mcpStrictModeChanged || sessionToolScopeChanged
         {
             let hasTurnInFlight = await existingController.hasTurnInFlight
-            guard intentIsCurrent(intent, for: session),
+            guard intentIsCurrent(intent, for: session, providerLaunchInput: providerLaunchInput),
                   sessionOwnsClaudeController(existingController, for: session)
             else {
                 return .superseded
@@ -389,15 +891,19 @@ final class ClaudeAgentModeCoordinator {
                 existingController: existingController,
                 runtimeVariantChanged: runtimeVariantChanged
             )
-            guard intentIsCurrent(intent, for: session) else { return .superseded }
+            guard intentIsCurrent(intent, for: session, providerLaunchInput: providerLaunchInput) else { return .superseded }
         }
 
         let runtimeWorkspacePath: String?
         do {
-            runtimeWorkspacePath = try workspacePathProvider(session)
+            if let providerLaunchInput {
+                runtimeWorkspacePath = try providerLaunchInput.claudeWorkspacePath(for: session)
+            } else {
+                runtimeWorkspacePath = try workspacePathProvider(session)
+            }
         } catch {
-            guard intentIsCurrent(intent, for: session) else { return .superseded }
-            return .failed(message: Self.providerStartupFailureMessage(for: error))
+            guard intentIsCurrent(intent, for: session, providerLaunchInput: providerLaunchInput) else { return .superseded }
+            return .failed(message: AgentRunExecutionContracts.providerStartupFailureMessage(for: error))
         }
 
         if let existingController = session.claudeController,
@@ -415,17 +921,18 @@ final class ClaudeAgentModeCoordinator {
                 for: session,
                 captureProviderSessionID: intent.allowsFreshStartRecovery
             )
-            guard intentIsCurrent(intent, for: session) else { return .superseded }
+            guard intentIsCurrent(intent, for: session, providerLaunchInput: providerLaunchInput) else { return .superseded }
         }
 
         if session.claudeController == nil {
-            guard intentIsCurrent(intent, for: session) else { return .superseded }
+            guard intentIsCurrent(intent, for: session, providerLaunchInput: providerLaunchInput) else { return .superseded }
             let launchSettings = ControllerLaunchSettings(
                 runtimeVariant: runtimeVariant,
                 workspacePath: runtimeWorkspacePath,
                 permissionMode: effectivePermissionMode,
                 allowNativeBashTool: effectiveAllowNativeBashTool,
-                mcpStrictMode: effectiveMCPStrictMode
+                mcpStrictMode: effectiveMCPStrictMode,
+                allowsSessionToolGrants: session.permissionProfile != .mcpSafeDefaults
             )
             let createdController = claudeControllerFactory(
                 runID,
@@ -436,8 +943,8 @@ final class ClaudeAgentModeCoordinator {
             invalidateControllerRetirement(for: session)
             session.claudeController = createdController
             controllerLaunchSettingsByTabID[session.tabID] = launchSettings
-            await createdController.ensureEventsStreamReady()
-            guard intentIsCurrent(intent, for: session),
+            await reconcileEventListener(for: session, controller: createdController)
+            guard intentIsCurrent(intent, for: session, providerLaunchInput: providerLaunchInput),
                   sessionOwnsClaudeController(createdController, for: session)
             else {
                 if !sessionOwnsClaudeController(createdController, for: session) {
@@ -458,27 +965,41 @@ final class ClaudeAgentModeCoordinator {
                 runtimeVariant: runtimeVariant,
                 effectivePermissionMode: effectivePermissionMode,
                 effectiveAllowNativeBashTool: effectiveAllowNativeBashTool,
-                effectiveMCPStrictMode: effectiveMCPStrictMode
+                effectiveMCPStrictMode: effectiveMCPStrictMode,
+                providerLaunchInput: providerLaunchInput,
+                routingLease: routingLease,
+                controlCommand: controlCommand
             )
-            guard intentIsCurrent(intent, for: session) else { return .superseded }
+            guard intentIsCurrent(intent, for: session, providerLaunchInput: providerLaunchInput) else { return .superseded }
+            if let controlCommand, controlCommand.expectedProviderConversation != sessionRef.sessionID {
+                if let detached = detachClaudeController(controller, from: session, removeToolTracking: true) {
+                    await cancelClaudeRun(session, oldController: detached)
+                }
+                return .superseded
+            }
             updateProviderSessionIDIfNeeded(sessionRef.sessionID, for: session)
             return .ready
         } catch ControllerLifecycleError.superseded {
             return .superseded
         } catch {
-            guard intentIsCurrent(intent, for: session) else { return .superseded }
+            guard intentIsCurrent(intent, for: session, providerLaunchInput: providerLaunchInput) else { return .superseded }
             return .failed(message: "Claude native start failed: \(error.localizedDescription)")
         }
     }
 
-    private func hasEffectiveClaudeControllerLaunchSettingsMismatch(
-        for session: AgentTabSession
+    func hasEffectiveClaudeControllerLaunchSettingsMismatch(
+        for session: AgentTabSession,
+        providerLaunchInput: AgentProviderLaunchInput? = nil
     ) -> Bool {
         guard session.claudeController != nil else { return false }
         let runtimeVariant = session.selectedAgent.claudeRuntimeVariant ?? .standard
         let runtimeWorkspacePath: String?
         do {
-            runtimeWorkspacePath = try workspacePathProvider(session)
+            if let providerLaunchInput {
+                runtimeWorkspacePath = try providerLaunchInput.claudeWorkspacePath(for: session)
+            } else {
+                runtimeWorkspacePath = try workspacePathProvider(session)
+            }
         } catch {
             return true
         }
@@ -493,19 +1014,20 @@ final class ClaudeAgentModeCoordinator {
             workspacePath: runtimeWorkspacePath,
             permissionMode: effectivePermissionMode,
             allowNativeBashTool: runtimePermission.allowNativeBashTool,
-            mcpStrictMode: runtimePermission.mcpStrictMode
+            mcpStrictMode: runtimePermission.mcpStrictMode,
+            allowsSessionToolGrants: session.permissionProfile != .mcpSafeDefaults
         )
         return controllerLaunchSettingsByTabID[session.tabID] != expected
     }
 
-    private func effectiveClaudeRuntimeVariantChanged(
+    func effectiveClaudeRuntimeVariantChanged(
         for session: AgentTabSession
     ) -> Bool {
         let runtimeVariant = session.selectedAgent.claudeRuntimeVariant ?? .standard
         return controllerLaunchSettingsByTabID[session.tabID].map { $0.runtimeVariant != runtimeVariant } ?? false
     }
 
-    private func recycleClaudeControllerForLaunchSettingsChange(
+    func recycleClaudeControllerForLaunchSettingsChange(
         session: AgentTabSession,
         existingController: any NativeAgentRuntimeControlling,
         runtimeVariantChanged: Bool
@@ -533,25 +1055,40 @@ final class ClaudeAgentModeCoordinator {
         )
     }
 
-    private func detachClaudeController(
+    func detachClaudeController(
         _ controller: any NativeAgentRuntimeControlling,
         from session: AgentTabSession,
-        removeToolTracking: Bool
+        removeToolTracking: Bool,
+        preservingAttemptEvents: Bool = true
     ) -> DetachedClaudeController? {
         guard sessionOwnsClaudeController(controller, for: session) else { return nil }
         let toolHandler = removeToolTracking ? toolHandlerByTabID.removeValue(forKey: session.tabID) : nil
-        clearClaudeControllerLaunchMetadata(for: session)
-        return DetachedClaudeController(controller: controller, toolHandler: toolHandler)
+        let pendingPermissionIDs = controllerListeners[session.tabID]?.pendingApprovalIDs ?? []
+        clearClaudeControllerLaunchMetadata(for: session, preservingAttemptEvents: preservingAttemptEvents)
+        return DetachedClaudeController(controller: controller, toolHandler: toolHandler, contextEpoch: currentClaudeRuntimeEpoch(for: session), pendingPermissionIDs: pendingPermissionIDs)
     }
 
-    private func clearClaudeControllerLaunchMetadata(
-        for session: AgentTabSession
+    func clearClaudeControllerLaunchMetadata(
+        for session: AgentTabSession,
+        preservingAttemptEvents: Bool = false
     ) {
+        if preservingAttemptEvents, let listener = controllerListeners[session.tabID], listener.subscription != nil {
+            let retiredIDs = listener.providerTurnIDs
+            session.claudeExpectedTurnIDs.subtract(retiredIDs)
+            let protected = session.claudeSupersedingProtectedTurnIDs.intersection(retiredIDs)
+            session.claudeSupersedingProtectedTurnIDs.subtract(retiredIDs)
+            session.pendingSupersedingTurnCompletions = max(0, session.pendingSupersedingTurnCompletions - protected.count)
+            listener.detachTransport()
+        } else {
+            controllerListeners.removeValue(forKey: session.tabID)?.retire()
+        }
         session.claudeController = nil
         controllerLaunchSettingsByTabID.removeValue(forKey: session.tabID)
+        permissionUpdatesByTabID.removeValue(forKey: session.tabID)
+        appliedAutoEffortByTabID.removeValue(forKey: session.tabID)
     }
 
-    private func stopToolTracking(
+    func stopToolTracking(
         _ detached: DetachedClaudeController,
         for session: AgentTabSession
     ) async {
@@ -559,7 +1096,7 @@ final class ClaudeAgentModeCoordinator {
     }
 
     @discardableResult
-    private func retireClaudeController(
+    func retireClaudeController(
         _ detached: DetachedClaudeController,
         for session: AgentTabSession,
         captureProviderSessionID: Bool
@@ -586,14 +1123,25 @@ final class ClaudeAgentModeCoordinator {
         return true
     }
 
-    private func invalidateControllerRetirement(for session: AgentTabSession) {
+    func invalidateControllerRetirement(for session: AgentTabSession) {
         controllerRetirementGenerationByTabID.removeValue(forKey: session.tabID)
     }
 
     #if DEBUG
+        static func test_makeDefaultController(
+            runID: UUID,
+            tabID: UUID,
+            windowID: Int,
+            launchSettings: ControllerLaunchSettings
+        ) -> any NativeAgentRuntimeControlling {
+            makeDefaultController(runID: runID, tabID: tabID, windowID: windowID, launchSettings: launchSettings)
+        }
+
         func test_discardRuntimeState(for session: AgentTabSession) {
+            controllerListeners.removeValue(forKey: session.tabID)?.retire()
             session.claudeController = nil
             controllerLaunchSettingsByTabID.removeValue(forKey: session.tabID)
+            appliedAutoEffortByTabID.removeValue(forKey: session.tabID)
             controllerRetirementGenerationByTabID.removeValue(forKey: session.tabID)
             pendingResumeTransferTasksByTabID.removeValue(forKey: session.tabID)?.cancel()
             pendingResumeTransferGenerationByTabID.removeValue(forKey: session.tabID)
@@ -620,20 +1168,56 @@ final class ClaudeAgentModeCoordinator {
             controllerLaunchSettingsByTabID[session.tabID]
         }
 
+        /// Builds a detached controller the way `detachClaudeController` would: the current
+        /// context epoch is captured into the owner at this point, not at registration.
+        func test_makeDetachedClaudeController(
+            for session: AgentTabSession,
+            controller: any NativeAgentRuntimeControlling
+        ) -> DetachedClaudeController {
+            DetachedClaudeController(
+                controller: controller,
+                toolHandler: nil,
+                contextEpoch: currentClaudeRuntimeEpoch(for: session)
+            )
+        }
+
         func test_hasPendingOrRetiredResumeTransfers(
             for session: AgentTabSession
         ) -> Bool {
             hasPendingResumeTransfer(for: session)
                 || pendingResumeTransferGenerationByTabID[session.tabID] != nil
         }
+
+        func test_setProviderInputRouteWaitBudget(perWaitSeconds: TimeInterval, totalSeconds: TimeInterval) {
+            providerInputRouteWaitTimeoutSeconds = perWaitSeconds
+            providerInputRouteTotalWaitBudgetSeconds = totalSeconds
+        }
     #endif
 
-    private func sessionOwnsClaudeController(
+    func sessionOwnsClaudeController(
         _ controller: any NativeAgentRuntimeControlling,
         for session: AgentTabSession
     ) -> Bool {
         guard let currentController = session.claudeController else { return false }
         return ObjectIdentifier(currentController as AnyObject) == ObjectIdentifier(controller as AnyObject)
+    }
+
+    /// Transfer only originating resource ownership; callers repeat their full admission after
+    /// this actor hop before any provider operation. An unsupported owned adapter fails closed.
+    func retainRoutingCleanup(
+        from lease: MCPBootstrapLease?, on controller: any NativeAgentRuntimeControlling, for session: AgentTabSession
+    ) async -> Bool {
+        let listener = controllerListeners[session.tabID]
+        guard let lease, let receipts = await lease.originatingRoutingCleanupReceipts() else { return true }
+        guard !receipts.isEmpty, let owner = controller as? any MCPRunRoutingCleanupRetaining else { return false }
+        for receipt in receipts {
+            guard await owner.retainRoutingCleanup(receipt) else { return false }
+        }
+        guard let listener, controllerListeners[session.tabID] === listener, listener.isCurrent(),
+              sessionOwnsClaudeController(controller, for: session), receipts.allSatisfy({ !$0.isConsumed })
+        else { return false }
+        listener.routingCleanup = .registered(receipts)
+        return true
     }
 
     private func startOrResumeWithFallback(
@@ -644,11 +1228,22 @@ final class ClaudeAgentModeCoordinator {
         runtimeVariant: ClaudeCodeRuntimeVariant,
         effectivePermissionMode: String,
         effectiveAllowNativeBashTool: Bool?,
-        effectiveMCPStrictMode: Bool?
+        effectiveMCPStrictMode: Bool?,
+        providerLaunchInput: AgentProviderLaunchInput?,
+        routingLease: MCPBootstrapLease?,
+        controlCommand: AgentProviderControlCommand?
     ) async throws -> NativeAgentRuntimeSessionRef {
+        let isPeriodic = session.oversight.pendingAutoWake?.isPeriodic == true
         let existingSessionID = session.providerSessionID
+        if let controlCommand, existingSessionID == nil || existingSessionID != controlCommand.expectedProviderConversation {
+            throw ControllerLifecycleError.superseded
+        }
         let systemPromptOverride = agentModeSystemPromptOverride(for: session)
         let effortLevel = currentClaudeEffortLevel(for: session)
+        guard await retainRoutingCleanup(from: routingLease, on: controller, for: session),
+              intentIsCurrent(intent, for: session, providerLaunchInput: providerLaunchInput),
+              sessionOwnsClaudeController(controller, for: session)
+        else { throw ControllerLifecycleError.superseded }
         do {
             let sessionRef = try await controller.startOrResume(
                 existingSessionID: existingSessionID,
@@ -656,7 +1251,7 @@ final class ClaudeAgentModeCoordinator {
                 effortLevel: effortLevel,
                 systemPromptOverride: systemPromptOverride
             )
-            guard intentIsCurrent(intent, for: session),
+            guard intentIsCurrent(intent, for: session, providerLaunchInput: providerLaunchInput),
                   sessionOwnsClaudeController(controller, for: session)
             else {
                 if !sessionOwnsClaudeController(controller, for: session) {
@@ -668,7 +1263,7 @@ final class ClaudeAgentModeCoordinator {
         } catch ControllerLifecycleError.superseded {
             throw ControllerLifecycleError.superseded
         } catch {
-            guard intentIsCurrent(intent, for: session),
+            guard intentIsCurrent(intent, for: session, providerLaunchInput: providerLaunchInput),
                   sessionOwnsClaudeController(controller, for: session)
             else {
                 if !sessionOwnsClaudeController(controller, for: session) {
@@ -676,14 +1271,22 @@ final class ClaudeAgentModeCoordinator {
                 }
                 throw ControllerLifecycleError.superseded
             }
-            guard intent.allowsFreshStartRecovery,
+            // A periodic turn cannot recover into a fresh conversation without its handoff.
+            guard !isPeriodic, controlCommand == nil, intent.allowsFreshStartRecovery,
                   shouldRetryFreshStartWithoutResume(after: error, existingSessionID: existingSessionID)
             else {
                 throw error
             }
 
-            await hostCapabilities.stageClaudeResumeRecoveryHandoff(session)
-            guard intentIsCurrent(intent, for: session),
+            if case let .runAttempt(owner, runID) = intent,
+               session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID)
+            {
+                session.recordRunProgress(ownership: owner, kind: .stageTransition, stage: .retrying, retryIntent: .applicationManaged)
+            }
+            guard await hostCapabilities.stageClaudeResumeRecoveryHandoff(session) else {
+                throw ControllerLifecycleError.superseded
+            }
+            guard intentIsCurrent(intent, for: session, providerLaunchInput: providerLaunchInput),
                   let detached = detachClaudeController(
                       controller,
                       from: session,
@@ -692,22 +1295,48 @@ final class ClaudeAgentModeCoordinator {
             else {
                 throw ControllerLifecycleError.superseded
             }
+            let retirementGeneration = UUID()
+            controllerRetirementGenerationByTabID[session.tabID] = retirementGeneration
+            defer {
+                if controllerRetirementGenerationByTabID[session.tabID] == retirementGeneration {
+                    controllerRetirementGenerationByTabID.removeValue(forKey: session.tabID)
+                }
+            }
             await detached.controller.shutdown()
             await stopToolTracking(detached, for: session)
-            guard intentIsCurrent(intent, for: session) else {
+            guard controllerRetirementGenerationByTabID[session.tabID] == retirementGeneration,
+                  intentIsCurrent(intent, for: session, providerLaunchInput: providerLaunchInput)
+            else {
                 throw ControllerLifecycleError.superseded
             }
+            if let routingLease, await routingLease.originatingRoutingCleanupReceipts() != nil {
+                guard controllerRetirementGenerationByTabID[session.tabID] == retirementGeneration,
+                      intentIsCurrent(intent, for: session, providerLaunchInput: providerLaunchInput),
+                      await routingLease.reinstallPolicyForReplacementProcess(),
+                      controllerRetirementGenerationByTabID[session.tabID] == retirementGeneration,
+                      intentIsCurrent(intent, for: session, providerLaunchInput: providerLaunchInput)
+                else { throw ControllerLifecycleError.superseded }
+            }
+
+            guard controllerRetirementGenerationByTabID[session.tabID] == retirementGeneration,
+                  intentIsCurrent(intent, for: session, providerLaunchInput: providerLaunchInput)
+            else { throw ControllerLifecycleError.superseded }
 
             // A resume fallback is still the same canonical run attempt. Reuse
             // its process identity and retain the previous provider identity
             // until the fresh controller has actually started successfully.
-            let retryWorkspacePath = try workspacePathProvider(session)
+            let retryWorkspacePath: String? = if let providerLaunchInput {
+                try providerLaunchInput.claudeWorkspacePath(for: session)
+            } else {
+                try workspacePathProvider(session)
+            }
             let launchSettings = ControllerLaunchSettings(
                 runtimeVariant: runtimeVariant,
                 workspacePath: retryWorkspacePath,
                 permissionMode: effectivePermissionMode,
                 allowNativeBashTool: effectiveAllowNativeBashTool,
-                mcpStrictMode: effectiveMCPStrictMode
+                mcpStrictMode: effectiveMCPStrictMode,
+                allowsSessionToolGrants: session.permissionProfile != .mcpSafeDefaults
             )
             let freshController = claudeControllerFactory(
                 intent.runID,
@@ -718,13 +1347,21 @@ final class ClaudeAgentModeCoordinator {
             invalidateControllerRetirement(for: session)
             session.claudeController = freshController
             controllerLaunchSettingsByTabID[session.tabID] = launchSettings
+            await reconcileEventListener(for: session, controller: freshController)
+            guard intentIsCurrent(intent, for: session, providerLaunchInput: providerLaunchInput),
+                  sessionOwnsClaudeController(freshController, for: session)
+            else { throw ControllerLifecycleError.superseded }
+            guard await retainRoutingCleanup(from: routingLease, on: freshController, for: session),
+                  intentIsCurrent(intent, for: session, providerLaunchInput: providerLaunchInput),
+                  sessionOwnsClaudeController(freshController, for: session)
+            else { throw ControllerLifecycleError.superseded }
             let sessionRef = try await freshController.startOrResume(
                 existingSessionID: nil,
                 model: model,
                 effortLevel: effortLevel,
                 systemPromptOverride: systemPromptOverride
             )
-            guard intentIsCurrent(intent, for: session),
+            guard intentIsCurrent(intent, for: session, providerLaunchInput: providerLaunchInput),
                   sessionOwnsClaudeController(freshController, for: session)
             else {
                 if !sessionOwnsClaudeController(freshController, for: session) {
@@ -734,17 +1371,6 @@ final class ClaudeAgentModeCoordinator {
             }
             return sessionRef
         }
-    }
-
-    private static func providerStartupFailureMessage(for error: Error) -> String {
-        if let localized = error as? LocalizedError,
-           let description = localized.errorDescription?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !description.isEmpty
-        {
-            return description
-        }
-        let description = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
-        return description.isEmpty ? String(describing: error) : description
     }
 
     private func shouldRetryFreshStartWithoutResume(
@@ -769,12 +1395,13 @@ final class ClaudeAgentModeCoordinator {
              .invalidControlResponse,
              .controlRequestTimedOut:
             return true
-        case .liveModelSwitchRequiresRestart:
+        case .liveModelSwitchRequiresRestart, .configurationNotCurrent, .cancelledBeforeWrite:
+            // Configuration/pre-write refusals are not evidence of a missing conversation.
             return false
         }
     }
 
-    private func awaitSteeringInterruptSafePoint(
+    func awaitSteeringInterruptSafePoint(
         session: AgentTabSession,
         runID: UUID,
         handler: ClaudeAgentToolTrackingHandler,
@@ -898,661 +1525,6 @@ final class ClaudeAgentModeCoordinator {
         let errorDescription = error.map { String(describing: $0) } ?? "none"
         Self.logger.error(
             "Claude steering safe-point timed out runID=\(runID.uuidString, privacy: .public) localCount=\(localCount) ackCount=\(snapshot.ackCount) stillActive=\(stillActive) trackedRunID=\(snapshot.trackedRunID?.uuidString ?? "nil", privacy: .public) recent=\(recent, privacy: .public) error=\(errorDescription, privacy: .public)"
-        )
-    }
-
-    @discardableResult
-    func sendClaudeNativeMessage(
-        session: AgentTabSession,
-        text: String,
-        attachments _: [AgentImageAttachment],
-        intent: NativeSessionIntent
-    ) async -> NativeSendOutcome {
-        guard intentIsCurrent(intent, for: session) else { return .superseded }
-        var handler = toolHandler(for: session)
-        handler.resetTurnState(for: session)
-
-        for _ in 0 ..< 3 {
-            switch await ensureClaudeNativeSession(session: session, intent: intent) {
-            case .ready:
-                break
-            case let .failed(message):
-                return recordSendFailure(message, session: session, intent: intent)
-            case .superseded:
-                return .superseded
-            }
-            guard intentIsCurrent(intent, for: session),
-                  let controller = session.claudeController
-            else {
-                return .superseded
-            }
-
-            if hasEffectiveClaudeControllerLaunchSettingsMismatch(for: session) {
-                guard await interruptClaudeTurnIfNeeded(
-                    session: session,
-                    controller: controller,
-                    handler: handler
-                ) else {
-                    guard intentIsCurrent(intent, for: session),
-                          sessionOwnsClaudeController(controller, for: session)
-                    else {
-                        return .superseded
-                    }
-                    return recordSendFailure(
-                        "Claude native send failed because the active turn could not be interrupted safely.",
-                        session: session,
-                        intent: intent
-                    )
-                }
-                guard intentIsCurrent(intent, for: session),
-                      sessionOwnsClaudeController(controller, for: session)
-                else {
-                    return .superseded
-                }
-                await recycleClaudeControllerForLaunchSettingsChange(
-                    session: session,
-                    existingController: controller,
-                    runtimeVariantChanged: effectiveClaudeRuntimeVariantChanged(for: session)
-                )
-                guard intentIsCurrent(intent, for: session) else { return .superseded }
-                await ensureClaudeToolTrackingIfNeeded(for: session, runID: intent.runID)
-                handler = toolHandler(for: session)
-                continue
-            }
-
-            let hasActiveSession = await controller.hasActiveSession
-            guard intentIsCurrent(intent, for: session),
-                  sessionOwnsClaudeController(controller, for: session)
-            else {
-                return .superseded
-            }
-            guard hasActiveSession else {
-                return recordSendFailure(
-                    "Claude native send failed because the provider session is not active.",
-                    session: session,
-                    intent: intent
-                )
-            }
-
-            guard await interruptClaudeTurnIfNeeded(
-                session: session,
-                controller: controller,
-                handler: handler
-            ) else {
-                guard intentIsCurrent(intent, for: session),
-                      sessionOwnsClaudeController(controller, for: session)
-                else {
-                    return .superseded
-                }
-                return recordSendFailure(
-                    "Claude native send failed because the active turn could not be interrupted safely.",
-                    session: session,
-                    intent: intent
-                )
-            }
-            guard intentIsCurrent(intent, for: session),
-                  sessionOwnsClaudeController(controller, for: session)
-            else {
-                return .superseded
-            }
-
-            // Ensure the events stream has a live continuation before sending. If a
-            // previous cancel/EOF/reset cycle left eventsContinuation == nil, emit()
-            // would silently drop every inbound event. The runner subscribes to the
-            // stream *after* this method returns (send → release lease → events(for:)),
-            // so events that arrive in between must be buffered in a live stream.
-            // ensureEventsStreamReady is idempotent — it only recreates if nil.
-            await controller.ensureEventsStreamReady()
-            guard intentIsCurrent(intent, for: session),
-                  sessionOwnsClaudeController(controller, for: session)
-            else {
-                return .superseded
-            }
-
-            // This is the final launch-settings validation before dispatch. There is
-            // intentionally no suspension between this check and sendUserMessage, so a
-            // Safe Managed tightening cannot enqueue a turn on the stale controller.
-            if hasEffectiveClaudeControllerLaunchSettingsMismatch(for: session) {
-                await recycleClaudeControllerForLaunchSettingsChange(
-                    session: session,
-                    existingController: controller,
-                    runtimeVariantChanged: effectiveClaudeRuntimeVariantChanged(for: session)
-                )
-                guard intentIsCurrent(intent, for: session) else { return .superseded }
-                await ensureClaudeToolTrackingIfNeeded(for: session, runID: intent.runID)
-                handler = toolHandler(for: session)
-                continue
-            }
-
-            do {
-                let outboundText = hostCapabilities.prependPendingHandoff(text, session)
-                let instructions = agentModeInstructionInjection(for: session)
-                let providerBoundText = providerBoundUserMessage(outboundText, instructions: instructions)
-                let turnID = try await controller.sendUserMessage(providerBoundText)
-                guard intentIsCurrent(intent, for: session),
-                      sessionOwnsClaudeController(controller, for: session)
-                else {
-                    if !sessionOwnsClaudeController(controller, for: session) {
-                        await controller.shutdown()
-                    }
-                    return .superseded
-                }
-                session.claudeExpectedTurnIDs.insert(turnID)
-                return .sent
-            } catch {
-                guard intentIsCurrent(intent, for: session),
-                      sessionOwnsClaudeController(controller, for: session)
-                else {
-                    if !sessionOwnsClaudeController(controller, for: session) {
-                        await controller.shutdown()
-                    }
-                    return .superseded
-                }
-                return recordSendFailure(
-                    "Claude native send failed: \(error.localizedDescription)",
-                    session: session,
-                    intent: intent
-                )
-            }
-        }
-
-        return recordSendFailure(
-            "Claude native send failed because launch settings changed repeatedly before dispatch.",
-            session: session,
-            intent: intent
-        )
-    }
-
-    private func recordSendFailure(
-        _ message: String,
-        session: AgentTabSession,
-        intent: NativeSessionIntent
-    ) -> NativeSendOutcome {
-        guard intentIsCurrent(intent, for: session) else { return .superseded }
-        if session.items.last?.kind != .error || session.items.last?.text != message {
-            session.appendItem(
-                AgentChatItem.error(
-                    message,
-                    sequenceIndex: session.nextSequenceIndex
-                )
-            )
-        }
-        session.isDirty = true
-        hostCapabilities.requestUIRefresh(session, true)
-        hostCapabilities.scheduleSave(session)
-        return .failed(message: message)
-    }
-
-    private func interruptClaudeTurnIfNeeded(
-        session: AgentTabSession,
-        controller: any NativeAgentRuntimeControlling,
-        handler: ClaudeAgentToolTrackingHandler
-    ) async -> Bool {
-        let hadTurnInFlight = await controller.hasTurnInFlight
-        guard hadTurnInFlight else { return true }
-
-        if let runID = session.runID {
-            switch await awaitSteeringInterruptSafePoint(
-                session: session,
-                runID: runID,
-                handler: handler
-            ) {
-            case .ready:
-                break
-            case let .timedOut(_, _, stillActive) where !stillActive:
-                // Local MCP execution is already idle; a lagging provider ACK should not
-                // bounce the queued steer if Claude accepts the native interrupt/resend.
-                break
-            case .cancelled, .timedOut:
-                return false
-            }
-        }
-
-        let interruptOutcome = await controller.interruptTurn(reason: "interrupt")
-        switch interruptOutcome {
-        case .acknowledged, .noTurnInFlight:
-            return true
-        case .timedOut, .failed:
-            // Race tolerance: the active turn may have naturally completed after our
-            // initial hasTurnInFlight check but before the interrupt was acknowledged.
-            // Re-check and only proceed if the turn has already ended.
-            let stillInFlight = await controller.hasTurnInFlight
-            return !stillInFlight
-        }
-    }
-
-    func submitApprovalDecision(
-        session: AgentTabSession,
-        decision: AgentApprovalDecision
-    ) {
-        guard let request = session.pendingApproval,
-              let controller = session.claudeController,
-              case let .claudeControl(requestID) = request.requestID
-        else {
-            return
-        }
-        session.pendingApproval = nil
-        session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
-        session.setRunningStatus("Thinking…", source: .transport)
-        session.runState = .running
-        hostCapabilities.requestUIRefresh(session, true)
-        Task { [controller] in
-            await controller.respondToPermissionRequest(id: requestID, decision: decision)
-        }
-    }
-
-    /// Detaches the current Claude controller and its tool tracker synchronously
-    /// so a replacement run cannot be affected by the old controller's async cleanup.
-    func prepareClaudeCancelSync(_ session: AgentTabSession) -> DetachedClaudeController? {
-        guard session.selectedAgent.usesClaudeNativeRuntime else { return nil }
-        invalidateControllerRetirement(for: session)
-        let detached = session.claudeController.flatMap {
-            detachClaudeController($0, from: session, removeToolTracking: true)
-        }
-        if detached == nil {
-            clearClaudeControllerLaunchMetadata(for: session)
-        }
-        // Force reset: user cancel / provider identity transition — no run
-        // survives, and this synchronous path decides that authoritatively.
-        AgentModeProcessRunIdentity.clearProcessRunID(for: session)
-        session.pendingSupersedingTurnCompletions = 0
-        session.claudeSupersedingProtectedTurnIDs.removeAll()
-        return detached
-    }
-
-    private func prepareClaudeProviderIdentityResetSync(
-        _ session: AgentTabSession
-    ) -> DetachedClaudeController? {
-        let detached = prepareClaudeCancelSync(session)
-        invalidatePendingClaudeResumeTransfer(for: session)
-        session.providerSessionID = nil
-        session.providerCleanupHandle = nil
-        return detached
-    }
-
-    func handleProviderIdentityTransitionSync(
-        session: AgentTabSession,
-        from previousAgent: AgentProviderKind,
-        to nextAgent: AgentProviderKind
-    ) {
-        guard previousAgent.usesClaudeNativeRuntime,
-              !nextAgent.usesClaudeNativeRuntime || previousAgent != nextAgent
-        else {
-            return
-        }
-        let detached = prepareClaudeProviderIdentityResetSync(session)
-        Task { await cancelClaudeRun(session, oldController: detached) }
-    }
-
-    func handleProviderIdentityTransition(
-        session: AgentTabSession,
-        from previousAgent: AgentProviderKind,
-        to nextAgent: AgentProviderKind
-    ) async {
-        guard previousAgent.usesClaudeNativeRuntime,
-              !nextAgent.usesClaudeNativeRuntime || previousAgent != nextAgent
-        else {
-            return
-        }
-        let detached = prepareClaudeProviderIdentityResetSync(session)
-        await cancelClaudeRun(session, oldController: detached)
-    }
-
-    func prepareForConversationResetSync(_ session: AgentTabSession) {
-        let detached = prepareClaudeCancelSync(session)
-        invalidatePendingClaudeResumeTransfer(for: session)
-        Task { await cancelClaudeRun(session, oldController: detached) }
-    }
-
-    func beginClaudeResumeTransferIfNeeded(
-        for session: AgentTabSession,
-        oldController: DetachedClaudeController?
-    ) {
-        guard let oldController else { return }
-        guard pendingResumeTransferTasksByTabID[session.tabID] == nil else {
-            let task = Task { @MainActor [self, session] in
-                await cancelClaudeRunAndCaptureSessionRef(session, oldController: oldController)
-            }
-            retiredResumeTransferTasksByTabID[session.tabID, default: []].append(task)
-            return
-        }
-        let generation = UUID()
-        pendingResumeTransferGenerationByTabID[session.tabID] = generation
-        pendingResumeTransferTasksByTabID[session.tabID] = Task { @MainActor [self, session] in
-            await cancelClaudeRunAndCaptureSessionRef(session, oldController: oldController)
-        }
-    }
-
-    func awaitPendingClaudeResumeTransferIfNeeded(
-        for session: AgentTabSession
-    ) async {
-        let retiredTasks = retiredResumeTransferTasksByTabID.removeValue(forKey: session.tabID) ?? []
-        for task in retiredTasks {
-            _ = await task.value
-        }
-
-        guard let task = pendingResumeTransferTasksByTabID[session.tabID],
-              let generation = pendingResumeTransferGenerationByTabID[session.tabID]
-        else {
-            return
-        }
-        let sessionRef = await task.value
-        guard pendingResumeTransferGenerationByTabID[session.tabID] == generation else { return }
-        pendingResumeTransferTasksByTabID.removeValue(forKey: session.tabID)
-        pendingResumeTransferGenerationByTabID.removeValue(forKey: session.tabID)
-        updateProviderSessionIDIfNeeded(
-            sessionRef.sessionID,
-            for: session
-        )
-    }
-
-    func hasPendingResumeTransfer(
-        for session: AgentTabSession
-    ) -> Bool {
-        pendingResumeTransferTasksByTabID[session.tabID] != nil
-            || retiredResumeTransferTasksByTabID[session.tabID]?.isEmpty == false
-    }
-
-    func invalidatePendingClaudeResumeTransfer(
-        for session: AgentTabSession
-    ) {
-        if let task = pendingResumeTransferTasksByTabID[session.tabID] {
-            retiredResumeTransferTasksByTabID[session.tabID, default: []].append(task)
-        }
-        pendingResumeTransferTasksByTabID.removeValue(forKey: session.tabID)
-        pendingResumeTransferGenerationByTabID.removeValue(forKey: session.tabID)
-    }
-
-    /// Async cleanup for a synchronously detached controller after cancel.
-    func cancelClaudeRun(
-        _ session: AgentTabSession,
-        oldController: DetachedClaudeController?
-    ) async {
-        guard let oldController else { return }
-        _ = await cancelClaudeRunAndCaptureSessionRef(session, oldController: oldController)
-    }
-
-    private func cancelClaudeRunAndCaptureSessionRef(
-        _ session: AgentTabSession,
-        oldController: DetachedClaudeController
-    ) async -> NativeAgentRuntimeSessionRef {
-        let controller = oldController.controller
-        let interruptOutcome = await controller.interruptTurn(reason: "interrupt")
-        await stopToolTracking(oldController, for: session)
-        if interruptOutcome == .acknowledged {
-            // Give Claude ~200 ms to persist any in-flight state before we
-            // tear down the process. The UI doesn't block on this — the
-            // controller was already detached by prepareClaudeCancelSync.
-            try? await Task.sleep(nanoseconds: 200_000_000)
-        }
-        let sessionRef = await controller.currentSessionRef()
-        await controller.shutdown()
-        return sessionRef
-    }
-
-    func shutdownClaudeSessionIfNeeded(_ session: AgentTabSession) async {
-        guard session.claudeController != nil
-            || hasPendingResumeTransfer(for: session)
-            || session.selectedAgent.usesClaudeNativeRuntime
-        else {
-            return
-        }
-        await shutdownClaudeSession(session)
-    }
-
-    /// Tab/context-terminal shutdown with force semantics: every caller is
-    /// tab-terminal (window/tab close, session delete, execution-location
-    /// change), so any run present — including one that started during the
-    /// awaits below — must not survive. Workspace-switch discard does not use
-    /// this path; it transfers ownership synchronously via
-    /// `detachForWorkspaceSwitchFinalizeSync` and retires the handle in the
-    /// background.
-    func shutdownClaudeSession(_ session: AgentTabSession) async {
-        await awaitPendingClaudeResumeTransferIfNeeded(for: session)
-        if let controller = session.claudeController {
-            guard let detached = detachClaudeController(
-                controller,
-                from: session,
-                removeToolTracking: true
-            ) else {
-                return
-            }
-            guard await retireClaudeController(
-                detached,
-                for: session,
-                captureProviderSessionID: true
-            ) else {
-                return
-            }
-        } else {
-            invalidateControllerRetirement(for: session)
-            clearClaudeControllerLaunchMetadata(for: session)
-        }
-        AgentModeProcessRunIdentity.clearProcessRunID(for: session)
-        session.pendingSupersedingTurnCompletions = 0
-        session.claudeSupersedingProtectedTurnIDs.removeAll()
-        session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
-        session.setRunningStatus(nil, source: nil)
-        await clearClaudeToolTracking(for: session)
-    }
-
-    /// Synchronous half of workspace-switch discard: transfers ownership of the
-    /// session's Claude runtime (controller + tool tracker) into a detached
-    /// handle and clears the coordinator's tab-scoped metadata for the tab.
-    /// Runs on the main actor with no suspension, after all cancellation awaits
-    /// and before the session map is cleared, so the captured handle is provably
-    /// the discarded session's own. The caller retires the handle with
-    /// `retireDetachedControllerForWorkspaceSwitch`.
-    func detachForWorkspaceSwitchFinalizeSync(
-        _ session: AgentTabSession
-    ) -> DetachedClaudeController? {
-        invalidateControllerRetirement(for: session)
-        invalidatePendingClaudeResumeTransfer(for: session)
-        let detached = session.claudeController.flatMap {
-            detachClaudeController($0, from: session, removeToolTracking: true)
-        }
-        if detached == nil {
-            clearClaudeControllerLaunchMetadata(for: session)
-        }
-        session.pendingSupersedingTurnCompletions = 0
-        session.claudeSupersedingProtectedTurnIDs.removeAll()
-        session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
-        session.setRunningStatus(nil, source: nil)
-        return detached
-    }
-
-    /// Background half of workspace-switch discard: retires a handle captured by
-    /// `detachForWorkspaceSwitchFinalizeSync`. Instance-scoped only — reads no
-    /// live session state and touches no tab-keyed coordinator registries, so a
-    /// same-tab successor can never be affected. `discardedSession` is the
-    /// discarded session object the tool tracker was correlated with; it is no
-    /// longer reachable from the session map.
-    func retireDetachedControllerForWorkspaceSwitch(
-        _ detached: DetachedClaudeController,
-        discardedSession session: AgentTabSession
-    ) async {
-        await detached.controller.shutdown()
-        await stopToolTracking(detached, for: session)
-    }
-
-    private func clearClaudeToolTracking(
-        for session: AgentTabSession
-    ) async {
-        guard let handler = toolHandlerByTabID.removeValue(forKey: session.tabID) else { return }
-        await handler.stopTracking(for: session)
-    }
-
-    // MARK: - Tool Tracking Delegation
-
-    /// Forwarding wrapper for callers that still reference the coordinator for provider tool calls.
-    func handleClaudeProviderRepoPromptToolCall(
-        invocationID: UUID?,
-        toolName: String,
-        argsJSON: String?,
-        session: AgentTabSession
-    ) {
-        toolHandler(for: session).handleClaudeProviderRepoPromptToolCall(
-            invocationID: invocationID,
-            toolName: toolName,
-            argsJSON: argsJSON,
-            session: session
-        )
-    }
-
-    /// Forwarding wrapper for callers that still reference the coordinator for suppression checks.
-    func shouldSuppressClaudeProviderToolResult(
-        toolName: String,
-        argsJSON: String?,
-        outputJSON: String,
-        invocationID: UUID?,
-        session: AgentTabSession
-    ) -> Bool {
-        toolHandler(for: session).shouldSuppressClaudeProviderToolResult(
-            toolName: toolName,
-            argsJSON: argsJSON,
-            outputJSON: outputJSON,
-            invocationID: invocationID,
-            session: session
-        )
-    }
-
-    // MARK: - Tool Tracking Public API
-
-    /// Reset turn-scoped correlation state for the given session.
-    func resetToolCorrelation(for session: AgentTabSession) {
-        toolHandler(for: session).resetTurnState(for: session)
-    }
-
-    /// Forward a tracker tool call to the per-tab handler (used by tests and internal paths).
-    func handleClaudeTrackerToolCall(
-        invocationID: UUID,
-        toolName: String,
-        args: [String: Value]?,
-        session: AgentTabSession
-    ) {
-        toolHandler(for: session).handleTrackerToolCall(
-            invocationID: invocationID,
-            toolName: toolName,
-            args: args,
-            session: session
-        )
-    }
-
-    /// Forward a tracker tool result to the per-tab handler (used by tests and internal paths).
-    func handleClaudeTrackerToolResult(
-        invocationID: UUID,
-        toolName: String,
-        args: [String: Value]?,
-        resultJSON: String,
-        isError: Bool,
-        session: AgentTabSession
-    ) {
-        toolHandler(for: session).handleTrackerToolResult(
-            invocationID: invocationID,
-            toolName: toolName,
-            args: args,
-            resultJSON: resultJSON,
-            isError: isError,
-            session: session
-        )
-    }
-
-    // MARK: - Provider Stream Tool Event Handling
-
-    /// Handle tool events from the Claude provider stream.
-    /// Returns `true` when the event was consumed or suppressed.
-    @discardableResult
-    func handleToolStreamEvent(
-        _ event: AgentToolStreamEvent,
-        session: AgentTabSession
-    ) -> Bool {
-        toolHandler(for: session).handleProviderToolEvent(event, session: session)
-    }
-
-    private func effectiveClaudeRuntimePermission(
-        for session: AgentTabSession
-    ) -> ClaudeControllerLaunchPolicy {
-        guard let providerBindingService else {
-            return ClaudeControllerLaunchPolicy(
-                permissionMode: session.permissionProfile.claudePermissionMode,
-                allowNativeBashTool: session.permissionProfile == .mcpSafeDefaults ? false : nil,
-                mcpStrictMode: session.permissionProfile == .mcpSafeDefaults ? true : nil
-            )
-        }
-        let permissionMode = providerBindingService.runtimePermission(
-            for: session.selectedAgent,
-            profile: session.permissionProfile
-        ).claudePermissionMode
-        let preferences = providerBindingService.preferences
-        return ClaudeControllerLaunchPolicy.resolve(
-            permissionMode: permissionMode,
-            profile: session.permissionProfile,
-            defaults: preferences.defaults,
-            securePermissions: preferences.securePermissions
-        )
-    }
-
-    private func unsupportedAutoFallback(
-        for session: AgentTabSession
-    ) -> ClaudeAgentToolPreferences.UnsupportedAutoPermissionFallback {
-        session.parentSessionID == nil ? .autoApproveEdits : .fullAccess
-    }
-
-    private func effectiveClaudePermissionResolution(
-        for session: AgentTabSession,
-        selectedModelRaw: String,
-        runtimePermission: ClaudeControllerLaunchPolicy? = nil
-    ) -> ClaudeAgentToolPreferences.PermissionModeResolution {
-        ClaudeAgentToolPreferences.resolvePermissionMode(
-            requestedMode: (runtimePermission ?? effectiveClaudeRuntimePermission(for: session)).permissionMode
-                ?? session.permissionProfile.claudePermissionMode,
-            agentKind: session.selectedAgent,
-            selectedModelRaw: selectedModelRaw,
-            unsupportedAutoFallback: unsupportedAutoFallback(for: session)
-        )
-    }
-
-    private func effectiveClaudeModel(for session: AgentTabSession) -> String? {
-        effectiveClaudeModel(selectedModelRaw: session.selectedModelRaw)
-    }
-
-    private func effectiveClaudeModel(selectedModelRaw: String) -> String? {
-        let selectedRaw = selectedModelRaw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !selectedRaw.isEmpty, selectedRaw != AgentModel.defaultModel.rawValue else {
-            return nil
-        }
-        return selectedRaw
-    }
-
-    private func currentClaudeEffortLevel(for session: AgentTabSession) -> ClaudeCodeEffortLevel {
-        providerBindingService?.claudeEffortLevel(
-            forModelRaw: session.selectedModelRaw,
-            agentKind: session.selectedAgent
-        ) ?? ClaudeAgentToolPreferences.effortLevel(
-            forModelRaw: session.selectedModelRaw,
-            agentKind: session.selectedAgent
-        )
-    }
-
-    private func agentModeInstructionInjection(for session: AgentTabSession) -> String {
-        SystemPromptService.agentModePrompt(
-            agentKind: session.selectedAgent,
-            taskLabelKind: session.mcpControlContext?.taskLabelKind,
-            codeMapsDisabled: GlobalSettingsStore.shared.globalCodeMapsDisabled()
-        )
-    }
-
-    private func agentModeSystemPromptOverride(for session: AgentTabSession) -> String? {
-        ClaudeAgentToolPreferences.agentModePromptDelivery().nativeSystemPromptOverride(
-            instructions: agentModeInstructionInjection(for: session)
-        )
-    }
-
-    private func providerBoundUserMessage(_ outboundText: String, instructions: String) -> String {
-        ClaudeCompatiblePluginBridge.providerBoundUserMessage(
-            outboundText,
-            instructions: instructions,
-            delivery: ClaudeAgentToolPreferences.agentModePromptDelivery()
         )
     }
 }

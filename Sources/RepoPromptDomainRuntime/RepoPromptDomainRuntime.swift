@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptShared
 
 package enum DomainRuntimeMode: String, CaseIterable, Sendable {
     case app
@@ -6,6 +7,7 @@ package enum DomainRuntimeMode: String, CaseIterable, Sendable {
 }
 
 package struct DomainRuntimeConfiguration: Sendable {
+    package let metadataPathPolicy: AppMetadataPathPolicy?
     package let mode: DomainRuntimeMode
     package let profileIdentifier: String
     package let storageDirectory: URL
@@ -17,6 +19,9 @@ package struct DomainRuntimeConfiguration: Sendable {
     package let externalReloadMaximumInterval: Duration
     package let metrics: DomainRuntimeMetricsSink
     package let hostDrainTimeout: Duration
+    /// Refuses durable replacements that would discard workspace bytes without a verified recovery
+    /// backup (#335). Nil disables the obligation (tests and hosts with no lossy decoder).
+    package let durableReplacementGuard: DomainDurableReplacementGuard?
 
     package init(
         mode: DomainRuntimeMode,
@@ -29,8 +34,12 @@ package struct DomainRuntimeConfiguration: Sendable {
         externalReloadInterval: Duration? = .seconds(1),
         externalReloadMaximumInterval: Duration = .seconds(30),
         metrics: DomainRuntimeMetricsSink = .disabled,
-        hostDrainTimeout: Duration = .seconds(5)
+        hostDrainTimeout: Duration = .seconds(5),
+        metadataPathPolicy: AppMetadataPathPolicy? = nil,
+        durableReplacementGuard: DomainDurableReplacementGuard? = nil
     ) {
+        self.metadataPathPolicy = metadataPathPolicy
+        self.durableReplacementGuard = durableReplacementGuard
         self.mode = mode
         self.profileIdentifier = profileIdentifier
         self.storageDirectory = storageDirectory
@@ -120,6 +129,7 @@ package actor MCPDomainRuntime {
     package nonisolated let mutationJournal: DomainMutationJournal
     package nonisolated let protectedMutationProvider: MCPDomainProtectedMutationToolProvider
     package nonisolated let agentSessionStore: DomainAgentRunSessionStore
+    package nonisolated let agentSessionLinkAuthority: DomainAgentSessionLinkAuthority
     package nonisolated let agentWorktreeBindingStore: DomainAgentWorktreeBindingStore
     package nonisolated let interactionBroker: DomainInteractionBroker
     package nonisolated let activityCenter: DomainActivityCenter
@@ -139,7 +149,10 @@ package actor MCPDomainRuntime {
         processID: Int32 = ProcessInfo.processInfo.processIdentifier,
         createdAt: Date = Date(),
         registryID: UUID = UUID(),
-        prepareChildLaunch: @escaping MCPDomainLongRunningToolProvider.PrepareChildLaunch = { _, _, _ in nil }
+        prepareChildLaunch: @escaping MCPDomainLongRunningToolProvider.PrepareChildLaunch = { _, _, _ in nil },
+        resolveChildLaunchPlan: MCPDomainLongRunningToolProvider.ResolveChildLaunchPlan? = nil,
+        prepareChildLaunches: MCPDomainLongRunningToolProvider.PrepareChildLaunches? = nil,
+        revokeChildLaunches: MCPDomainLongRunningToolProvider.RevokeChildLaunches? = nil
     ) {
         self.configuration = configuration
         let runtimeIdentity = DomainRuntimeIdentity(
@@ -208,6 +221,8 @@ package actor MCPDomainRuntime {
             persistence: persistence,
             profileIdentifier: configuration.profileIdentifier
         )
+        // Never persisted: oversight links are live-only and must not survive a restart.
+        agentSessionLinkAuthority = DomainAgentSessionLinkAuthority(identity: runtimeIdentity)
         agentWorktreeBindingStore = DomainAgentWorktreeBindingStore(
             persistence: persistence,
             profileIdentifier: configuration.profileIdentifier
@@ -218,13 +233,25 @@ package actor MCPDomainRuntime {
         self.interactionBroker = interactionBroker
         self.activityCenter = activityCenter
         self.credentialEnvelopeStore = credentialEnvelopeStore
-        longRunningToolProvider = MCPDomainLongRunningToolProvider(
-            identity: runtimeIdentity,
-            policyStore: mutationPolicyStore,
-            interactionBroker: interactionBroker,
-            activityCenter: activityCenter,
-            prepareChildLaunch: prepareChildLaunch
-        )
+        if let resolveChildLaunchPlan, let prepareChildLaunches, let revokeChildLaunches {
+            longRunningToolProvider = MCPDomainLongRunningToolProvider(
+                identity: runtimeIdentity,
+                policyStore: mutationPolicyStore,
+                interactionBroker: interactionBroker,
+                activityCenter: activityCenter,
+                resolveChildLaunchPlan: resolveChildLaunchPlan,
+                prepareChildLaunches: prepareChildLaunches,
+                revokeChildLaunches: revokeChildLaunches
+            )
+        } else {
+            longRunningToolProvider = MCPDomainLongRunningToolProvider(
+                identity: runtimeIdentity,
+                policyStore: mutationPolicyStore,
+                interactionBroker: interactionBroker,
+                activityCenter: activityCenter,
+                prepareChildLaunch: prepareChildLaunch
+            )
+        }
     }
 
     package func start() async throws {
@@ -271,7 +298,13 @@ package actor MCPDomainRuntime {
         publishSnapshot()
         externalReloadTask?.cancel()
         externalReloadTask = nil
+        // Phase one must precede the host drain so parked oversight waits resume while their MCP
+        // invocations can still settle. Waking them only after the host cancelled those invocations
+        // would strand every continuation.
+        await agentSessionLinkAuthority.beginDrain()
         _ = await domainHost.drain(timeout: configuration.hostDrainTimeout)
+        // Phase two clears links/cursors/ledger/subscribers and advances the runtime generation.
+        await agentSessionLinkAuthority.finishShutdown()
         await mutationApprovalBroker.shutdown()
         await interactionBroker.shutdown()
         _ = await agentSessionStore.shutdown()

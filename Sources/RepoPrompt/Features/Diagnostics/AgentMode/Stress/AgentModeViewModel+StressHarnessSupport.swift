@@ -1,6 +1,7 @@
 #if DEBUG
     import Foundation
     import MCP
+    import RepoPromptDomainRuntime
 
     // MARK: - Stress Harness Helpers
 
@@ -63,7 +64,7 @@
             session.providerTokenUsageByTurn = []
             session.pendingNonCodexUserInputTokenQueue = []
             session.activeNonCodexTurnTokenAccumulator = nil
-            session.codexConversationID = nil
+            session.clearCodexConversationIdentity()
             session.codexRolloutPath = nil
             session.codexModel = nil
             session.codexReasoningEffort = nil
@@ -90,11 +91,13 @@
             session.assistantDeltaFlushTask = nil
             session.pendingInstructions = []
             session.pendingClaudeSteeringInstructions = []
+            session.settlePendingManagedACPSteeringAsNotAccepted()
             session.pendingACPSteeringInstructions = []
             session.codexFallbackPumpTask?.cancel()
             session.codexFallbackPumpTask = nil
             session.codexFallbackQueue = []
             session.codexFallbackDispatchInFlight = nil
+            session.codexFallbackHookGateOwnerBlocker = nil
             session.codexPendingTurnKind = nil
             session.codexAuthoritativeActiveTurn = nil
             session.codexAnonymousActiveTurn = nil
@@ -143,7 +146,7 @@
         ) {
             let session = session(for: tabID)
             let fullBindingSyncCount = test_updateBindingsCallCount
-            guard applyAssistantDelta(delta, session: session) else { return }
+            guard streamRuntime.applyAssistantDelta(delta, session: session) else { return }
             session.assistantDeltaFlushGeneration &+= 1
             requestAssistantPresentationRefresh(
                 session: session,
@@ -162,7 +165,7 @@
         ) {
             let session = session(for: tabID)
             let fullBindingSyncCount = test_updateBindingsCallCount
-            endActiveAssistantSegment(session)
+            streamRuntime.endActiveAssistantSegment(session)
             session.assistantDeltaFlushGeneration &+= 1
             requestAssistantPresentationRefresh(
                 session: session,
@@ -402,6 +405,9 @@
                         agentModel: session.agentModel,
                         agentReasoningEffort: session.agentReasoningEffort,
                         lastRunState: session.lastRunState,
+                        originWorkflowID: session.originWorkflowID,
+                        originWorkflowDisplayName: session.originWorkflowDisplayName,
+                        lastRunStartedAt: session.lastRunStartedAt,
                         providerSessionID: session.providerSessionID,
                         autoEditEnabled: session.autoEditEnabled,
                         providerTokenUsageByTurn: session.providerTokenUsageByTurn,
@@ -413,6 +419,8 @@
                         codexLastTotalTokens: session.codexLastTotalTokens,
                         codexTotalTotalTokens: session.codexTotalTotalTokens,
                         codexMcpSessionKey: session.codexMcpSessionKey,
+                        contextWindowCapacity: session.contextWindowCapacity,
+                        pendingHandoffProviderSwitchDelivery: session.pendingHandoffProviderSwitchDelivery,
                         pendingHandoffPayload: session.pendingHandoffPayload,
                         pendingHandoffCreatedAt: session.pendingHandoffCreatedAt,
                         pendingHandoffSourceItemID: session.pendingHandoffSourceItemID,

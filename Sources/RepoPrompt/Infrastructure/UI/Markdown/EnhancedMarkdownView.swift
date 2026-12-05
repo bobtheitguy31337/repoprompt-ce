@@ -98,6 +98,9 @@ final class CodeBlockTextView: NSTextView {
     /// Used by the measurement cache to avoid redundant `ensureLayout` calls.
     private(set) var contentVersion: UInt64 = 0
 
+    /// Keep the source attributes for prefix checks after TextKit normalizes storage.
+    fileprivate var lastReadOnlyInput: NSAttributedString?
+
     private static let plainTextLayoutHeightAllowance: CGFloat = 2
     private static let textTableLayoutHeightAllowance: CGFloat = 4
 
@@ -205,6 +208,11 @@ final class CodeBlockTextView: NSTextView {
             height: .greatestFiniteMagnitude
         )
         if let container = textContainer {
+            #if DEBUG
+                if layoutManager != nil {
+                    AgentTranscriptTailRenderProbe.sink?(.native(.ensureLayout, nil, self))
+                }
+            #endif
             layoutManager?.ensureLayout(for: container)
         }
         let used = layoutManager?.usedRect(for: textContainer!).size ?? .zero
@@ -245,6 +253,9 @@ final class CodeBlockTextView: NSTextView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        #if DEBUG
+            AgentTranscriptTailRenderProbe.sink?(.native(.draw, nil, self))
+        #endif
         // Draw code block backgrounds first, then inline code chips
         drawCodeBlockBackgrounds()
         drawInlineCodeBackgrounds()
@@ -437,6 +448,10 @@ enum AttributedTextMeasurementWidthResolver {
 }
 
 struct AttributedTextView: NSViewRepresentable {
+    @Environment(\.windowIsPresentationVisible) private var windowIsPresentationVisible
+    #if DEBUG
+        @Environment(\.agentTranscriptProbeRowID) private var probeRowID
+    #endif
     let attributedString: NSAttributedString
     let isEditable: Bool
     let allowsTextSelection: Bool
@@ -472,44 +487,78 @@ struct AttributedTextView: NSViewRepresentable {
     func makeNSView(context: Context) -> CodeBlockTextView {
         let tv = CodeBlockTextView()
         configure(textView: tv, context: context)
+        #if DEBUG
+            AgentTranscriptTailRenderProbe.sink?(.native(.make, probeRowID, tv))
+        #endif
         return tv
     }
 
     func updateNSView(_ textView: CodeBlockTextView, context: Context) {
-        context.coordinator.opener = linkOpener
-        // Detect attribute changes (not just the raw string).
-        let current = textView.attributedString()
-        if !current.isEqual(to: attributedString) {
-            let wasFirstResponder = (textView.window?.firstResponder as? NSTextView) == textView
-            let previousSelection = textView.selectedRange()
-            let shouldScrollSelectionToVisible = TextViewSelectionRestorePolicy
-                .shouldScrollSelectionToVisibleAfterAttributedReplacement(
-                    isEditable: isEditable,
-                    wasFirstResponder: wasFirstResponder
-                )
-            textView.textStorage?.setAttributedString(attributedString)
-            textView.restoreSelectionCandidate(
-                previousSelection,
-                scrollToVisible: shouldScrollSelectionToVisible
-            )
-            // Bump content version so the next sizeThatFits performs a real measurement.
-            textView.incrementContentVersion()
-            textView.needsDisplay = true
+        #if DEBUG
+            AgentTranscriptTailRenderProbe.sink?(.native(.update, probeRowID, textView))
+        #endif
+        updateTextView(textView, coordinator: context.coordinator, presentationVisible: windowIsPresentationVisible)
+    }
+
+    func updateTextView(_ textView: CodeBlockTextView, coordinator: Coordinator, presentationVisible: Bool) {
+        coordinator.opener = linkOpener
+        if isEditable || textView.isEditable {
+            textView.lastReadOnlyInput = nil
+        }
+        if presentationVisible || isEditable {
+            updateContent(in: textView)
         }
 
-        // Always sync interaction flags
-        textView.isEditable = isEditable
-        textView.isSelectable = allowsTextSelection
-        textView.delegate = context.coordinator
-        // Keep text-checking disabled on every update to guard re-renders.
-        textView.isContinuousSpellCheckingEnabled = false
-        textView.isGrammarCheckingEnabled = false
-        textView.isAutomaticSpellingCorrectionEnabled = false
-        textView.isAutomaticQuoteSubstitutionEnabled = false
-        textView.isAutomaticTextReplacementEnabled = false
+        // Refresh delegates and links, but avoid unchanged AppKit interaction setters.
+        if textView.isEditable != isEditable { textView.isEditable = isEditable }
+        if textView.isSelectable != allowsTextSelection { textView.isSelectable = allowsTextSelection }
+        textView.delegate = coordinator
+        if textView.isContinuousSpellCheckingEnabled { textView.isContinuousSpellCheckingEnabled = false }
+        if textView.isGrammarCheckingEnabled { textView.isGrammarCheckingEnabled = false }
+        if textView.isAutomaticSpellingCorrectionEnabled { textView.isAutomaticSpellingCorrectionEnabled = false }
+        if textView.isAutomaticQuoteSubstitutionEnabled { textView.isAutomaticQuoteSubstitutionEnabled = false }
+        if textView.isAutomaticTextReplacementEnabled { textView.isAutomaticTextReplacementEnabled = false }
         if textView.layoutManager?.allowsNonContiguousLayout != false {
             textView.layoutManager?.allowsNonContiguousLayout = false
         }
+    }
+
+    private var reusableInput: NSAttributedString? {
+        guard !isEditable, !(attributedString is NSMutableAttributedString) else { return nil }
+        return attributedString
+    }
+
+    private func updateContent(in textView: CodeBlockTextView) {
+        let previousInput = textView.lastReadOnlyInput
+        guard previousInput !== attributedString, let storage = textView.textStorage else { return }
+        textView.lastReadOnlyInput = reusableInput
+        guard !storage.isEqual(to: attributedString) else { return }
+
+        #if DEBUG
+            AgentTranscriptTailRenderProbe.sink?(.native(.replacement, probeRowID, textView))
+        #endif
+        let previousSelection = textView.selectedRange()
+        let shouldScrollSelectionToVisible = TextViewSelectionRestorePolicy
+            .shouldScrollSelectionToVisibleAfterAttributedReplacement(
+                isEditable: isEditable,
+                wasFirstResponder: textView.window?.firstResponder === textView
+            )
+        let existingLength = storage.length
+        let previousContent = previousInput ?? storage
+        if !isEditable, existingLength > 0, existingLength < attributedString.length,
+           previousContent.length == existingLength,
+           previousContent.isEqual(to: attributedString.attributedSubstring(from: NSRange(location: 0, length: existingLength)))
+        {
+            // Keep TextKit's existing layout for streaming updates with an unchanged prefix.
+            let suffix = NSRange(location: existingLength, length: attributedString.length - existingLength)
+            storage.append(attributedString.attributedSubstring(from: suffix))
+        } else {
+            storage.setAttributedString(attributedString)
+        }
+        textView.restoreSelectionCandidate(previousSelection, scrollToVisible: shouldScrollSelectionToVisible)
+        textView.incrementContentVersion()
+        // Text storage invalidates the affected display itself. Invalidating the full
+        // view here can synchronously lay out its entire bounds inside updateNSView.
     }
 
     // MARK: Explicit sizing -----------------------------------------------
@@ -523,6 +572,9 @@ struct AttributedTextView: NSViewRepresentable {
         nsView textView: CodeBlockTextView,
         context: Context
     ) -> CGSize? {
+        #if DEBUG
+            AgentTranscriptTailRenderProbe.sink?(.native(.size, probeRowID, textView))
+        #endif
         // Resolve a measurement width from the proposal, the last successful
         // measurement, an explicit fallback width, or the view's current bounds.
         //
@@ -580,6 +632,7 @@ struct AttributedTextView: NSViewRepresentable {
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticTextReplacementEnabled = false
         textView.textStorage?.setAttributedString(attributedString)
+        textView.lastReadOnlyInput = reusableInput
         textView.layoutManager?.allowsNonContiguousLayout = false
     }
 }

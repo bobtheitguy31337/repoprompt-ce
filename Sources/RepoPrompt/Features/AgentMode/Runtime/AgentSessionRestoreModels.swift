@@ -1,23 +1,7 @@
 import Foundation
-
-struct AgentSessionIndexEntry: Identifiable, Equatable {
-    let id: UUID
-    let tabID: UUID
-    var name: String
-    var lastUserMessageAt: Date?
-    var savedAt: Date
-    var lastRunStateRaw: String?
-    var itemCount: Int
-    var agentKindRaw: String?
-    var agentModelRaw: String?
-    var agentReasoningEffortRaw: String?
-    var autoEditEnabled: Bool
-    var parentSessionID: UUID?
-    var hasUnknownConversationContent: Bool
-    var isMCPOriginated: Bool
-    var worktreeBindingSummaries: [AgentSessionWorktreeBindingSummary]
-    var activeWorktreeMergeSummaries: [AgentSessionWorktreeMergeSummary]
-}
+import RepoPromptAIContracts
+import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 
 struct AgentSessionSidebarBuildRequest {
     let workspace: WorkspaceModel
@@ -63,11 +47,13 @@ struct AgentSessionHydrationRequest {
 }
 
 struct AgentSessionHydrationPayload {
+    /// Exact storage request scope, including legacy payloads without an embedded workspace ID.
+    let sourceWorkspaceID: UUID
     let sessionID: UUID
     let persistedSession: AgentSession
     let canonicalLiveItems: [AgentChatItem]
     let transcript: AgentTranscript
-    let builtPresentation: AgentModeViewModel.BuiltTranscriptPresentation
+    let builtPresentation: AgentBuiltTranscriptPresentation
     let normalizedRunState: AgentSessionRunState
     let normalizedSelection: AgentModelCatalog.NormalizedAgentSelection
     let lastUserMessageAt: Date?

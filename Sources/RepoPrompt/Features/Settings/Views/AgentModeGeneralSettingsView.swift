@@ -1,5 +1,47 @@
 import Combine
+import RepoPromptAIContracts
+import RepoPromptSettingsCore
+import RepoPromptShared
 import SwiftUI
+
+enum CodexHookApprovalWorkspaceSetting: CaseIterable, Hashable {
+    case appDefault
+    case alwaysRequireApproval
+    case dontRequireApproval
+
+    init(workspaceOverride: Bool?) {
+        switch workspaceOverride {
+        case true:
+            self = .alwaysRequireApproval
+        case false:
+            self = .dontRequireApproval
+        case nil:
+            self = .appDefault
+        }
+    }
+
+    var workspaceOverride: Bool? {
+        switch self {
+        case .appDefault:
+            nil
+        case .alwaysRequireApproval:
+            true
+        case .dontRequireApproval:
+            false
+        }
+    }
+
+    func label(globalStrictModeEnabled: Bool) -> String {
+        switch self {
+        case .appDefault:
+            "App default (currently: \(globalStrictModeEnabled ? "required" : "not required"))"
+        case .alwaysRequireApproval:
+            "Always require approval"
+        case .dontRequireApproval:
+            "Don't require approval"
+        }
+    }
+}
 
 /// Consolidated settings view for Agent Mode — the "Overview" tab.
 ///
@@ -25,6 +67,7 @@ import SwiftUI
 struct AgentModeGeneralSettingsView: View {
     @ObservedObject var promptVM: PromptViewModel
     @ObservedObject var apiSettingsVM: APISettingsViewModel
+    var workspaceID: UUID?
     var onNavigate: ((SettingsTab) -> Void)?
 
     /// Observe secure permission-store changes so the read-only summary rebuilds
@@ -60,6 +103,30 @@ struct AgentModeGeneralSettingsView: View {
                 headerSection
 
                 configurationSummarySection
+
+                Divider()
+
+                Picker("Claude context compaction before Auto-wake", selection: Binding(
+                    get: { globalSettings.claudeWakeCompactionThresholdPercent() },
+                    set: { globalSettings.setClaudeWakeCompactionThresholdPercent($0) }
+                )) {
+                    Text("Off").tag(0)
+                    ForEach(Array(70 ... 90), id: \.self) { percent in
+                        Text("\(percent)%").tag(percent)
+                    }
+                }
+                Text("Claude Code only. A measured high context load can trigger one native compaction before an automatic wake. RepoPrompt may start sooner to leave space for the wake and its reply.")
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
+                    .foregroundStyle(.secondary)
+
+                SettingToggle(
+                    title: "Command Center (experimental)",
+                    description: "Enable the cross-workspace session browser for tip experimentation. Off by default; disabling it stops its observations without closing windows or stopping agents.",
+                    isOn: Binding(
+                        get: { globalSettings.experimentalCommandCenter() },
+                        set: { globalSettings.setExperimentalCommandCenter($0) }
+                    )
+                )
             }
             .padding(fontPreset.scaledClamped(20, max: 28))
             .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -124,9 +191,17 @@ struct AgentModeGeneralSettingsView: View {
                 tab: .agentModels
             )
 
+            subAgentSupervisionCard
+
             providersLinkRow
 
+            usageLimitsCard
+
             providerCleanupActionCard
+
+            ProviderEnvironmentFilteringSettingsView(settings: globalSettings)
+
+            codexHookApprovalStrictModeCard
 
             handoffInstructionsCard
 
@@ -143,6 +218,52 @@ struct AgentModeGeneralSettingsView: View {
 
             agentChatsCard
         }
+    }
+
+    // MARK: - Usage limits (presentation only)
+
+    /// Master presentation switch. Enabling it shows usage only for sources that are already
+    /// enabled or connected per provider (CLI Providers); it never enables a source or reads
+    /// credentials by itself.
+    private var usageLimitsCard: some View {
+        HStack(alignment: .top, spacing: fontPreset.scaledClamped(12, max: 18)) {
+            Image(systemName: "gauge.with.dots.needle.33percent")
+                .font(fontPreset.swiftUIFont(sizeAtNormal: 17))
+                .frame(width: fontPreset.scaledClamped(22, max: 30), alignment: .center)
+                .foregroundColor(.accentColor)
+
+            VStack(alignment: .leading, spacing: fontPreset.scaledClamped(6, max: 10)) {
+                Text("Usage Limits")
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 13, weight: .semibold))
+
+                Toggle("Show usage limits when available", isOn: usageLimitsDisplayBinding)
+                    .toggleStyle(.switch)
+
+                Text("Shows provider plan usage in Settings and a compact indicator in Agent Mode. Read-only; never changes which model runs. Turn on each source in CLI Providers.")
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if let onNavigate {
+                    Button("Usage sources in CLI Providers…") { onNavigate(.cliProviders) }
+                        .buttonStyle(.link)
+                        .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
+                }
+            }
+
+            Spacer(minLength: fontPreset.scaledClamped(10, max: 14))
+        }
+        .padding(.vertical, fontPreset.scaledClamped(6, max: 10))
+    }
+
+    private var usageLimitsDisplayBinding: Binding<Bool> {
+        Binding(
+            get: { globalSettings.usageLimitsDisplayEnabled() },
+            set: { enabled in
+                globalSettings.setUsageLimitsDisplayEnabled(enabled)
+                UsageLimitsDisplayRuntimeBridge.applyEnabled(enabled)
+            }
+        )
     }
 
     // MARK: - Agent Chats
@@ -173,6 +294,57 @@ struct AgentModeGeneralSettingsView: View {
     }
 
     // MARK: - Provider cleanup
+
+    private var subAgentSupervisionCard: some View {
+        HStack(alignment: .top, spacing: fontPreset.scaledClamped(12, max: 18)) {
+            Image(systemName: "clock.arrow.circlepath")
+                .font(fontPreset.swiftUIFont(sizeAtNormal: 17))
+                .frame(width: fontPreset.scaledClamped(22, max: 30), alignment: .center)
+                .foregroundColor(.accentColor)
+
+            VStack(alignment: .leading, spacing: fontPreset.scaledClamped(6, max: 10)) {
+                Text("Sub-Agent Supervision")
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 13, weight: .semibold))
+
+                Picker("Default subagent wait", selection: subagentDefaultWaitBinding) {
+                    ForEach(MCPTimeoutPolicy.supportedSubagentDefaultWaitSeconds, id: \.self) { seconds in
+                        Text(subagentDefaultWaitMenuLabel(for: seconds)).tag(seconds)
+                    }
+                }
+                .pickerStyle(.menu)
+                .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
+                .accessibilityLabel("Default subagent wait")
+
+                Text("Shorter waits allow more frequent progress checks. Longer waits reduce routine model calls. Completion, questions, and your steering can end a wait early.")
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Text("Agents can choose shorter or longer waits for individual tasks.")
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: fontPreset.scaledClamped(10, max: 14))
+        }
+        .padding(.vertical, fontPreset.scaledClamped(6, max: 10))
+    }
+
+    private func subagentDefaultWaitMenuLabel(for seconds: Int) -> String {
+        let minutes = seconds / 60
+        if seconds == Int(MCPTimeoutPolicy.agentLifecycleDefaultWaitSeconds) {
+            return "\(minutes) min (default)"
+        }
+        return "\(minutes) min"
+    }
+
+    private var subagentDefaultWaitBinding: Binding<Int> {
+        Binding(
+            get: { globalSettings.subagentDefaultWaitSeconds() },
+            set: { globalSettings.setSubagentDefaultWaitSeconds($0) }
+        )
+    }
 
     private var providerCleanupActionCard: some View {
         VStack(alignment: .leading, spacing: fontPreset.scaledClamped(8, max: 12)) {
@@ -205,6 +377,66 @@ struct AgentModeGeneralSettingsView: View {
         Binding(
             get: { globalSettings.providerConversationCleanupAction() },
             set: { globalSettings.setProviderConversationCleanupAction($0) }
+        )
+    }
+
+    // MARK: - Codex hook approval
+
+    private var codexHookApprovalStrictModeCard: some View {
+        HStack(alignment: .top, spacing: fontPreset.scaledClamped(12, max: 18)) {
+            Image(systemName: "checkmark.shield")
+                .font(fontPreset.swiftUIFont(sizeAtNormal: 17))
+                .frame(width: fontPreset.scaledClamped(22, max: 30), alignment: .center)
+                .foregroundColor(.accentColor)
+            VStack(alignment: .leading, spacing: fontPreset.scaledClamped(6, max: 10)) {
+                Toggle("Require Codex project-hook approval", isOn: codexHookApprovalStrictModeBinding)
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 13, weight: .semibold))
+                if workspaceID != nil {
+                    Picker("In this workspace:", selection: codexHookApprovalWorkspaceSettingBinding) {
+                        ForEach(CodexHookApprovalWorkspaceSetting.allCases, id: \.self) { setting in
+                            Text(setting.label(
+                                globalStrictModeEnabled: globalSettings.globalCodexHookApprovalStrictModeEnabled()
+                            ))
+                            .tag(setting)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
+                }
+                Text("When enabled, Continue Without Hooks is unavailable. Codex first turns remain blocked until the displayed project hooks are approved or become trusted externally.")
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: fontPreset.scaledClamped(10, max: 14))
+        }
+        .padding(.vertical, fontPreset.scaledClamped(6, max: 10))
+    }
+
+    private var codexHookApprovalStrictModeBinding: Binding<Bool> {
+        Binding(
+            get: { globalSettings.globalCodexHookApprovalStrictModeEnabled() },
+            set: { globalSettings.setGlobalCodexHookApprovalStrictModeEnabled($0) }
+        )
+    }
+
+    private var codexHookApprovalWorkspaceSettingBinding: Binding<CodexHookApprovalWorkspaceSetting> {
+        Binding(
+            get: {
+                guard let workspaceID else { return .appDefault }
+                return CodexHookApprovalWorkspaceSetting(
+                    workspaceOverride: globalSettings.codexHookApprovalStrictModeWorkspaceOverride(
+                        workspaceID: workspaceID
+                    )
+                )
+            },
+            set: { setting in
+                guard let workspaceID else { return }
+                globalSettings.setCodexHookApprovalStrictModeOverride(
+                    setting.workspaceOverride,
+                    for: workspaceID
+                )
+            }
         )
     }
 
@@ -388,9 +620,7 @@ struct AgentModeGeneralSettingsView: View {
     /// lights — one per CLI provider binding — so users can tell at a glance
     /// which providers are connected without opening the CLI Providers tab.
     ///
-    /// The lights are driven by `APISettingsViewModel.is*Connected`, the same
-    /// @Published booleans the full CLI Providers page uses. No async work, no
-    /// network — just UserDefaults-backed connection flags already in memory.
+    /// The lights use the same connection state as the full CLI Providers page.
     private var providersLinkRow: some View {
         Button {
             onNavigate?(.cliProviders)
@@ -428,6 +658,9 @@ struct AgentModeGeneralSettingsView: View {
         let connected = providers.filter(isProviderConnected).count
         let total = providers.count
         if connected == 0 {
+            if apiSettingsVM.antigravitySetupStatus == .installed {
+                return "Google Antigravity is installed. Open CLI Providers to check sign-in."
+            }
             return "Connect a CLI agent (Claude Code, Codex, OpenCode, Cursor) to run anything in Agent Mode."
         }
         return "\(connected) of \(total) CLI providers connected. Manage auth, installs, and models in CLI Providers."
@@ -450,6 +683,17 @@ struct AgentModeGeneralSettingsView: View {
     @ViewBuilder
     private func providerStatusChip(for provider: AgentProviderBindingID) -> some View {
         let connected = isProviderConnected(provider)
+        let installed = provider == .antigravity && apiSettingsVM.antigravitySetupStatus == .installed
+        let status = if provider == .antigravity {
+            apiSettingsVM.antigravitySetupStatus.rawValue.lowercased()
+        } else {
+            connected ? "connected" : "not connected"
+        }
+        let detail = if installed {
+            "Google Antigravity is installed. Open CLI Providers to check sign-in."
+        } else {
+            "\(provider.displayName) is \(status). Open CLI Providers to manage it."
+        }
         HStack(spacing: fontPreset.scaledClamped(5, max: 8)) {
             Circle()
                 .fill(connected ? Color.green : Color.secondary.opacity(0.4))
@@ -464,13 +708,9 @@ struct AgentModeGeneralSettingsView: View {
             Capsule()
                 .fill(connected ? Color.green.opacity(0.12) : Color.secondary.opacity(0.08))
         )
-        .hoverTooltip(
-            connected
-                ? "\(provider.displayName) is connected. Open CLI Providers to review auth, installs, or models."
-                : "\(provider.displayName) is not connected. Open CLI Providers to configure it."
-        )
+        .hoverTooltip(detail)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text("\(provider.displayName): \(connected ? "connected" : "not connected")"))
+        .accessibilityLabel(Text("\(provider.displayName): \(status)"))
     }
 
     private func isProviderConnected(_ provider: AgentProviderBindingID) -> Bool {
@@ -478,8 +718,11 @@ struct AgentModeGeneralSettingsView: View {
         case .claude: apiSettingsVM.isClaudeCodeConnected
         case .codex: apiSettingsVM.isCodexConnected
         case .openCode: apiSettingsVM.isOpenCodeConnected
+        case .antigravity: apiSettingsVM.antigravitySetupStatus == .connected
         case .cursor: apiSettingsVM.isCursorConnected
         case .grokBuild: apiSettingsVM.isGrokBuildConnected
+        // Devin owns its own auth, so the installed CLI is the connection.
+        case .devin: apiSettingsVM.isDevinRuntimeInstalled
         }
     }
 

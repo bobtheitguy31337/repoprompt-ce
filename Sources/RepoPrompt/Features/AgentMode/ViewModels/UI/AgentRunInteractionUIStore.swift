@@ -1,4 +1,7 @@
 import Foundation
+import RepoPromptAIContracts
+import RepoPromptDomainRuntime
+import RepoPromptInstrumentation
 
 struct AgentRunInteractionUISnapshot: Equatable {
     var currentTabID: UUID?
@@ -9,6 +12,7 @@ struct AgentRunInteractionUISnapshot: Equatable {
     var pendingAskUser: AgentAskUserPendingState?
     var pendingUserInputRequest: AgentRequestUserInputRequest?
     var pendingApproval: AgentApprovalRequest?
+    var pendingCodexHookReview: AgentCodexHookReviewRequest? = .none
     var pendingPermissionsRequest: AgentPermissionsRequest?
     var pendingMCPElicitationRequest: AgentMCPElicitationRequest?
     var pendingApplyEditsReview: PendingApplyEditsReview?
@@ -31,6 +35,35 @@ struct AgentRunInteractionUISnapshot: Equatable {
         runState == .running
     }
 
+    /// The visible card, when it is a question. Only questions take focus: an approval's action
+    /// is bound to Return, so focusing it could approve by accident.
+    var pendingQuestionFocusKey: String? {
+        pendingInteractionFocusKeys.first.flatMap { Self.isQuestionFocusKey($0) ? $0 : nil }
+    }
+
+    static func isQuestionFocusKey(_ key: String) -> Bool {
+        key.hasPrefix("input:") || key.hasPrefix("askUser:")
+    }
+
+    /// Every pending question or approval, most urgent first, following the card order in
+    /// `messageRowsContent`. A merge conflict is excluded: it can stay open for a long time, and
+    /// the composer is how the user asks the agent to help resolve it.
+    var pendingInteractionFocusKeys: [String] {
+        [
+            pendingCodexHookReview.map { "hook:\($0.id)" },
+            pendingApplyEditsReview.map { "applyEdits:\($0.id)" },
+            pendingWorktreeMergeReview.map { "merge:\($0.id)" },
+            pendingApproval.map { "approval:\($0.id)" },
+            pendingPermissionsRequest.map { "permissions:\($0.id)" },
+            pendingMCPElicitationRequest.map { "elicitation:\($0.id)" },
+            // Legacy MCP tool approvals are approvals shown as question cards.
+            pendingUserInputRequest.map { request in
+                request.questions.contains(where: \.isLegacyMCPToolApproval) ? "approvalInput:\(request.id)" : "input:\(request.id)"
+            },
+            pendingAskUser.map { "askUser:\($0.id)" }
+        ].compactMap(\.self)
+    }
+
     var isWaitingForInstruction: Bool {
         runState == .waitingForUser
     }
@@ -45,7 +78,7 @@ struct AgentRunInteractionUISnapshot: Equatable {
             expectedRunID: activeRunID,
             expectedActiveAgentSessionID: activeAgentSessionID,
             expectedRunAttemptID: activeRunAttemptID,
-            expectedPendingUserInputRequestID: pendingUserInputRequest.requestID
+            expectedPendingUserInputReceipt: pendingUserInputRequest.receipt
         )
     }
 
@@ -58,6 +91,7 @@ struct AgentRunInteractionUISnapshot: Equatable {
         pendingAskUser: nil,
         pendingUserInputRequest: nil,
         pendingApproval: nil,
+        pendingCodexHookReview: nil,
         pendingPermissionsRequest: nil,
         pendingMCPElicitationRequest: nil,
         pendingApplyEditsReview: nil,
@@ -74,34 +108,90 @@ struct AgentRunInteractionUISnapshot: Equatable {
     )
 }
 
+/// What should happen to focus when a session's pending questions and approvals change.
+enum AgentPendingInteractionFocusHandoff: Equatable {
+    case none
+    case returnToComposer
+    case focusNextCard
+
+    /// Focus moves on when the visible card was answered, or when an approval replaced a question
+    /// that may have held focus. Focus goes to the next card only if it is a question, so that
+    /// Return can never reach an approval because focus was abandoned.
+    static func evaluate(previousKeys: [String], keys: [String]) -> Self {
+        typealias Snapshot = AgentRunInteractionUISnapshot
+        guard let previousTop = previousKeys.first, keys.first != previousTop,
+              !keys.contains(previousTop) || Snapshot.isQuestionFocusKey(previousTop) else { return .none }
+        if let top = keys.first, Snapshot.isQuestionFocusKey(top) { return .focusNextCard }
+        return .returnToComposer
+    }
+}
+
 @MainActor
 final class AgentRunInteractionUIStore: ObservableObject {
+    var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
     @Published private(set) var snapshot: AgentRunInteractionUISnapshot = .empty
+
+    /// One-shot request for a tab's pending question to take focus. A card that merely appears
+    /// does not take focus, so it cannot interrupt typing.
+    struct PendingCardFocusRequest: Equatable {
+        let id = UUID()
+        let tabID: UUID
+        /// Rechecked at delivery, because the user may have moved on since the request.
+        let mayDeliver: @MainActor () -> Bool
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.id == rhs.id
+        }
+    }
+
+    @Published private(set) var pendingCardFocusRequest: PendingCardFocusRequest?
+    /// Changes when a request is issued or withdrawn, which fences any delivery in flight.
+    private(set) var pendingCardFocusGeneration = 0
+
+    func requestPendingCardFocus(tabID: UUID, mayDeliver: @escaping @MainActor () -> Bool = { true }) {
+        pendingCardFocusGeneration += 1
+        pendingCardFocusRequest = .init(tabID: tabID, mayDeliver: mayDeliver)
+    }
+
+    func clearPendingCardFocus() {
+        pendingCardFocusGeneration += 1
+        if pendingCardFocusRequest != nil { pendingCardFocusRequest = nil }
+    }
+
+    /// Returns a request targeting `tabID` once, so only one card takes focus.
+    func takePendingCardFocus(tabID: UUID?) -> PendingCardFocusRequest? {
+        guard let tabID, let request = pendingCardFocusRequest, request.tabID == tabID else { return nil }
+        pendingCardFocusRequest = nil
+        return request
+    }
 
     func update(_ snapshot: AgentRunInteractionUISnapshot) {
         guard self.snapshot != snapshot else {
             #if DEBUG
-                AgentModePerfDiagnostics.recordStoreUpdate("runInteraction", published: false)
+                perfRecorder.recordStoreUpdate("runInteraction", published: false)
             #endif
             return
         }
         #if DEBUG
-            AgentModePerfDiagnostics.recordStoreUpdate(
+            perfRecorder.recordStoreUpdate(
                 "runInteraction",
                 published: true,
                 details: [
-                    "tabID": AgentModePerfDiagnostics.shortID(snapshot.currentTabID),
+                    "tabID": perfRecorder.shortID(snapshot.currentTabID),
                     "runState": String(describing: snapshot.runState),
                     "hasPendingAskUser": String(snapshot.pendingAskUser != nil),
                     "askUserTimeoutStartedAt": snapshot.pendingAskUser?.timeoutStartedAt?.description ?? "nil",
                     "hasPendingInput": String(snapshot.pendingUserInputRequest != nil),
                     "hasPendingApproval": String(snapshot.pendingApproval != nil),
+                    "hasPendingCodexHookReview": String(snapshot.pendingCodexHookReview != nil),
+                    "codexHookReviewPhase": snapshot.pendingCodexHookReview?.phase.rawValue ?? "nil",
+                    "codexHookReviewID": perfRecorder.shortID(snapshot.pendingCodexHookReview?.id),
                     "hasPendingPermissions": String(snapshot.pendingPermissionsRequest != nil),
                     "hasPendingMCPElicitation": String(snapshot.pendingMCPElicitationRequest != nil),
                     "hasApplyReview": String(snapshot.pendingApplyEditsReview != nil),
                     "hasWorktreeMergeReview": String(snapshot.pendingWorktreeMergeReview != nil),
                     "hasWorktreeMergeConflict": String(snapshot.activeWorktreeMergeConflict != nil),
-                    "activeRunID": AgentModePerfDiagnostics.shortID(snapshot.activeRunID)
+                    "activeRunID": perfRecorder.shortID(snapshot.activeRunID)
                 ]
             )
         #endif

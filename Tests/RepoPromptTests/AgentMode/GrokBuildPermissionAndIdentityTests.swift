@@ -1,4 +1,8 @@
 import Foundation
+import RepoPromptACPProviders
+import RepoPromptAIContracts
+import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 @_spi(TestSupport) @testable import RepoPromptApp
 import XCTest
 
@@ -26,11 +30,87 @@ final class GrokBuildPermissionAndIdentityTests: XCTestCase {
 
     // MARK: - MCP client identity
 
+    func testMCPServerConfigurationKeepsAppDefaultAndExplicitCommand() throws {
+        let defaulted = RepoPromptMCPServerConfiguration(name: "custom", args: ["arg"])
+        XCTAssertEqual(defaulted.command, CLISymlinkManagerUserSpace.stableCLIPath)
+        XCTAssertEqual(defaulted.name, "custom")
+        XCTAssertEqual(defaulted.args, ["arg"])
+        XCTAssertEqual(RepoPromptMCPServerConfiguration.repoPrompt.args, ["--backend", "app"])
+
+        let explicit = RepoPromptMCPServerConfiguration(command: "/usr/bin/true", env: [.init(name: "FIRST", value: "1"), .init(name: "SECOND", value: "2")])
+        XCTAssertNoThrow(try explicit.validateACPLaunchCommand())
+        let entries = try XCTUnwrap(explicit.acpJSONObject["env"] as? [[String: String]])
+        XCTAssertEqual(entries, [["name": "FIRST", "value": "1"], ["name": "SECOND", "value": "2"]])
+        XCTAssertThrowsError(try RepoPromptMCPServerConfiguration(command: "").validateACPLaunchCommand()) { error in
+            XCTAssertEqual(error as? RepoPromptMCPServerConfiguration.ACPCommandValidationError, .emptyCommand(serverName: "RepoPromptCE"))
+        }
+    }
+
     func testGrokShellFamilyMatchesLiveObservedClientName() {
         // Frozen fixture: captured from grok 1.0.3 connecting to an ACP-injected MCP server
         // named "RepoPromptCE" on 2026-08-13.
         XCTAssertEqual(MCPClientIdentity.canonicalFamilyID("grok-shell-RepoPromptCE"), "grok-shell")
         XCTAssertTrue(MCPClientIdentity.matches("grok-shell-RepoPromptCE", AgentProviderKind.grokBuild.mcpClientNameHint))
+    }
+
+    func testRuntimeClientHintAndToolTitlesUseIsolatedServerName() {
+        XCTAssertEqual(AgentProviderKind.grokBuild.mcpClientNameHint, "grok-shell-RepoPromptCEGrokRuntime")
+        XCTAssertEqual(RepoPromptMCPServerConfiguration.repoPrompt.name, "RepoPromptCE", "Other providers keep the shared name")
+        for tool in ["read_file", "ask_user"] {
+            let qualified = "RepoPromptCEGrokRuntime__\(tool)"
+            XCTAssertEqual(MCPIntegrationHelper.canonicalRepoPromptToolName(qualified), tool)
+            XCTAssertEqual(
+                ACPRuntimeEventParsing.normalizedToolName(from: ["title": qualified]),
+                "mcp__RepoPromptCE__\(tool)"
+            )
+            XCTAssertEqual(
+                MCPIntegrationHelper.repoPromptPermissionAutoApprovalMatch(requestToolName: qualified, requestPayload: [:])?.normalizedToolName,
+                tool
+            )
+            XCTAssertFalse(MCPIntegrationHelper.isRepoPromptToolNameWithServerPrefix("RepoPromptCEGrokRuntimeOther__\(tool)"))
+        }
+    }
+
+    func testPublicCatalogToolsHaveCanonicalRecognition() {
+        var prefixes: [(value: String, explicit: Bool)] = [
+            ("", false),
+            ("functions.functions.", false)
+        ]
+        for server in [
+            RepoPromptMCPServerConfiguration.defaultServerName,
+            RepoPromptMCPServerConfiguration.grokBuildRuntimeServerName
+        ] {
+            prefixes += [
+                ("mcp__\(server)__", true),
+                ("mcp_\(server)__", true),
+                ("\(server)__", true),
+                ("\(server)_", true),
+                ("functions.functions.mcp__\(server)__", true)
+            ]
+        }
+
+        // The public catalog is the oracle: new tools must not silently lose their identity.
+        for tool in MCPDomainToolCatalog.orderedToolNames + ["ask_user_question"] {
+            let canonical = tool == "ask_user_question" ? "ask_user" : tool
+            for prefix in prefixes {
+                let name = prefix.value + tool
+                XCTAssertEqual(MCPIntegrationHelper.canonicalRepoPromptToolName(name), canonical, name)
+                XCTAssertEqual(MCPIntegrationHelper.isRepoPromptToolNameWithServerPrefix(name), prefix.explicit, name)
+            }
+        }
+
+        for name in [
+            "agent_self",
+            "mcp__RepoPromptCE__agent_self",
+            "functions.functions.RepoPromptCEGrokRuntime__agent_self",
+            "not_a_public_tool",
+            "RepoPromptCE__not_a_public_tool",
+            "mcp__OtherServer__manage_worktree",
+            "RepoPromptCEGrokRuntimeOther__self_compact"
+        ] {
+            XCTAssertNil(MCPIntegrationHelper.canonicalRepoPromptToolName(name), name)
+            XCTAssertFalse(MCPIntegrationHelper.isRepoPromptToolNameWithServerPrefix(name), name)
+        }
     }
 
     func testGrokShellFamilyRequiresSeparatorBoundary() {

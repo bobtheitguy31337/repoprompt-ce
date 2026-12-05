@@ -1,7 +1,11 @@
+import RepoPromptVCS
+import RepoPromptWorkspaceContext
+
 // MARK: - DEBUG Worktree Startup Benchmark Diagnostics
 
 import Foundation
 import MCP
+import RepoPromptInstrumentation
 
 #if DEBUG
     extension ServerNetworkManager {
@@ -191,13 +195,15 @@ import MCP
                                 providerRunActive: false,
                                 errorCategory: "abort_requested"
                             )
-                            await resolved.agentModeVM.mcpDiscardSessionTarget(target)
-                            try diagnostics.recordRecoverableStartPhase(
-                                correlationID: correlationID,
-                                phase: .discardCompleted,
-                                providerRunActive: false
-                            )
-                            discardCompleted = true
+                            let discardResult = await resolved.agentModeVM.mcpDiscardSessionTarget(target)
+                            if discardResult == .complete {
+                                try diagnostics.recordRecoverableStartPhase(
+                                    correlationID: correlationID,
+                                    phase: .discardCompleted,
+                                    providerRunActive: false
+                                )
+                                discardCompleted = true
+                            }
                         case .existingSession, .existingTab:
                             throw DebugWorktreeStartupBenchmarkError.invalidRecovery
                         }
@@ -285,12 +291,17 @@ import MCP
                     let snapshot = await resolved.store.debugCodemapGraphIndexAdmissionSnapshot(
                         rootID: targetRootID
                     )
+                    let sourceMode = await resolved.store.debugCodemapRootSourceMode(
+                        rootID: targetRootID
+                    )
                     return debugDiagnosticsResult([
                         "ok": true,
                         "op": op,
                         "action": action,
                         "target_root_id": targetRootID.uuidString,
                         "engine_present": enginePresent,
+                        "source_kind": sourceMode?.sourceKind.rawValue ?? NSNull(),
+                        "manifest_mode": sourceMode?.manifestMode.rawValue ?? NSNull(),
                         "codemap_graph_index": snapshot.map { debugCodemapGraphIndexPayload($0) } ?? [
                             "hold_count": 0,
                             "queued_graph_index_batch_count": 0,
@@ -455,9 +466,9 @@ import MCP
             guard let boundWindowID = await selectedWindow(for: connectionID),
                   let window = WindowStatesManager.shared.allWindows.first(where: { $0.windowID == boundWindowID }),
                   let workspace = window.workspaceManager.activeWorkspace,
-                  let bindingWindowID = window.mcpServer.connectionBindingSnapshot(forConnection: connectionID).windowID,
-                  let boundContextID = window.mcpServer.connectionBindingSnapshot(forConnection: connectionID).tabID,
-                  let boundWorkspaceID = window.mcpServer.connectionBindingSnapshot(forConnection: connectionID).workspaceID,
+                  let bindingWindowID = window.mcpServer.connectionBindingSnapshot(route: window.mcpServer.routeResources, forConnection: connectionID).windowID,
+                  let boundContextID = window.mcpServer.connectionBindingSnapshot(route: window.mcpServer.routeResources, forConnection: connectionID).tabID,
+                  let boundWorkspaceID = window.mcpServer.connectionBindingSnapshot(route: window.mcpServer.routeResources, forConnection: connectionID).workspaceID,
                   bindingWindowID == boundWindowID,
                   boundWorkspaceID == workspace.id,
                   workspace.isSystemWorkspace == false,

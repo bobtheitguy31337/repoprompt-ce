@@ -1,9 +1,33 @@
 import Foundation
+import OSLog
+import RepoPromptAgentProviderContracts
+import RepoPromptAIContracts
+import RepoPromptCodexProvider
+import RepoPromptDomainRuntime
+import RepoPromptInstrumentation
+import RepoPromptProcess
 
 final class CodexCLIProvider: AIProvider {
     private struct StreamAttemptFailure: Error {
         let underlying: Error
         let emittedOutput: Bool
+    }
+
+    /// Codex's app server only accepts image file paths, so request-scoped images are staged.
+    private static func stageImages(_ planned: [PlannedAttachment]) async throws -> OracleTransientImageStaging? {
+        do {
+            return try await OracleTransientImageStaging.stage(planned, route: .codexAppServer)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw AIProviderError.invalidConfiguration(
+                detail: "Codex could not securely stage Oracle image input in temporary storage."
+            )
+        }
+    }
+
+    private static func attachments(for staging: OracleTransientImageStaging?) -> [AgentFileAttachment] {
+        staging?.files.map { AgentFileAttachment(source: .localFile(path: $0.path), title: $0.title) } ?? []
     }
 
     private struct ReconciledTerminalTurn: Equatable {
@@ -79,7 +103,58 @@ final class CodexCLIProvider: AIProvider {
         let task: Task<Void, Never>
     }
 
+    /// Owns the transport and the fresh thread for a single provider attempt.
+    actor RequestAppServer {
+        private static let logger = Logger(subsystem: "com.repoprompt.agents", category: "CodexCLIProvider")
+
+        let client: CodexAppServerClient
+        private var temporaryConversationID: String?
+        private var threadRetirement: Task<Void, Never>?
+
+        init(client: CodexAppServerClient) {
+            self.client = client
+        }
+
+        /// Bind before submitting the first turn, which is what persists the rollout.
+        /// A stop that wins this race closes a still-unmaterialized thread.
+        func associateTemporaryConversation(_ id: String) throws {
+            guard threadRetirement == nil else { throw CancellationError() }
+            guard temporaryConversationID == nil else {
+                throw AIProviderError.invalidResponse(detail: "The one-shot Codex request already owns a conversation.")
+            }
+            temporaryConversationID = id
+        }
+
+        func stop() async {
+            if threadRetirement == nil {
+                let conversationID = temporaryConversationID
+                let client = client
+                // Cancellation of a consumer must not prevent the owned server from
+                // settling its temporary thread before the request closes the transport.
+                threadRetirement = Task {
+                    guard let conversationID else { return }
+                    let handle = ProviderConversationCleanupHandle(
+                        provider: String(describing: AIProviderType.codex),
+                        conversationID: conversationID
+                    )
+                    let cleanup = CodexConversationCleanupService(
+                        requestExecutor: { method, params, timeout in
+                            try await client.request(method: method, params: params, timeout: timeout)
+                        },
+                        timeout: 3
+                    )
+                    let outcome = await cleanup.cleanup(handle, action: .delete)
+                    if case .succeeded = outcome { return }
+                    Self.logger.warning("Codex temporary conversation cleanup failed: \(outcome.message ?? "Unknown error", privacy: .private)")
+                }
+            }
+            await threadRetirement?.value
+            await client.stop()
+        }
+    }
+
     private let workingDirectory: String?
+    private let launchSnapshot: CodexRuntimeAuthority.LaunchSnapshot
     private let enableDebugLogging: Bool
     private let defaultRequestTimeout: TimeInterval
     private let testRequestTimeout: TimeInterval
@@ -88,6 +163,7 @@ final class CodexCLIProvider: AIProvider {
     private let appServerReadyHook: (() async throws -> Void)?
     private let sessionControllerFactory: ((Set<String>, TimeInterval) -> CodexSessionControlling)?
     private let authRecovery: any CodexManagedAuthRecovering
+    private let perfRecorder: any AgentModePerfRecording
     private let initialBackoff: TimeInterval = 1.0
     private let maxBackoff: TimeInterval = 8.0
     private let reminderBlock = """
@@ -97,10 +173,11 @@ final class CodexCLIProvider: AIProvider {
     private let activeStreamTasksLock = NSLock()
     private var activeStreamTasks: [UUID: Task<Void, Never>] = [:]
     private let activeRequestClientsLock = NSLock()
-    private var activeRequestClients: [UUID: CodexAppServerClient] = [:]
+    private var activeRequestClients: [UUID: RequestAppServer] = [:]
 
     init(
         workingDirectory: String? = nil,
+        launchSnapshot: CodexRuntimeAuthority.LaunchSnapshot = CodexRuntimeAuthority.currentLaunchSnapshot(),
         enableDebugLogging: Bool = false,
         defaultRequestTimeout: TimeInterval? = nil,
         testRequestTimeout: TimeInterval? = nil,
@@ -109,9 +186,11 @@ final class CodexCLIProvider: AIProvider {
         logCollector: CLIProcessLogCollector? = nil,
         appServerReadyHook: (() async throws -> Void)? = nil,
         authRecovery: any CodexManagedAuthRecovering = CodexManagedAuthRecoveryService.shared,
+        perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder(),
         sessionControllerFactory: ((Set<String>, TimeInterval) -> CodexSessionControlling)? = nil
     ) {
         self.workingDirectory = workingDirectory
+        self.launchSnapshot = launchSnapshot
         self.enableDebugLogging = enableDebugLogging
         self.defaultRequestTimeout = defaultRequestTimeout ?? (45 * 60)
         self.testRequestTimeout = testRequestTimeout ?? 30
@@ -122,19 +201,22 @@ final class CodexCLIProvider: AIProvider {
         self.maxRetries = maxRetries ?? 2
         self.appServerReadyHook = appServerReadyHook
         self.authRecovery = authRecovery
+        self.perfRecorder = perfRecorder
         self.sessionControllerFactory = sessionControllerFactory
         _ = logCollector
 
         // Ensure RepoPrompt MCP server entry exists before building overrides.
-        _ = MCPIntegrationHelper.ensureCodexServerForDiscovery()
+        _ = MCPIntegrationHelper.ensureCodexServerForDiscovery(launchSnapshot: launchSnapshot)
     }
 
     func streamMessage(_ aiMessage: AIMessage, model: AIModel, maxTokens _: Int? = nil) async throws -> AsyncThrowingStream<AIStreamResult, Error> {
         let baseInstructions = buildBaseInstructions(from: aiMessage)
-        let prompt = buildPrompt(from: aiMessage)
+        let planned = try AttachmentEncoding.plan(aiMessage.attachments, route: .codexAppServer)
+        let prompt = promptAppendingAttachmentTitles(buildPrompt(from: aiMessage, planned: planned), planned: planned)
         let requestedModelIdentifier = modelIdentifier(for: model)
         let fallbackReasoningEffort = model.defaultReasoningEffort
         let serviceTier = model.codexServiceTier
+        let contextWindowSelection = CodexContextWindowPreferences.selection()
 
         return AsyncThrowingStream { continuation in
             let streamID = UUID()
@@ -149,13 +231,17 @@ final class CodexCLIProvider: AIProvider {
                 }
 
                 do {
+                    let imageStaging = try await Self.stageImages(planned)
+                    defer { imageStaging?.cleanup() }
                     try await streamViaAppServer(
                         baseInstructions: baseInstructions,
                         prompt: prompt,
+                        attachments: Self.attachments(for: imageStaging),
                         requestedModelIdentifier: requestedModelIdentifier,
                         fallbackReasoningEffort: fallbackReasoningEffort,
                         serviceTier: serviceTier,
                         requestID: streamID,
+                        contextWindowSelection: contextWindowSelection,
                         continuation: continuation
                     )
                     continuation.finish()
@@ -253,18 +339,20 @@ final class CodexCLIProvider: AIProvider {
         var currentExcludeServers = excludeServers
         var didRetryBrokenServer = false
         var didRetryManagedAuthRecovery = false
+        let contextWindowSelection = CodexContextWindowPreferences.selection()
 
         while true {
             do {
-                let text = try await withActiveRequestAppServerClient(id: requestID) { appServerClient in
+                let text = try await withActiveRequestAppServer(id: requestID) { requestServer in
                     try await runTurnCollectingText(
                         baseInstructions: baseInstructions,
                         prompt: prompt,
                         requestedModelIdentifier: nil,
                         fallbackReasoningEffort: nil,
                         excludeServers: currentExcludeServers,
-                        appServerClient: appServerClient,
-                        requestTimeout: appliedTimeout
+                        requestServer: requestServer,
+                        requestTimeout: appliedTimeout,
+                        contextWindowSelection: contextWindowSelection
                     )
                 }
                 return text.lowercased().contains("ok")
@@ -277,7 +365,7 @@ final class CodexCLIProvider: AIProvider {
                     switch await authRecovery.refreshManagedAccount() {
                     case .recovered:
                         continue
-                    case let .requiresUserLogin(message):
+                    case let .requiresUserLogin(message), let .temporarilyUnavailable(message):
                         throw AIProviderError.invalidConfiguration(detail: message)
                     case let .executableUnavailable(message):
                         throw AIProviderError.invalidConfiguration(detail: message)
@@ -304,10 +392,12 @@ final class CodexCLIProvider: AIProvider {
     private func streamViaAppServer(
         baseInstructions: String,
         prompt: String,
+        attachments: [AgentFileAttachment],
         requestedModelIdentifier: String?,
         fallbackReasoningEffort: String?,
         serviceTier: String?,
         requestID: UUID,
+        contextWindowSelection: CodexContextWindowPreferences.Selection,
         continuation: AsyncThrowingStream<AIStreamResult, Error>.Continuation
     ) async throws {
         var attempt = 0
@@ -324,16 +414,18 @@ final class CodexCLIProvider: AIProvider {
             let brokenServers = await CodexBrokenServersCache.shared.getAll()
 
             do {
-                try await withActiveRequestAppServerClient(id: requestID) { appServerClient in
+                try await withActiveRequestAppServer(id: requestID) { requestServer in
                     try await runSingleStreamAttempt(
                         baseInstructions: baseInstructions,
                         prompt: prompt,
+                        attachments: attachments,
                         requestedModelIdentifier: activeModelIdentifier,
                         fallbackReasoningEffort: fallbackReasoningEffort,
                         serviceTier: serviceTier,
                         excludeServers: brokenServers,
-                        appServerClient: appServerClient,
+                        requestServer: requestServer,
                         requestTimeout: defaultRequestTimeout,
+                        contextWindowSelection: contextWindowSelection,
                         continuation: continuation
                     )
                 }
@@ -357,7 +449,7 @@ final class CodexCLIProvider: AIProvider {
                         switch await authRecovery.refreshManagedAccount() {
                         case .recovered:
                             continue
-                        case let .requiresUserLogin(message):
+                        case let .requiresUserLogin(message), let .temporarilyUnavailable(message):
                             throw AIProviderError.invalidConfiguration(detail: message)
                         case let .executableUnavailable(message):
                             throw AIProviderError.invalidConfiguration(detail: message)
@@ -407,7 +499,7 @@ final class CodexCLIProvider: AIProvider {
                     switch await authRecovery.refreshManagedAccount() {
                     case .recovered:
                         continue
-                    case let .requiresUserLogin(message):
+                    case let .requiresUserLogin(message), let .temporarilyUnavailable(message):
                         throw AIProviderError.invalidConfiguration(detail: message)
                     case let .executableUnavailable(message):
                         throw AIProviderError.invalidConfiguration(detail: message)
@@ -423,14 +515,17 @@ final class CodexCLIProvider: AIProvider {
     private func runSingleStreamAttempt(
         baseInstructions: String,
         prompt: String,
+        attachments: [AgentFileAttachment],
         requestedModelIdentifier: String?,
         fallbackReasoningEffort: String?,
         serviceTier: String?,
         excludeServers: Set<String>,
-        appServerClient: CodexAppServerClient?,
+        requestServer: RequestAppServer?,
         requestTimeout: TimeInterval,
+        contextWindowSelection: CodexContextWindowPreferences.Selection,
         continuation: AsyncThrowingStream<AIStreamResult, Error>.Continuation
     ) async throws {
+        let appServerClient = requestServer?.client
         let selection = appServerSelection(
             requestedModelIdentifier: requestedModelIdentifier,
             fallbackReasoningEffort: fallbackReasoningEffort,
@@ -439,9 +534,13 @@ final class CodexCLIProvider: AIProvider {
         let controller = makeInteractiveSessionController(
             appServerClient: appServerClient,
             excludeServers: excludeServers,
-            requestTimeout: requestTimeout
+            requestTimeout: requestTimeout,
+            contextWindowSelection: contextWindowSelection
         )
 
+        var responseUsageByID: [String: CodexNativeSessionController.ResponseUsage] = [:]
+        var exactUsage: CodexNativeSessionController.ResponseUsage?
+        var usageUnavailable = false
         var emittedOutput = false
         var canonicalAssistantTextByScope: [CodexNativeSessionController.ItemScope: String] = [:]
         let timeoutMonitor = startTurnTimeoutMonitor(timeout: requestTimeout, controller: controller)
@@ -462,14 +561,16 @@ final class CodexCLIProvider: AIProvider {
                     reasoningEffort: selection.reasoningEffort,
                     serviceTier: selection.serviceTier
                 )
+                try await requestServer?.associateTemporaryConversation(sessionRef.conversationID)
                 let turnReceipt = try await controller.startUserTurn(
                     text: prompt,
-                    images: [],
+                    attachments: attachments,
                     model: selection.model,
                     reasoningEffort: selection.reasoningEffort,
                     serviceTier: selection.serviceTier
                 )
 
+                let cleanupSessionRef = requestServer == nil ? sessionRef : nil
                 var sawCompletion = false
                 let reconciliationState = TerminalReconciliationState(
                     startedAt: ProcessInfo.processInfo.systemUptime
@@ -524,6 +625,33 @@ final class CodexCLIProvider: AIProvider {
                         }
                         canonicalAssistantTextByScope[payload.scope] = payload.text
 
+                    case let .responseUsage(threadID, turnID, responseID, usage):
+                        guard threadID == sessionRef.conversationID,
+                              turnID == turnReceipt.provisionalSubmissionID,
+                              !usageUnavailable
+                        else { continue }
+                        guard let responseID, let usage else {
+                            usageUnavailable = true
+                            exactUsage = nil
+                            continue
+                        }
+                        if let previous = responseUsageByID[responseID] {
+                            if previous != usage {
+                                usageUnavailable = true
+                                exactUsage = nil
+                            }
+                            continue
+                        }
+                        let input = (exactUsage?.inputTokens ?? 0).addingReportingOverflow(usage.inputTokens)
+                        let output = (exactUsage?.outputTokens ?? 0).addingReportingOverflow(usage.outputTokens)
+                        guard !input.overflow, !output.overflow else {
+                            usageUnavailable = true
+                            exactUsage = nil
+                            continue
+                        }
+                        responseUsageByID[responseID] = usage
+                        exactUsage = .init(inputTokens: input.partialValue, outputTokens: output.partialValue)
+
                     case let .reasoningDelta(payload):
                         guard !payload.text.isEmpty else { continue }
                         emittedOutput = true
@@ -533,7 +661,7 @@ final class CodexCLIProvider: AIProvider {
                         switch status {
                         case .completed:
                             sawCompletion = true
-                            continuation.yield(Self.messageStopEvent(sessionRef: sessionRef))
+                            continuation.yield(Self.messageStopEvent(sessionRef: cleanupSessionRef, usage: exactUsage))
                             break eventLoop
                         case .interrupted:
                             throw CancellationError()
@@ -597,7 +725,9 @@ final class CodexCLIProvider: AIProvider {
                     switch reconciledTerminal.status {
                     case .completed:
                         sawCompletion = true
-                        continuation.yield(Self.messageStopEvent(sessionRef: sessionRef))
+                        // A terminal snapshot proves text completion, not exhaustive raw-response delivery.
+                        // Even the final response usage may arrive after its item/completed notification.
+                        continuation.yield(Self.messageStopEvent(sessionRef: cleanupSessionRef))
                     case .interrupted:
                         throw CancellationError()
                     case .failed:
@@ -637,9 +767,11 @@ final class CodexCLIProvider: AIProvider {
         fallbackReasoningEffort: String?,
         serviceTier: String? = nil,
         excludeServers: Set<String>,
-        appServerClient: CodexAppServerClient?,
-        requestTimeout: TimeInterval
+        requestServer: RequestAppServer?,
+        requestTimeout: TimeInterval,
+        contextWindowSelection: CodexContextWindowPreferences.Selection
     ) async throws -> String {
+        let appServerClient = requestServer?.client
         let selection = appServerSelection(
             requestedModelIdentifier: requestedModelIdentifier,
             fallbackReasoningEffort: fallbackReasoningEffort,
@@ -648,7 +780,8 @@ final class CodexCLIProvider: AIProvider {
         let controller = makeInteractiveSessionController(
             appServerClient: appServerClient,
             excludeServers: excludeServers,
-            requestTimeout: requestTimeout
+            requestTimeout: requestTimeout,
+            contextWindowSelection: contextWindowSelection
         )
 
         let timeoutMonitor = startTurnTimeoutMonitor(timeout: requestTimeout, controller: controller)
@@ -662,16 +795,17 @@ final class CodexCLIProvider: AIProvider {
                     appServerClient: appServerClient,
                     requestTimeout: requestTimeout
                 )
-                _ = try await controller.startOrResume(
+                let sessionRef = try await controller.startOrResume(
                     existing: nil,
                     baseInstructions: baseInstructions,
                     model: selection.model,
                     reasoningEffort: selection.reasoningEffort,
                     serviceTier: selection.serviceTier
                 )
+                try await requestServer?.associateTemporaryConversation(sessionRef.conversationID)
                 _ = try await controller.startUserTurn(
                     text: prompt,
-                    images: [],
+                    attachments: [],
                     model: selection.model,
                     reasoningEffort: selection.reasoningEffort,
                     serviceTier: selection.serviceTier
@@ -762,7 +896,7 @@ final class CodexCLIProvider: AIProvider {
                     case .toolCall, .toolResult, .commandExecutionRunning:
                         throw AIProviderError.invalidConfiguration(detail: "Codex app-server emitted tool events while interactive chat tools are disabled.")
 
-                    case .reasoningDelta, .reasoningCompleted, .tokenUsage, .turnStarted(turnID: _), .system:
+                    case .responseUsage, .reasoningDelta, .reasoningCompleted, .tokenUsage, .turnStarted(turnID: _), .system:
                         continue
                     }
                 }
@@ -899,10 +1033,11 @@ final class CodexCLIProvider: AIProvider {
         return AIProviderError.invalidConfiguration(detail: "Codex app-server timed out after \(seconds)s. Please try again shortly.")
     }
 
-    private func makeInteractiveSessionController(
+    func makeInteractiveSessionController(
         appServerClient: CodexAppServerClient?,
         excludeServers: Set<String>,
-        requestTimeout: TimeInterval
+        requestTimeout: TimeInterval,
+        contextWindowSelection: CodexContextWindowPreferences.Selection = .codexDefault
     ) -> CodexSessionControlling {
         if let sessionControllerFactory {
             return sessionControllerFactory(excludeServers, requestTimeout)
@@ -913,7 +1048,8 @@ final class CodexCLIProvider: AIProvider {
 
         let options = interactiveSessionOptions(
             excludeServers: excludeServers,
-            requestTimeout: requestTimeout
+            requestTimeout: requestTimeout,
+            contextWindowSelection: contextWindowSelection
         )
 
         return CodexNativeSessionController(
@@ -925,39 +1061,40 @@ final class CodexCLIProvider: AIProvider {
             options: options,
             // The transport is owned by the outer request lifecycle, not by the
             // single-turn controller.
-            clientShutdownBehavior: .none
+            clientShutdownBehavior: .none,
+            perfRecorder: perfRecorder
         )
     }
 
-    private func makeRequestAppServerClient() -> CodexAppServerClient? {
+    func makeRequestAppServerClient() -> CodexAppServerClient? {
         guard sessionControllerFactory == nil else { return nil }
-        return CodexProviderHelpers.makeOwnedNonAgentAppServerClient()
+        // Raw item mirrors can include original image bytes and exceed the transport frame limit.
+        // Keep response-completed usage, but suppress the unused item mirror before server framing.
+        return CodexProviderHelpers.makeOwnedNonAgentAppServerClient(
+            launchSnapshot: launchSnapshot,
+            optOutNotificationMethods: ["rawResponseItem/completed"]
+        )
     }
 
-    private func withActiveRequestAppServerClient<T>(
+    private func withActiveRequestAppServer<T>(
         id: UUID,
-        operation: (CodexAppServerClient?) async throws -> T
+        operation: (RequestAppServer?) async throws -> T
     ) async throws -> T {
-        let appServerClient = makeRequestAppServerClient()
-        if let appServerClient {
-            registerActiveRequestClient(appServerClient, id: id)
+        let requestServer = makeRequestAppServerClient().map { RequestAppServer(client: $0) }
+        if let requestServer {
+            registerActiveRequestClient(requestServer, id: id)
         }
         defer {
             unregisterActiveRequestClient(id)
         }
         do {
-            let result = try await operation(appServerClient)
-            await stopRequestAppServerClient(appServerClient)
+            let result = try await operation(requestServer)
+            await requestServer?.stop()
             return result
         } catch {
-            await stopRequestAppServerClient(appServerClient)
+            await requestServer?.stop()
             throw error
         }
-    }
-
-    private func stopRequestAppServerClient(_ appServerClient: CodexAppServerClient?) async {
-        guard let appServerClient else { return }
-        await appServerClient.stop()
     }
 
     static func interactiveToolPolicy() -> CodexOverrides.ToolPolicy {
@@ -969,13 +1106,16 @@ final class CodexCLIProvider: AIProvider {
         )
     }
 
-    func interactiveConfigOverrides(excludeServers: Set<String>) -> [String: Any] {
+    func interactiveConfigOverrides(excludeServers: Set<String>, contextWindowSelection: CodexContextWindowPreferences.Selection = .codexDefault) -> [String: Any] {
         let serverEntries = MCPIntegrationHelper.codexMCPServerEntries()
         let toolPolicy = Self.interactiveToolPolicy()
         var overrides = CodexOverrides.appServerConfigMap(
             toolPolicy: toolPolicy,
             featurePolicy: .defaultDisabled
         )
+        for (key, value) in CodexContextWindowPreferences.overrides(contextWindowSelection) {
+            overrides[key] = value
+        }
         let mcpOverrides = CodexOverrides.appServerMCPServerMap(
             entries: serverEntries,
             policy: .disableAll(exceptBroken: excludeServers)
@@ -988,11 +1128,13 @@ final class CodexCLIProvider: AIProvider {
 
     func interactiveSessionOptions(
         excludeServers: Set<String>,
-        requestTimeout: TimeInterval
+        requestTimeout: TimeInterval,
+        contextWindowSelection: CodexContextWindowPreferences.Selection = .codexDefault
     ) -> CodexNativeSessionController.Options {
-        let configOverrides = interactiveConfigOverrides(excludeServers: excludeServers)
+        let configOverrides = interactiveConfigOverrides(excludeServers: excludeServers, contextWindowSelection: contextWindowSelection)
         return CodexNativeSessionController.Options(
             requestTimeout: requestTimeout,
+            exactResponseUsageEnabled: true,
             configOverridesProvider: { configOverrides },
             approvalPolicyProvider: { .never },
             sandboxModeProvider: { .readOnly },
@@ -1022,12 +1164,20 @@ final class CodexCLIProvider: AIProvider {
         aiMessage.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func buildPrompt(from aiMessage: AIMessage) -> String {
+    private func promptAppendingAttachmentTitles(_ prompt: String, planned: [PlannedAttachment]) -> String {
+        let titles = planned.compactMap(\.titleAnnotation)
+        guard !titles.isEmpty else { return prompt }
+        return ([prompt] + titles).filter { !$0.isEmpty }.joined(separator: "\n\n")
+    }
+
+    private func buildPrompt(from aiMessage: AIMessage, planned: [PlannedAttachment] = []) -> String {
         let tail = aiMessage.buildTail(embedSystemPrompt: false)
         var conversation = ""
         let lastUserIndex = aiMessage.conversationMessages.lastIndex { $0.role == .user }
         for (index, message) in aiMessage.conversationMessages.enumerated() {
-            var text = message.content
+            var text = message.role == .user && index == lastUserIndex
+                ? AttachmentEncoding.prependingInlineText(of: planned, to: message.content)
+                : message.content
             if message.role == .user,
                index == lastUserIndex,
                !tail.isEmpty
@@ -1155,7 +1305,7 @@ final class CodexCLIProvider: AIProvider {
                 return message
             case .processNotRunning:
                 return "Codex app-server process is not running."
-            case .processExited:
+            case .processExited, .stdoutFrameBudgetExceeded, .staleServerRequest:
                 return clientError.localizedDescription
             case .invalidResponse:
                 return "Codex app-server returned an invalid response."
@@ -1171,7 +1321,8 @@ final class CodexCLIProvider: AIProvider {
     }
 
     private static func messageStopEvent(
-        sessionRef: CodexNativeSessionController.SessionRef? = nil
+        sessionRef: CodexNativeSessionController.SessionRef? = nil,
+        usage: CodexNativeSessionController.ResponseUsage? = nil
     ) -> AIStreamResult {
         let cleanupHandle = sessionRef.map {
             ProviderConversationCleanupHandle(
@@ -1184,8 +1335,8 @@ final class CodexCLIProvider: AIProvider {
             type: "message_stop",
             text: nil,
             reasoning: nil,
-            promptTokens: nil,
-            completionTokens: nil,
+            promptTokens: usage?.inputTokens,
+            completionTokens: usage?.outputTokens,
             cost: nil,
             cleanupHandle: cleanupHandle
         )
@@ -1211,7 +1362,7 @@ final class CodexCLIProvider: AIProvider {
         tasks.forEach { $0.cancel() }
     }
 
-    private func registerActiveRequestClient(_ client: CodexAppServerClient, id: UUID) {
+    private func registerActiveRequestClient(_ client: RequestAppServer, id: UUID) {
         activeRequestClientsLock.lock()
         activeRequestClients[id] = client
         activeRequestClientsLock.unlock()
@@ -1223,7 +1374,7 @@ final class CodexCLIProvider: AIProvider {
         activeRequestClientsLock.unlock()
     }
 
-    private func snapshotActiveRequestClients() -> [CodexAppServerClient] {
+    private func snapshotActiveRequestClients() -> [RequestAppServer] {
         activeRequestClientsLock.lock()
         let clients = Array(activeRequestClients.values)
         activeRequestClientsLock.unlock()

@@ -1,4 +1,7 @@
 import Foundation
+import RepoPromptAgentProviderContracts
+import RepoPromptAIContracts
+import RepoPromptSecureStorage
 
 // SEARCH-HELPER: Secure Agent Permission Storage, Keychain-backed permission documents, fail-closed permissions
 
@@ -10,6 +13,8 @@ enum AgentPermissionSecureDomain: String, CaseIterable, Hashable {
     case openCode
     case cursor
     case grokBuild
+    case antigravity
+    case devin
 
     var secureStorageAccount: SecureStorageAccount {
         switch self {
@@ -25,6 +30,10 @@ enum AgentPermissionSecureDomain: String, CaseIterable, Hashable {
             .agentPermissionCursorDocument
         case .grokBuild:
             .agentPermissionGrokBuildDocument
+        case .antigravity:
+            .agentPermissionAntigravityDocument
+        case .devin:
+            .agentPermissionDevinDocument
         }
     }
 
@@ -59,6 +68,7 @@ struct AgentPermissionStorageResetResult: Equatable {
 }
 
 extension Notification.Name {
+    static let agentPermissionPresentationDidChange = Notification.Name("RepoPrompt.agentPermissionPresentationDidChange")
     static let agentPermissionSecureStoreDidChange = Notification.Name("RepoPrompt.agentPermissionSecureStoreDidChange")
     static let agentPermissionSecureStoreDiagnosticsDidChange = Notification.Name("RepoPrompt.agentPermissionSecureStoreDiagnosticsDidChange")
 }
@@ -309,7 +319,64 @@ struct SecureGrokBuildPermissionDocument: Codable, Equatable {
     }
 }
 
-final class AgentPermissionSecureStore {
+struct SecureDevinPermissionDocument: Codable, Equatable {
+    static let currentSchemaVersion = 1
+
+    var schemaVersion: Int
+    var updatedAt: Date
+    var permissionLevelRaw: String?
+
+    init(
+        schemaVersion: Int = currentSchemaVersion,
+        updatedAt: Date = Date(),
+        permissionLevelRaw: String? = DevinAgentToolPreferences.PermissionLevel.providerDefault.rawValue
+    ) {
+        self.schemaVersion = schemaVersion
+        self.updatedAt = updatedAt
+        self.permissionLevelRaw = permissionLevelRaw
+    }
+
+    static func failClosedDocument(now: Date = Date()) -> SecureDevinPermissionDocument {
+        SecureDevinPermissionDocument(
+            updatedAt: now,
+            permissionLevelRaw: DevinAgentToolPreferences.PermissionLevel.normal.rawValue
+        )
+    }
+
+    func permissionLevel() -> DevinAgentToolPreferences.PermissionLevel {
+        DevinAgentToolPreferences.PermissionLevel.from(rawValue: permissionLevelRaw)
+    }
+}
+
+struct SecureAntigravityPermissionDocument: Codable, Equatable {
+    static let currentSchemaVersion = 1
+
+    var schemaVersion: Int
+    var updatedAt: Date
+    var permissionLevelRaw: String?
+
+    init(
+        schemaVersion: Int = currentSchemaVersion,
+        updatedAt: Date = Date(),
+        permissionLevelRaw: String? = AntigravityAgentToolPreferences.PermissionLevel.autoEdit.rawValue
+    ) {
+        self.schemaVersion = schemaVersion
+        self.updatedAt = updatedAt
+        self.permissionLevelRaw = permissionLevelRaw
+    }
+
+    static func failClosedDocument(now: Date = Date()) -> SecureAntigravityPermissionDocument {
+        SecureAntigravityPermissionDocument(updatedAt: now)
+    }
+
+    func permissionLevel() -> AntigravityAgentToolPreferences.PermissionLevel {
+        AntigravityAgentToolPreferences.PermissionLevel.from(rawValue: permissionLevelRaw)
+    }
+}
+
+/// Backend access, document caches, and diagnostics are serialized by lock.
+/// Presentation uses its own short lock, which is never held during backend access.
+final class AgentPermissionSecureStore: @unchecked Sendable {
     static let shared = AgentPermissionSecureStore(secureStrings: SecureKeysService())
 
     private let secureStrings: SecurePlainStringStoring
@@ -319,12 +386,41 @@ final class AgentPermissionSecureStore {
     private let now: () -> Date
     private let notificationCenter: NotificationCenter
 
+    struct Documents: Equatable {
+        var codex: SecureCodexPermissionDocument?
+        var claude: SecureClaudePermissionDocument?
+        var openCode: SecureOpenCodePermissionDocument?
+        var cursor: SecureCursorPermissionDocument?
+        var grokBuild: SecureGrokBuildPermissionDocument?
+        var antigravity: SecureAntigravityPermissionDocument?
+        var devin: SecureDevinPermissionDocument?
+
+        func contains(_ providerID: AgentProviderBindingID) -> Bool {
+            switch providerID {
+            case .codex: codex != nil
+            case .claude: claude != nil
+            case .openCode: openCode != nil
+            case .cursor: cursor != nil
+            case .grokBuild: grokBuild != nil
+            case .antigravity: antigravity != nil
+            case .devin: devin != nil
+            }
+        }
+    }
+
     private var subagentCache: SecureSubagentPermissionDocument?
     private var codexCache: SecureCodexPermissionDocument?
     private var claudeCache: SecureClaudePermissionDocument?
     private var openCodeCache: SecureOpenCodePermissionDocument?
     private var cursorCache: SecureCursorPermissionDocument?
     private var grokBuildCache: SecureGrokBuildPermissionDocument?
+    private var antigravityCache: SecureAntigravityPermissionDocument?
+    private var devinCache: SecureDevinPermissionDocument?
+    private var operationDepth = 0
+    private let presentationLock = NSLock()
+    private var presentedDocuments = Documents()
+    private var pendingPresentationLoads: Set<AgentProviderBindingID> = []
+    private let readQueue = DispatchQueue(label: "RepoPrompt.AgentPermissionSecureStore.read", qos: .userInitiated)
     private var diagnosticsByDomain: [AgentPermissionSecureDomain: AgentPermissionStorageDiagnostic] = [:]
     private let permissionDecisionAccessMode: KeychainAccessMode = .nonInteractive(reason: .permissionDecision)
 
@@ -366,13 +462,67 @@ final class AgentPermissionSecureStore {
     }
 
     func clearCachedDocuments() {
-        withLock {
+        withLockAndDeferredSideEffects { _ in
             subagentCache = nil
             codexCache = nil
             claudeCache = nil
             openCodeCache = nil
             cursorCache = nil
             grokBuildCache = nil
+            antigravityCache = nil
+            devinCache = nil
+        }
+    }
+
+    /// Returns the latest committed cache contents and schedules at most one cold load
+    /// per provider. The load publishes under the same lock as writes and invalidation.
+    func presentationDocuments(for providerID: AgentProviderBindingID) -> Documents {
+        presentationLock.lock()
+        let snapshot = presentedDocuments
+        let shouldLoad = !snapshot.contains(providerID) && pendingPresentationLoads.insert(providerID).inserted
+        presentationLock.unlock()
+
+        if shouldLoad {
+            readQueue.async { [self] in
+                withLockAndDeferredSideEffects(finishingPresentationLoad: providerID) { effects in
+                    loadProviderPermissionsLocked(providerID, deferred: &effects)
+                }
+            }
+        }
+        return snapshot
+    }
+
+    /// Reads the last committed Codex document without waiting on the store or starting a load.
+    func cachedCodexPermissions() -> SecureCodexPermissionDocument? {
+        presentationLock.withLock { presentedDocuments.codex }
+    }
+
+    /// The committed permission is visible before observers schedule their runtime updates.
+    func cachedAntigravityAllowsFullAccess() -> Bool {
+        presentationLock.withLock { presentedDocuments.antigravity?.permissionLevel() == .yolo }
+    }
+
+    private func loadProviderPermissionsLocked(
+        _ providerID: AgentProviderBindingID,
+        deferred effects: inout DeferredSideEffects
+    ) {
+        switch providerID {
+        case .codex: _ = loadCodexPermissionsLocked(deferred: &effects)
+        case .claude: _ = loadClaudePermissionsLocked(deferred: &effects)
+        case .openCode: _ = loadOpenCodePermissionsLocked(deferred: &effects)
+        case .cursor: _ = loadCursorPermissionsLocked(deferred: &effects)
+        case .grokBuild: _ = loadGrokBuildPermissionsLocked(deferred: &effects)
+        case .antigravity: _ = loadAntigravityPermissionsLocked(deferred: &effects)
+        case .devin: _ = loadDevinPermissionsLocked(deferred: &effects)
+        }
+    }
+
+    /// Execution callers can await the canonical store without blocking their actor.
+    func readOffMain<Value: Sendable>(
+        _ read: @escaping @Sendable (AgentPermissionSecureStore) -> Value
+    ) async -> Value {
+        await withCheckedContinuation { continuation in
+            readQueue.async { [self] in continuation.resume(returning: read(self)) }
         }
     }
 
@@ -393,27 +543,35 @@ final class AgentPermissionSecureStore {
 
             var subagent = SecureSubagentPermissionDocument.failClosedDocument(now: resetDate)
             _ = normalizeSubagent(&subagent)
-            record(.subagent, resetLocked(subagent, domain: .subagent, cache: &subagentCache, deferred: &effects))
+            record(.subagent, saveLocked(subagent, domain: .subagent, cache: &subagentCache, deferred: &effects, deleteOnFailure: true))
 
             var codex = SecureCodexPermissionDocument(updatedAt: resetDate)
             _ = normalizeCodex(&codex)
-            record(.codex, resetLocked(codex, domain: .codex, cache: &codexCache, deferred: &effects))
+            record(.codex, saveLocked(codex, domain: .codex, cache: &codexCache, deferred: &effects, deleteOnFailure: true))
 
             var claude = SecureClaudePermissionDocument.failClosedDocument(now: resetDate)
             _ = normalizeClaude(&claude)
-            record(.claude, resetLocked(claude, domain: .claude, cache: &claudeCache, deferred: &effects))
+            record(.claude, saveLocked(claude, domain: .claude, cache: &claudeCache, deferred: &effects, deleteOnFailure: true))
 
             var openCode = SecureOpenCodePermissionDocument.failClosedDocument(now: resetDate)
             _ = normalizeOpenCode(&openCode)
-            record(.openCode, resetLocked(openCode, domain: .openCode, cache: &openCodeCache, deferred: &effects))
+            record(.openCode, saveLocked(openCode, domain: .openCode, cache: &openCodeCache, deferred: &effects, deleteOnFailure: true))
 
             var cursor = SecureCursorPermissionDocument.failClosedDocument(now: resetDate)
             _ = normalizeCursor(&cursor)
-            record(.cursor, resetLocked(cursor, domain: .cursor, cache: &cursorCache, deferred: &effects))
+            record(.cursor, saveLocked(cursor, domain: .cursor, cache: &cursorCache, deferred: &effects, deleteOnFailure: true))
 
             var grokBuild = SecureGrokBuildPermissionDocument.failClosedDocument(now: resetDate)
             _ = normalizeGrokBuild(&grokBuild)
-            record(.grokBuild, resetLocked(grokBuild, domain: .grokBuild, cache: &grokBuildCache, deferred: &effects))
+            record(.grokBuild, saveLocked(grokBuild, domain: .grokBuild, cache: &grokBuildCache, deferred: &effects, deleteOnFailure: true))
+
+            var antigravity = SecureAntigravityPermissionDocument.failClosedDocument(now: resetDate)
+            _ = normalizeAntigravity(&antigravity)
+            record(.antigravity, saveLocked(antigravity, domain: .antigravity, cache: &antigravityCache, deferred: &effects, deleteOnFailure: true))
+
+            var devin = SecureDevinPermissionDocument.failClosedDocument(now: resetDate)
+            _ = normalizeDevin(&devin)
+            record(.devin, saveLocked(devin, domain: .devin, cache: &devinCache, deferred: &effects, deleteOnFailure: true))
 
             return AgentPermissionStorageResetResult(
                 succeededDomains: succeededDomains,
@@ -465,6 +623,18 @@ final class AgentPermissionSecureStore {
     func grokBuildPermissions() -> SecureGrokBuildPermissionDocument {
         withLockAndDeferredSideEffects { effects in
             loadGrokBuildPermissionsLocked(deferred: &effects)
+        }
+    }
+
+    func antigravityPermissions() -> SecureAntigravityPermissionDocument {
+        withLockAndDeferredSideEffects { effects in
+            loadAntigravityPermissionsLocked(deferred: &effects)
+        }
+    }
+
+    func devinPermissions() -> SecureDevinPermissionDocument {
+        withLockAndDeferredSideEffects { effects in
+            loadDevinPermissionsLocked(deferred: &effects)
         }
     }
 
@@ -537,6 +707,17 @@ final class AgentPermissionSecureStore {
     }
 
     @discardableResult
+    func updateAntigravityPermissions(_ mutation: (inout SecureAntigravityPermissionDocument) -> Void) -> Bool {
+        withLockAndDeferredSideEffects { effects in
+            var document = loadAntigravityPermissionsLocked(deferred: &effects)
+            mutation(&document)
+            normalizeAntigravity(&document)
+            document.updatedAt = now()
+            return saveLocked(document, domain: .antigravity, cache: &antigravityCache, deferred: &effects)
+        }
+    }
+
+    @discardableResult
     func setCodexPermissionLevel(_ level: CodexAgentToolPreferences.PermissionLevel) -> Bool {
         updateCodexPermissions { document in
             document.approvalPolicyRaw = level.approvalPolicy.persistedValue
@@ -569,6 +750,31 @@ final class AgentPermissionSecureStore {
     @discardableResult
     func setGrokBuildPermissionLevel(_ level: GrokBuildAgentToolPreferences.PermissionLevel) -> Bool {
         updateGrokBuildPermissions { document in
+            document.permissionLevelRaw = level.rawValue
+        }
+    }
+
+    @discardableResult
+    func setAntigravityPermissionLevel(_ level: AntigravityAgentToolPreferences.PermissionLevel) -> Bool {
+        updateAntigravityPermissions { document in
+            document.permissionLevelRaw = level.rawValue
+        }
+    }
+
+    @discardableResult
+    func updateDevinPermissions(_ mutation: (inout SecureDevinPermissionDocument) -> Void) -> Bool {
+        withLockAndDeferredSideEffects { effects in
+            var document = loadDevinPermissionsLocked(deferred: &effects)
+            mutation(&document)
+            normalizeDevin(&document)
+            document.updatedAt = now()
+            return saveLocked(document, domain: .devin, cache: &devinCache, deferred: &effects)
+        }
+    }
+
+    @discardableResult
+    func setDevinPermissionLevel(_ level: DevinAgentToolPreferences.PermissionLevel) -> Bool {
+        updateDevinPermissions { document in
             document.permissionLevelRaw = level.rawValue
         }
     }
@@ -632,6 +838,27 @@ final class AgentPermissionSecureStore {
             cache: &grokBuildCache,
             failClosedDocument: SecureGrokBuildPermissionDocument.failClosedDocument(now: now()),
             normalize: normalizeGrokBuild,
+            deferred: &effects
+        )
+    }
+
+    private func loadAntigravityPermissionsLocked(deferred effects: inout DeferredSideEffects) -> SecureAntigravityPermissionDocument {
+        loadLocked(
+            domain: .antigravity,
+            cache: &antigravityCache,
+            failClosedDocument: SecureAntigravityPermissionDocument.failClosedDocument(now: now()),
+            normalize: normalizeAntigravity,
+            deferred: &effects
+        )
+    }
+
+    private func loadDevinPermissionsLocked(deferred effects: inout DeferredSideEffects) -> SecureDevinPermissionDocument {
+        loadLocked(
+            domain: .devin,
+            cache: &devinCache,
+            missingDocument: SecureDevinPermissionDocument(updatedAt: now()),
+            failClosedDocument: SecureDevinPermissionDocument.failClosedDocument(now: now()),
+            normalize: normalizeDevin,
             deferred: &effects
         )
     }
@@ -773,7 +1000,8 @@ final class AgentPermissionSecureStore {
         _ document: Document,
         domain: AgentPermissionSecureDomain,
         cache: inout Document?,
-        deferred effects: inout DeferredSideEffects
+        deferred effects: inout DeferredSideEffects,
+        deleteOnFailure: Bool = false
     ) -> Bool {
         do {
             try saveDocument(document, domain: domain)
@@ -786,30 +1014,9 @@ final class AgentPermissionSecureStore {
         } catch {
             recordDiagnostic(domain: domain, kind: keychainFailureKind(for: error, fallback: .keychainWriteFailed), error: error)
             effects.requestDiagnosticsNotification(for: domain)
-            cache = failClosedDocument(for: domain) as? Document
-            effects.requestChangeNotification(domain: domain, writeSucceeded: false)
-            return false
-        }
-    }
-
-    private func resetLocked<Document: Codable>(
-        _ document: Document,
-        domain: AgentPermissionSecureDomain,
-        cache: inout Document?,
-        deferred effects: inout DeferredSideEffects
-    ) -> Bool {
-        do {
-            try saveDocument(document, domain: domain)
-            cache = document
-            if clearDiagnostic(for: domain) {
-                effects.requestDiagnosticsNotification(for: domain)
+            if deleteOnFailure {
+                try? secureStrings.deletePlainValue(for: domain.secureStorageAccount, accessMode: .interactive)
             }
-            effects.requestChangeNotification(domain: domain, writeSucceeded: true)
-            return true
-        } catch {
-            recordDiagnostic(domain: domain, kind: keychainFailureKind(for: error, fallback: .keychainWriteFailed), error: error)
-            effects.requestDiagnosticsNotification(for: domain)
-            try? secureStrings.deletePlainValue(for: domain.secureStorageAccount, accessMode: .interactive)
             cache = failClosedDocument(for: domain) as? Document
             effects.requestChangeNotification(domain: domain, writeSucceeded: false)
             return false
@@ -971,6 +1178,36 @@ final class AgentPermissionSecureStore {
         return changed
     }
 
+    @discardableResult
+    private func normalizeAntigravity(_ document: inout SecureAntigravityPermissionDocument) -> Bool {
+        var changed = false
+        if document.schemaVersion != SecureAntigravityPermissionDocument.currentSchemaVersion {
+            document.schemaVersion = SecureAntigravityPermissionDocument.currentSchemaVersion
+            changed = true
+        }
+        let level = AntigravityAgentToolPreferences.PermissionLevel.from(rawValue: document.permissionLevelRaw)
+        if document.permissionLevelRaw != level.rawValue {
+            document.permissionLevelRaw = level.rawValue
+            changed = true
+        }
+        return changed
+    }
+
+    @discardableResult
+    private func normalizeDevin(_ document: inout SecureDevinPermissionDocument) -> Bool {
+        var changed = false
+        if document.schemaVersion != SecureDevinPermissionDocument.currentSchemaVersion {
+            document.schemaVersion = SecureDevinPermissionDocument.currentSchemaVersion
+            changed = true
+        }
+        let level = DevinAgentToolPreferences.PermissionLevel.from(rawValue: document.permissionLevelRaw)
+        if document.permissionLevelRaw != level.rawValue {
+            document.permissionLevelRaw = level.rawValue
+            changed = true
+        }
+        return changed
+    }
+
     // MARK: - Helpers
 
     private func supportedSchemaVersion(of document: some Any) -> Int {
@@ -987,6 +1224,10 @@ final class AgentPermissionSecureStore {
             SecureCursorPermissionDocument.currentSchemaVersion
         case _ as SecureGrokBuildPermissionDocument:
             SecureGrokBuildPermissionDocument.currentSchemaVersion
+        case _ as SecureAntigravityPermissionDocument:
+            SecureAntigravityPermissionDocument.currentSchemaVersion
+        case _ as SecureDevinPermissionDocument:
+            SecureDevinPermissionDocument.currentSchemaVersion
         default:
             1
         }
@@ -1005,6 +1246,10 @@ final class AgentPermissionSecureStore {
         case let value as SecureCursorPermissionDocument:
             value.schemaVersion
         case let value as SecureGrokBuildPermissionDocument:
+            value.schemaVersion
+        case let value as SecureAntigravityPermissionDocument:
+            value.schemaVersion
+        case let value as SecureDevinPermissionDocument:
             value.schemaVersion
         default:
             1
@@ -1025,6 +1270,10 @@ final class AgentPermissionSecureStore {
             SecureCursorPermissionDocument.failClosedDocument(now: now())
         case .grokBuild:
             SecureGrokBuildPermissionDocument.failClosedDocument(now: now())
+        case .antigravity:
+            SecureAntigravityPermissionDocument.failClosedDocument(now: now())
+        case .devin:
+            SecureDevinPermissionDocument.failClosedDocument(now: now())
         }
     }
 
@@ -1138,13 +1387,39 @@ final class AgentPermissionSecureStore {
         return body()
     }
 
-    private func withLockAndDeferredSideEffects<T>(_ body: (inout DeferredSideEffects) -> T) -> T {
+    private func withLockAndDeferredSideEffects<T>(
+        finishingPresentationLoad providerID: AgentProviderBindingID? = nil,
+        _ body: (inout DeferredSideEffects) -> T
+    ) -> T {
         var effects = DeferredSideEffects()
-        let result: T = {
-            lock.lock()
-            defer { lock.unlock() }
-            return body(&effects)
-        }()
+        let (result, presentationChanged) = withLock {
+            operationDepth += 1
+            defer { operationDepth -= 1 }
+
+            let result = body(&effects)
+            guard operationDepth == 1 else { return (result, false) }
+            let documents = Documents(
+                codex: codexCache,
+                claude: claudeCache,
+                openCode: openCodeCache,
+                cursor: cursorCache,
+                grokBuild: grokBuildCache,
+                antigravity: antigravityCache,
+                devin: devinCache
+            )
+            let presentationChanged = presentationLock.withLock {
+                if let providerID {
+                    pendingPresentationLoads.remove(providerID)
+                }
+                guard presentedDocuments != documents else { return false }
+                presentedDocuments = documents
+                return true
+            }
+            return (result, presentationChanged)
+        }
+        if presentationChanged {
+            notificationCenter.post(name: .agentPermissionPresentationDidChange, object: self)
+        }
         performDeferredSideEffects(effects)
         return result
     }

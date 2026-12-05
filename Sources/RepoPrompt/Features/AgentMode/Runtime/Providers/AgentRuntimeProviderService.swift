@@ -1,219 +1,12 @@
 import Foundation
 import Logging
-
-enum ClaudeCodeRuntimeVariant: String {
-    case standard
-    case glm
-    case kimi
-    case customCompatible
-
-    var compatibleBackendID: ClaudeCodeCompatibleBackendID? {
-        switch self {
-        case .standard:
-            nil
-        case .glm:
-            .glmZAI
-        case .kimi:
-            .kimi
-        case .customCompatible:
-            .custom
-        }
-    }
-
-    var agentKind: AgentProviderKind {
-        switch self {
-        case .standard:
-            .claudeCode
-        case .glm:
-            .claudeCodeGLM
-        case .kimi:
-            .kimiCode
-        case .customCompatible:
-            .customClaudeCompatible
-        }
-    }
-}
-
-/// Supported autonomous agent providers shared by Agent Mode and Context Builder runtimes.
-enum AgentProviderKind: String, CaseIterable, Hashable {
-    case claudeCode
-    case codexExec
-    case openCode
-    case cursor
-    case grokBuild
-    case claudeCodeGLM
-    case kimiCode
-    case customClaudeCompatible
-
-    static let claudeMCPClientID = "claude-code"
-    static let codexMCPClientID = "codex-mcp-client"
-    static let openCodeMCPClientID = "opencode"
-    static let cursorMCPClientID = "cursor"
-    /// Grok Build presents `grok-shell-<injected server name>` (e.g. `grok-shell-RepoPromptCE`)
-    /// to MCP servers. The hint must equal that exact registered name: the pending run-scoped
-    /// tab-context store keys are raw client names (no family canonicalization), so a
-    /// family-only hint would never bind the run's frozen tab context. The canonical
-    /// `grok-shell` family in `MCPClientIdentity` still covers family-level matching.
-    static let grokBuildMCPClientID = "grok-shell-\(RepoPromptMCPServerConfiguration.defaultServerName)"
-
-    var commandName: String {
-        switch self {
-        case .claudeCode, .claudeCodeGLM, .kimiCode, .customClaudeCompatible:
-            "claude"
-        case .codexExec:
-            "codex"
-        case .openCode:
-            "opencode"
-        case .cursor:
-            "cursor-agent"
-        case .grokBuild:
-            "grok"
-        }
-    }
-
-    var displayName: String {
-        switch self {
-        case .claudeCode:
-            "Claude Code"
-        case .codexExec:
-            "Codex CLI"
-        case .openCode:
-            "OpenCode"
-        case .cursor:
-            "Cursor CLI"
-        case .grokBuild:
-            "Grok Build"
-        case .claudeCodeGLM:
-            ClaudeCodeCompatibleBackendStore.shared.config(for: .glmZAI).normalizedDisplayName
-        case .kimiCode:
-            ClaudeCodeCompatibleBackendStore.shared.config(for: .kimi).normalizedDisplayName
-        case .customClaudeCompatible:
-            ClaudeCodeCompatibleBackendStore.shared.config(for: .custom).normalizedDisplayName
-        }
-    }
-
-    var mcpClientNameHint: String? {
-        switch self {
-        case .claudeCode, .claudeCodeGLM, .kimiCode, .customClaudeCompatible:
-            Self.claudeMCPClientID
-        case .codexExec:
-            Self.codexMCPClientID
-        case .openCode:
-            Self.openCodeMCPClientID
-        case .cursor:
-            Self.cursorMCPClientID
-        case .grokBuild:
-            Self.grokBuildMCPClientID
-        }
-    }
-
-    var acpProviderID: ACPProviderID? {
-        switch self {
-        case .openCode:
-            .openCode
-        case .cursor:
-            .cursor
-        case .grokBuild:
-            .grokBuild
-        case .claudeCode, .codexExec, .claudeCodeGLM, .kimiCode, .customClaudeCompatible:
-            nil
-        }
-    }
-
-    var usesClaudeNativeRuntime: Bool {
-        switch self {
-        case .claudeCode, .claudeCodeGLM, .kimiCode, .customClaudeCompatible:
-            true
-        case .codexExec, .openCode, .cursor, .grokBuild:
-            false
-        }
-    }
-
-    var usesClaudeTooling: Bool {
-        usesClaudeNativeRuntime
-    }
-
-    var requiresExpectedPIDOwnedAgentModeMCPRouting: Bool {
-        switch self {
-        case .claudeCode, .codexExec, .openCode, .cursor, .grokBuild, .claudeCodeGLM, .kimiCode, .customClaudeCompatible:
-            true
-        }
-    }
-
-    var requiresPrePromptAgentModeMCPRouting: Bool {
-        switch self {
-        case .cursor, .grokBuild:
-            false
-        case .claudeCode, .codexExec, .openCode, .claudeCodeGLM, .kimiCode, .customClaudeCompatible:
-            true
-        }
-    }
-
-    /// Human-readable description for MCP discovery (list_agents).
-    var agentDescription: String {
-        switch self {
-        case .claudeCode:
-            return "Anthropic's Claude Code agent. Strong at general-purpose development, code understanding, architecture, and open-ended reasoning tasks."
-        case .codexExec:
-            return "OpenAI's Codex CLI agent. Optimized for tool-driven engineering workflows. Supports configurable reasoning effort levels per model."
-        case .openCode:
-            return "OpenCode ACP agent. Interactive Agent Mode uses RepoPrompt MCP tools; headless discovery/delegate runs use RepoPrompt's managed no-native-tools mode."
-        case .cursor:
-            return "Cursor CLI ACP agent. Uses Cursor's ACP runtime and injects RepoPrompt MCP tools through ACP session configuration."
-        case .grokBuild:
-            return "xAI Grok Build ACP agent. Uses Grok Build's ACP runtime (`grok agent stdio`) and injects RepoPrompt MCP tools through ACP session configuration."
-        case .claudeCodeGLM:
-            let config = ClaudeCodeCompatibleBackendStore.shared.config(for: .glmZAI)
-            if case let .claudeSlotMapping(mapping) = config.modelBehavior {
-                let normalized = mapping.normalized
-                return "Claude Code routed through the GLM integration. Slots: Haiku → \(normalized.haiku), Sonnet → \(normalized.sonnet), Opus → \(normalized.opus)."
-            }
-            return "Claude Code routed through the GLM integration for teams using that provider configuration."
-        case .kimiCode:
-            return "Claude Code routed through Kimi's Claude-compatible coding backend. Uses Kimi's no-model launch behavior."
-        case .customClaudeCompatible:
-            let config = ClaudeCodeCompatibleBackendStore.shared.config(for: .custom)
-            switch config.modelBehavior {
-            case .noModel:
-                return "Claude Code routed through a custom Claude-compatible backend using no model flag."
-            case let .claudeSlotMapping(mapping):
-                let normalized = mapping.normalized
-                return "Claude Code routed through a custom Claude-compatible backend. Slots: Haiku → \(normalized.haiku), Sonnet → \(normalized.sonnet), Opus → \(normalized.opus)."
-            }
-        }
-    }
-
-    /// Stable runtime kind identifier for MCP discovery (list_agents).
-    var runtimeKind: String {
-        switch self {
-        case .claudeCode, .claudeCodeGLM, .kimiCode, .customClaudeCompatible:
-            "claude_native"
-        case .codexExec:
-            "codex_native"
-        case .openCode:
-            "opencode_acp"
-        case .cursor:
-            "cursor_acp"
-        case .grokBuild:
-            "grok_build_acp"
-        }
-    }
-
-    var claudeRuntimeVariant: ClaudeCodeRuntimeVariant? {
-        switch self {
-        case .claudeCode:
-            .standard
-        case .claudeCodeGLM:
-            .glm
-        case .kimiCode:
-            .kimi
-        case .customClaudeCompatible:
-            .customCompatible
-        case .codexExec, .openCode, .cursor, .grokBuild:
-            nil
-        }
-    }
-}
+import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
+import RepoPromptAIContracts
+import RepoPromptClaudeProvider
+import RepoPromptCodexProvider
+import RepoPromptProcess
+import RepoPromptSettingsCore
 
 /// Factory/service responsible for instantiating provider runtimes.
 final class AgentRuntimeProviderService {
@@ -232,16 +25,39 @@ final class AgentRuntimeProviderService {
     ///   - runType: The type of run — determines CLI tool config
     /// - Note: MCP tool restrictions are handled via ServerNetworkManager connection policies,
     ///   not via CLI flags. Use installClientConnectionPolicy before starting the agent run.
-    /// - Important: OpenCode and Cursor use their ACP runtimes for headless
-    ///   discovery while keeping broader chat-provider wiring separate.
+    /// - Important: ACP-backed providers use their shared one-shot bridge for
+    ///   headless discovery while keeping broader chat-provider wiring separate.
     func makeProvider(
         for agent: AgentProviderKind,
         modelString: String? = nil,
         runType: AgentRunType = .discover,
-        workspacePath: String? = nil
+        workspacePath: String? = nil,
+        modelParameterSelections: [ACPModelParameterSelection] = [],
+        discoveryRegistration: MCPRunRoutingCleanupReceipt? = nil,
+        replacementRegistration: (@MainActor @Sendable () async throws -> MCPRunRoutingCleanupReceipt)? = nil
     ) -> HeadlessAgentProvider {
+        @Sendable func callbacks(_ receipt: MCPRunRoutingCleanupReceipt?) -> HeadlessExpectedPIDCallbacks {
+            .init(
+                register: { await ServerNetworkManager.shared.registerExpectedAgentPID($0, for: $1, runID: $2, registration: receipt) },
+                clear: { await ServerNetworkManager.shared.clearExpectedAgentPID($0, for: $1, runID: $2, registration: receipt) }
+            )
+        }
+        let expectedPID = callbacks(discoveryRegistration)
         if Self.enableDebugLogging {
             Self.logger.debug("Creating provider for agent: \(agent.displayName), model: \(modelString ?? "default"), runType: \(String(describing: runType))")
+        }
+        guard AgentOperationEligibility.AgentOperation.contextBuilder.supports(agent) else {
+            return UnsupportedHeadlessAgentProvider(reason: "\(agent.displayName) does not support Context Builder discovery.")
+        }
+        // The discovery operation owns final-context drain and cleanup. The provider borrows
+        // the registration only for the PID callbacks made by its exact spawned process.
+        let controller: ACPHeadlessAgentProviderBridge.ControllerFactory = { provider, request, diagnosticSink in
+            try ACPAgentSessionController(
+                provider: provider,
+                runRequest: request,
+                host: ACPAgentSessionAppHost(discoveryRegistration: discoveryRegistration),
+                diagnosticSink: diagnosticSink
+            )
         }
         switch agent {
         case .claudeCode, .claudeCodeGLM, .kimiCode, .customClaudeCompatible:
@@ -253,6 +69,7 @@ final class AgentRuntimeProviderService {
             )
             var processConfig = CLIProcessConfiguration(
                 command: config.commandName,
+                environmentFilter: ProviderEnvironmentFiltering.cliFilter(for: config.runtimeVariant.agentKind),
                 enableDebugLogging: Self.enableDebugLogging,
                 captureStdoutTailBytes: 128 * 1024,
                 captureStderrTailBytes: 256 * 1024,
@@ -260,15 +77,10 @@ final class AgentRuntimeProviderService {
             )
             processConfig.ensureAdditionalPaths(config.additionalPathHints)
             let runner = CLIProcessRunner(config: processConfig)
-            let wrappedProvider = ClaudeCodeAgentProvider(runner: runner, config: config)
-            let runtimeConfig = ClaudeCompatiblePluginBridge.runtimeConfig(from: config, mode: .discovery)
             if Self.enableDebugLogging {
-                Self.logger.debug("Created ClaudeCompatibleHeadlessProviderAdapter")
+                Self.logger.debug("Created ClaudeCodeAgentProvider")
             }
-            return ClaudeCompatibleHeadlessProviderAdapter(
-                runtimeConfig: runtimeConfig,
-                wrappedProvider: wrappedProvider
-            )
+            return ClaudeCodeAgentProvider(runner: runner, config: config, expectedPID: expectedPID)
         case .codexExec:
             let config = CodexExecAgentConfig(
                 modelString: modelString,
@@ -278,39 +90,56 @@ final class AgentRuntimeProviderService {
             if Self.enableDebugLogging {
                 Self.logger.debug("Created CodexExecAgentProvider")
             }
-            return CodexExecAgentProvider(config: config)
+            return CodexExecAgentProvider(config: config, expectedPID: expectedPID, retryPID: {
+                guard let replacementRegistration else { return expectedPID }
+                return try await callbacks(replacementRegistration())
+            })
         case .openCode:
             let config = OpenCodeAgentConfig(
                 modelString: modelString,
                 enableDebugLogging: Self.enableDebugLogging,
-                toolProfile: .headless
+                toolProfile: .headless,
+                modelParameterSelections: modelParameterSelections
             )
             if Self.enableDebugLogging {
                 Self.logger.debug("Created OpenCodeACPHeadlessAgentProvider")
             }
-            return OpenCodeACPHeadlessAgentProvider(config: config, workspacePath: workspacePath)
+            return OpenCodeACPHeadlessAgentProvider(config: config, workspacePath: workspacePath, controllerFactory: controller)
         case .cursor:
             let config = CursorAgentConfig(
-                commandName: agent.commandName,
                 enableDebugLogging: Self.enableDebugLogging,
                 modelString: modelString,
                 includeRepoPromptMCPServer: true,
-                cleanupProjectMCPApproval: true
+                cleanupProjectMCPApproval: true,
+                modelOverrides: modelParameterSelections.map { .init(configID: $0.configID, valueRaw: $0.valueRaw) }
             )
             if Self.enableDebugLogging {
                 Self.logger.debug("Created CursorACPHeadlessAgentProvider")
             }
-            return CursorACPHeadlessAgentProvider(config: config, workspacePath: workspacePath)
+            return CursorACPHeadlessAgentProvider(config: config, workspacePath: workspacePath, controllerFactory: controller)
         case .grokBuild:
             let config = GrokBuildAgentConfig(
                 enableDebugLogging: Self.enableDebugLogging,
                 modelString: modelString,
-                alwaysApproveTools: GrokBuildAgentToolPreferences.permissionLevel() == .fullAccess
+                alwaysApproveTools: false,
+                discoveryMode: true,
+                backgroundFeatureEnvironment: GrokBuildAgentConfig.managedBackgroundFeatureEnvironment
             )
             if Self.enableDebugLogging {
                 Self.logger.debug("Created GrokBuildACPHeadlessAgentProvider")
             }
-            return GrokBuildACPHeadlessAgentProvider(config: config, workspacePath: workspacePath)
+            return GrokBuildACPHeadlessAgentProvider(config: config, workspacePath: workspacePath, controllerFactory: controller)
+        case .antigravity:
+            return AntigravityACPHeadlessAgentProvider(modelString: modelString)
+        case .devin:
+            return DevinACPHeadlessAgentProvider(
+                config: DevinAgentConfig(
+                    enableDebugLogging: Self.enableDebugLogging,
+                    includeRepoPromptMCPServer: true,
+                    modelString: modelString
+                ),
+                workspacePath: workspacePath, controllerFactory: controller
+            )
         }
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
 /// App provider-kind adapter over the canonical domain-runtime client policy.
@@ -42,12 +43,14 @@ enum AgentModeMCPToolPolicy {
             codexNativeGrantedTools
         case .claudeCode, .claudeCodeGLM, .kimiCode, .customClaudeCompatible:
             claudeNativeGrantedTools
-        case .openCode:
+        case .openCode, .antigravity:
             openCodeGrantedTools
         case .cursor:
             cursorGrantedTools
         case .grokBuild:
             grokBuildGrantedTools
+        case .devin:
+            grantedTools
         }
     }
 }

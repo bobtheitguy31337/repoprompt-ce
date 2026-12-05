@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptShared
 import RepoPromptCodeMapCore
 import RepoPromptServiceProtocol
 
@@ -1073,42 +1074,17 @@ public struct BuiltinWorkflowCatalog: Sendable {
 
     public init() {}
     public func workflows() throws -> [WorkflowSnapshot] {
-        let rootURL = Bundle.module.url(forResource: "canonical-workflows-v62", withExtension: "json")
-        let nestedURL = Bundle.module.url(forResource: "canonical-workflows-v62", withExtension: "json", subdirectory: "Resources")
-        guard let url = rootURL ?? nestedURL else {
-            throw ServiceAPIError(code: .dependencyUnavailable, message: "Canonical workflow catalog resource is missing")
-        }
-        let definitions = try JSONDecoder().decode([BundledWorkflowDefinition].self, from: Data(contentsOf: url))
-            .filter { Self.displayNames[$0.id] != nil }
-        let expectedIDs = Set(Self.displayNames.keys)
-        guard definitions.count == expectedIDs.count, Set(definitions.map(\.id)) == expectedIDs else {
-            throw ServiceAPIError(code: .dependencyUnavailable, message: "Canonical workflow catalog is incomplete or contains duplicate IDs")
-        }
-        return try definitions.map { definition in
-            guard definition.name == definition.id,
-                  definition.definition.contains("repoprompt_skills_version: 62"),
-                  definition.definition.contains("repoprompt_variant: mcp")
-            else {
-                throw ServiceAPIError(code: .dependencyUnavailable, message: "Canonical workflow catalog version is invalid")
-            }
-            guard let displayName = Self.displayNames[definition.id] else {
-                throw ServiceAPIError(code: .dependencyUnavailable, message: "Canonical workflow display name is missing")
-            }
+        RepoPromptWorkflowID.installOrder.compactMap { id in
+            guard let displayName = Self.displayNames[id.commandName] else { return nil }
+            let definition = RepoPromptWorkflowPrompts.render(id: id, variant: .mcp)
             return WorkflowSnapshot(
-                workflowID: definition.id,
+                workflowID: id.commandName,
                 source: "builtin",
                 name: displayName,
-                definition: definition.definition,
-                contentDigest: CanonicalSigning.bodyDigest(Data(definition.definition.utf8)),
+                definition: definition,
+                contentDigest: CanonicalSigning.bodyDigest(Data(definition.utf8)),
                 enabled: true
             )
         }
-    }
-
-    private struct BundledWorkflowDefinition: Decodable {
-        let id: String
-        let name: String
-        let description: String
-        let definition: String
     }
 }

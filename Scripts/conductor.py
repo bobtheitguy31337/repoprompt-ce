@@ -15,6 +15,7 @@ import ctypes
 import dataclasses
 import errno
 import fcntl
+import functools
 import hashlib
 import itertools
 import json
@@ -30,16 +31,52 @@ import socketserver
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
 from collections import deque
 from pathlib import Path
-from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 from debug_app_process import ProcessIdentityError, matching_processes, terminate_matching_processes
 
-PROTOCOL_VERSION = 16
+INDEX_SOURCE_FINGERPRINT = Path(".build/modularization/app-source-sha256.json")
+
+
+def app_source_hashes(repo_root: Path) -> Dict[str, str]:
+    source_root = repo_root / "Sources/RepoPrompt"
+    return {
+        path.relative_to(source_root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(source_root.rglob("*.swift"))
+    }
+
+
+def job_builds_app_index(operation: str, args: Dict[str, Any]) -> bool:
+    if args.get("scratch") or (operation == "test" and args.get("module")):
+        return False
+    return operation in {"build", "run", "test", "ci-build-tests", "install-debug-cli"} or (
+        operation == "swift-build" and args.get("product") in {"RepoPrompt", "all"}
+    ) or (operation == "package" and args.get("config") == "debug")
+
+
+def save_app_index_fingerprint(repo_root: Path, before: Dict[str, str]) -> bool:
+    """Publish only if source bytes were stable across a successful coordinated build."""
+    if app_source_hashes(repo_root) != before:
+        return False
+    path = repo_root / INDEX_SOURCE_FINGERPRINT
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        temporary.write_text(json.dumps({"source_sha256": before}, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            temporary.unlink()
+    return True
+
+
+PROTOCOL_VERSION = 18
 TERMINAL_STATES = {"completed", "failed", "canceled"}
 JOB_PHASES = {
     "queued",
@@ -58,7 +95,10 @@ LOG_TAIL_MAX_BYTES = 64 * 1024
 LOG_TAIL_FRAGMENT_MAX_BYTES = 4 * 1024
 BUILD_CACHE_DIAGNOSTIC_MAX_ROWS = 12
 BUILD_CACHE_SCHEMA_VERSION = 1
-BUILD_CACHE_DEFAULT_LIMIT_BYTES = 40 * 1024 * 1024 * 1024
+BUILD_CACHE_DEFAULT_LIMIT_BYTES = 4 * 1024 * 1024 * 1024
+BUILD_CACHE_MAX_BEHIND_COMMITS = 100
+BUILD_CACHE_HISTORY_SCAN_SECONDS = 3
+BUILD_CACHE_RETENTION_SECONDS = 14 * 24 * 60 * 60
 BUILD_CACHE_PUBLISH_THROTTLE_SECONDS = 60 * 60.0
 BUILD_CACHE_CLONE_MIN_SECONDS = 60.0
 BUILD_CACHE_CLONE_MAX_SECONDS = 10 * 60.0
@@ -66,6 +106,60 @@ BUILD_CACHE_CLONE_SECONDS_PER_ENTRY = 0.005
 BUILD_CACHE_CLONE_SECONDS_PER_GIB = 5.0
 BUILD_CACHE_RETRY_OVERHEAD_SECONDS = 30.0
 BUILD_CACHE_FORCE_STOP_WAIT_SECONDS = 4 * BUILD_CACHE_CLONE_MAX_SECONDS + BUILD_CACHE_RETRY_OVERHEAD_SECONDS
+CONDUCTOR_JOB_TICKET_ENV = "REPOPROMPT_CONDUCTOR_JOB_TICKET"
+OPERATION_RUNNER_ARG = "__operation_runner"
+# SwiftPM keys its manifest cache on the full process environment, so any per-job value
+# exported to a SwiftPM process forces every package manifest to be re-evaluated and the
+# build to be re-planned (~30 s per job on this package). The job ticket is therefore
+# delivered only to conductor's own operation runner, which consumes it before spawning
+# anything else.
+_CURRENT_JOB_TICKET: Optional[str] = None
+
+
+def argv_is_operation_runner(argv: Sequence[str]) -> bool:
+    return OPERATION_RUNNER_ARG in list(argv)[:4]
+
+
+def capture_job_ticket(environ: Dict[str, str]) -> Optional[str]:
+    global _CURRENT_JOB_TICKET
+    _CURRENT_JOB_TICKET = environ.pop(CONDUCTOR_JOB_TICKET_ENV, None)
+    return _CURRENT_JOB_TICKET
+
+
+def current_job_ticket() -> Optional[str]:
+    return _CURRENT_JOB_TICKET
+
+
+# Measurement builds (build-modularization P0.5): `swift-build` and aggregate `test` accept
+# `--scratch <label>` plus extra compiler or linker flags. They build in `.build/measure/<label>`,
+# never in the shared `.build`, so a flag change cannot invalidate ordinary jobs' outputs.
+MEASURE_SCRATCH_RELATIVE = Path(".build") / "measure"
+MEASURE_LABEL_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+
+
+def measurement_scratch_path(repo_root: Path, label: str) -> Path:
+    if not MEASURE_LABEL_PATTERN.fullmatch(label) or ".." in label:
+        raise ConductorError("--scratch must be a short label of letters, digits, '.', '_', or '-'")
+    return repo_root / MEASURE_SCRATCH_RELATIVE / label
+
+
+def measurement_build_args(repo_root: Path, args: Dict[str, Any]) -> List[str]:
+    """SwiftPM arguments for an opt-in measurement build; empty for ordinary jobs."""
+    label = args.get("scratch")
+    swiftc_flags = [str(flag) for flag in args.get("swiftcFlags") or []]
+    linker_flags = [str(flag) for flag in args.get("linkerFlags") or []]
+    if not label:
+        if swiftc_flags or linker_flags:
+            raise ConductorError("--swiftc-flag and --linker-flag require --scratch <label>")
+        return []
+    result = ["--scratch-path", str(measurement_scratch_path(repo_root, str(label)))]
+    for flag in swiftc_flags:
+        result.extend(["-Xswiftc", flag])
+    for flag in linker_flags:
+        result.extend(["-Xlinker", flag])
+    return result
+
+
 BUILD_CACHE_ELIGIBLE_OPERATIONS = {"swift-build", "build", "package", "test", "install-debug-cli"}
 BUILD_CACHE_ENV_KEYS = (
     "ARCHS",
@@ -75,7 +169,9 @@ BUILD_CACHE_ENV_KEYS = (
     "ONLY_ACTIVE_ARCH",
     "OTHER_SWIFT_FLAGS",
     "REPOPROMPT_ENABLE_SENTRY",
-    "RPCE_ENABLE_BENCHMARK_TESTS",
+    "REPOPROMPT_REMOTE_NETWORKING_PATH",
+    "REPOPROMPT_IROH_LOCAL_ARTIFACT",
+    "REPOPROMPT_IROH_USE_LOCAL_ARTIFACT",
     "SDKROOT",
     "SWIFT_EXEC",
     "SWIFTFLAGS",
@@ -97,6 +193,11 @@ PROGRESS_HEARTBEAT_SECONDS = 30.0
 PROGRESS_MAX_LINES_PER_POLL = 6
 MAX_TERMINAL_JOBS = 200
 TERMINAL_RETENTION_SECONDS = 24 * 60 * 60
+STORAGE_SWEEP_INTERVAL = 60 * 60
+JOB_LOG_HEAD_BYTES = 4 * 1024 * 1024
+JOB_LOG_TAIL_BYTES = 4 * 1024 * 1024
+JOB_LOG_LIMIT_BYTES = 16 * 1024 * 1024
+JOB_LOG_ROTATION_MARKER = b"\n[conductor: middle of oversized job log omitted]\n"
 STARTUP_TIMEOUT_SECONDS = 10.0
 WAIT_POLL_SECONDS = 1.0
 TERMINATE_GRACE_SECONDS = 3.0
@@ -117,6 +218,8 @@ APP_STOP_DELAYED_LAUNCH_CONFIRM_TIMEOUT_SECONDS = 25.0
 GLOBAL_HEAVY_SLOT_POLL_SECONDS = 0.2
 MACHINE_LOCK_POLL_SECONDS = 0.2
 MAX_GLOBAL_HEAVY_SLOTS = 64
+HEAVY_RSS_UNIT_BYTES = 1536 * 1024 * 1024
+HEAVY_RSS_HISTORY_LIMIT = 20
 EXTERNAL_IO_QUEUE_DEPTH = 4096
 MAX_INFRASTRUCTURE_WARNINGS = 16
 INFRASTRUCTURE_WARNING_TTL_SECONDS = 5 * 60.0
@@ -154,6 +257,10 @@ MEDIUM_TIMEOUT_SECONDS = 60 * 60
 RELEASE_TIMEOUT_SECONDS = 2 * 60 * 60
 RELEASE_ARTIFACT_TIMEOUT_SECONDS = 4 * 60 * 60
 SMOKE_AGENT_WAIT_SECONDS = 120.0
+# Bounded wait for the app to finish restoring/hydrating workspaces after launch before the
+# smoke `workspace switch` stage gives up (issue #294 launch/restore race).
+SMOKE_WORKSPACE_READINESS_SECONDS = 90.0
+SMOKE_WORKSPACE_READINESS_POLL_SECONDS = 2.0
 
 IMPLEMENTED_OPERATIONS = {
     "doctor",
@@ -169,6 +276,8 @@ IMPLEMENTED_OPERATIONS = {
     "build",
     "package",
     "test",
+    "ci-build-tests",
+    "ci-shard",
     "provider-test",
     "install-debug-cli",
     "debug-cli-status",
@@ -211,9 +320,14 @@ Operation commands:
   ./conductor check-format-tools     # fail if style tools are missing
   ./conductor install-format-tools   # explicit Homebrew install of missing style tools
   ./conductor swift-build --product RepoPrompt|repoprompt-mcp|all
+  ./conductor swift-build --product RepoPrompt|repoprompt-mcp --scratch <label> [--swiftc-flag=<flag>]... [--linker-flag=<flag>]...
+    measurement build in .build/measure/<label>; never touches the shared .build or the build cache
   ./conductor build
   ./conductor package debug|release
-  ./conductor test [--filter <filter>] [--test-product <product>] [--xctest-stall-seconds <seconds>] [--xctest-stall-wake-probe]
+  ./conductor test [--module <TestTarget>] [--filter <filter>] [--test-product <product>] [--xctest-stall-seconds <seconds>] [--xctest-stall-wake-probe]
+  ./conductor ci-build-tests                         # one clean bundle build with import/type-check gates
+  ./conductor ci-shard --shard-count N --shard-index I # run transferred bundle without build
+  ./conductor test [--filter <filter>] --scratch <label> [--swiftc-flag=<flag>]... [--linker-flag=<flag>]...   # aggregate-path measurement build
   ./conductor provider-test [--filter <filter>] [--test-product <product>] [--xctest-stall-seconds <seconds>] [--xctest-stall-wake-probe]
   ./conductor install-debug-cli
   ./conductor debug-cli-status
@@ -227,6 +341,7 @@ Operation commands:
     (without --launch/--packaged-app, requires the CE debug app to already be running and CLI installed)
   ./conductor diagnostics agent-mode-on [--log-file <path>]
   ./conductor diagnostics build-cache [--limit <n>]
+  ./conductor storage report  # JSON dry-run; never starts a daemon or removes files
   ./conductor cache status [--limit <n>] [--json]  # read-only; performs no repair or cleanup
   ./conductor cache drop <compatibility-key> [--json]
   ./conductor diagnostics focused-build [--product <name>] [--test] [--filter <filter>]
@@ -279,6 +394,117 @@ XCTEST_PROGRESS_RE = re.compile(
     r"^Test Case '(.+)' (started|passed|failed|skipped)(?: \([^)]*\))?\.\s*$"
 )
 XCTEST_ANSI_SGR_RE = re.compile(r"\x1b\[[0-9:;]*m")
+# Structured per-job phase timing (build-modularization P0.1). Marks are wall-clock epoch
+# seconds; output-derived marks are the time conductor received the line.
+JOB_TIMING_SCHEMA_VERSION = 1
+JOB_TIMING_RECORD_SUFFIX = ".timing.json"
+JOB_TIMING_MARKS = (
+    "queued",
+    "laneAdmitted",
+    "buildCachePrepareStarted",
+    "buildCachePrepareFinished",
+    "heavySlotWaitStarted",
+    "heavySlotAcquired",
+    "processStarted",
+    "cacheColdRetryStarted",
+    "buildCompleted",
+    "firstTestStarted",
+    "processFinished",
+    "cachePublicationStarted",
+    "cachePublicationFinished",
+    "finished",
+)
+TIMING_BUILD_COMPLETE_RE = re.compile(r"Build complete!\s*\((\d+(?:\.\d+)?)s\)")
+TIMING_FIRST_TEST_RE = re.compile(r"^(?:Test Suite '.+' started\b|.{0,4}Test run started\b)")
+TIMING_COLD_RETRY_TEXT = "seeded build failed; removing the proven seeded .build and retrying cold once"
+# Optional per-job peak RSS (build-modularization P0.5, input to admission v2). Heavy-slot jobs
+# sample `ps` once per interval and sum RSS over the job's process tree. The tree sum counts
+# shared pages once per process (an upper bound); sampling can miss short peaks (a lower bound).
+JOB_RSS_SAMPLE_INTERVAL_SECONDS = 1.0
+
+
+def parse_process_rss_table(text: str) -> Dict[int, Tuple[int, int, str]]:
+    """Parse `ps -axo pid=,ppid=,rss=,comm=` into pid -> (ppid, rss bytes, command name)."""
+    table: Dict[int, Tuple[int, int, str]] = {}
+    for line in text.splitlines():
+        parts = line.strip().split(None, 3)
+        if len(parts) < 3:
+            continue
+        try:
+            pid, ppid, rss_kib = int(parts[0]), int(parts[1]), int(parts[2])
+        except ValueError:
+            continue
+        # `ps` wraps the name in parentheses once a process is exiting and its arguments are gone.
+        raw_name = parts[3].strip() if len(parts) == 4 else ""
+        if raw_name.startswith("(") and raw_name.endswith(")"):
+            raw_name = raw_name[1:-1]
+        name = os.path.basename(raw_name)
+        table[pid] = (ppid, rss_kib * 1024, name)
+    return table
+
+
+def process_rss_snapshot() -> Optional[Dict[int, Tuple[int, int, str]]]:
+    try:
+        completed = subprocess.run(
+            ["ps", "-axo", "pid=,ppid=,rss=,comm="],
+            env={**os.environ, "LC_ALL": "C", "LANG": "C"},
+            text=True,
+            capture_output=True,
+            timeout=2.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if completed.returncode != 0:
+        return None
+    return parse_process_rss_table(completed.stdout)
+
+
+def process_tree_rss(table: Dict[int, Tuple[int, int, str]], root_pid: int) -> Optional[Dict[str, Any]]:
+    """Sum RSS over `root_pid` and its descendants; None when the root is gone or a zombie."""
+    root = table.get(root_pid)
+    if root is None or root[1] <= 0:
+        return None
+    children: Dict[int, List[int]] = {}
+    for pid, (ppid, _, _) in table.items():
+        children.setdefault(ppid, []).append(pid)
+    total = 0
+    count = 0
+    largest_bytes = -1
+    largest_name = ""
+    pending = [root_pid]
+    seen: set[int] = set()
+    while pending:
+        pid = pending.pop()
+        if pid in seen or pid not in table:
+            continue
+        seen.add(pid)
+        _, rss, name = table[pid]
+        total += rss
+        count += 1
+        if rss > largest_bytes:
+            largest_bytes, largest_name = rss, name
+        pending.extend(children.get(pid, ()))
+    return {"treeBytes": total, "processes": count, "largestBytes": largest_bytes, "largestName": largest_name}
+
+
+def run_process_tree_rss_sampler(
+    root_pid: int,
+    is_running: Callable[[], bool],
+    record: Callable[[Dict[str, Any]], None],
+    *,
+    snapshot: Callable[[], Optional[Dict[int, Tuple[int, int, str]]]] = process_rss_snapshot,
+    wait: Callable[[float], None] = time.sleep,
+    interval: float = JOB_RSS_SAMPLE_INTERVAL_SECONDS,
+) -> None:
+    """Sample until the root exits. Read-only: it never signals or waits on the job's processes."""
+    while is_running():
+        table = snapshot()
+        if table is not None:
+            sample = process_tree_rss(table, root_pid)
+            if sample is None:
+                return
+            record(sample)
+        wait(interval)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -631,6 +857,10 @@ def resolve_repo_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+def default_conductor_root() -> Path:
+    return Path.home() / "Library" / "Application Support" / "RepoPrompt CE" / "Conductor"
+
+
 def compute_paths(repo_root: Path) -> Paths:
     real_root = repo_root.resolve()
     repo_hash = hashlib.sha256(str(real_root).encode("utf-8")).hexdigest()
@@ -640,14 +870,7 @@ def compute_paths(repo_root: Path) -> Paths:
     if state_override:
         state_dir = Path(state_override).expanduser().resolve()
     else:
-        state_dir = (
-            Path.home()
-            / "Library"
-            / "Application Support"
-            / "RepoPrompt CE"
-            / "Conductor"
-            / repo_hash
-        )
+        state_dir = default_conductor_root() / repo_hash
     uid = os.getuid() if hasattr(os, "getuid") else 0
     socket_path = (
         Path(socket_override).expanduser().resolve()
@@ -699,7 +922,50 @@ def ensure_private_dir(path: Path) -> None:
             raise ConductorError(f"private directory {path} is not credential-safe (mode {mode:o})")
 
 
+HASHED_STORAGE_NAME = re.compile(r"[0-9a-f]{64}")
+JOB_STORAGE_NAME = re.compile(
+    r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})"
+    r"\.(log|timing\.json|cache-(?:attempt|outcome)\.json|xctest-stall\.(?:json|sample\.txt)|log-rotation\.tmp)"
+)
+
+
+def private_retention_directory(path: Path) -> bool:
+    try:
+        info = path.lstat()
+        return stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077
+    except OSError:
+        return False
+
+
+def owned_storage_file(path: Path) -> Optional[os.stat_result]:
+    try:
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1 and not info.st_mode & 0o022:
+            return info
+    except OSError:
+        pass
+    return None
+
+
+@contextlib.contextmanager
+def existing_storage_lock(path: Path):
+    # Never unlink or create lock inodes from a sweep. Older clients can already
+    # have this inode open even if nobody currently holds its flock.
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = owned_storage_file(path)
+        opened = os.fstat(descriptor)
+        if info is None or (info.st_dev, info.st_ino) != (opened.st_dev, opened.st_ino):
+            raise OSError(errno.EINVAL, "unsafe Conductor storage lock", str(path))
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(descriptor)
+
+
 def ensure_state_dirs(paths: Paths) -> None:
+    if paths.state_dir == default_conductor_root() / paths.repo_hash:
+        ensure_private_dir(paths.state_dir.parent)
     ensure_private_dir(paths.state_dir)
     ensure_private_dir(paths.jobs_dir)
     ensure_private_dir(paths.socket_path.parent)
@@ -797,8 +1063,12 @@ class BuildCacheManager:
         self.repo_root = repo_root.resolve()
         self.env = dict(os.environ if env is None else env)
         override = self.env.get("REPOPROMPT_DEV_BUILD_CACHE_DIR")
-        self.store_root = (store_root or (Path(override).expanduser() if override else Path.home() / "Library" / "Application Support" / "RepoPrompt CE" / "Conductor" / "BuildCache")).resolve()
+        requested_root = store_root or (Path(override).expanduser() if override else default_conductor_root() / "BuildCache")
+        self.cache_root = requested_root.resolve()
+        self.store_root = self.cache_root / "checkout-v2"
+        self._retention_scope_valid = store_root is not None or bool(override) or self.cache_root == requested_root
         self.locks_dir = self.store_root / "locks"
+        self.repo_locks_dir = self.cache_root / "locks"
         self._probe_provider = probe_provider or self._probe_toolchain
         self._clone_runner = clone_runner or self._clone_cow
         self._clock = clock
@@ -816,6 +1086,7 @@ class BuildCacheManager:
         ensure_private_dir(self.store_root.parent)
         ensure_private_dir(self.store_root)
         ensure_private_dir(self.locks_dir)
+        ensure_private_dir(self.repo_locks_dir)
 
     @staticmethod
     def _remove_owned_temporary(path: Path) -> None:
@@ -839,7 +1110,8 @@ class BuildCacheManager:
     @contextlib.contextmanager
     def _repo_prepare_lock(self, *, nonblocking: bool = False):
         digest = hashlib.sha256(str(self.repo_root).encode("utf-8")).hexdigest()
-        lock_path = self.locks_dir / f"repo-{digest}.lock"
+        # Legacy restores stage their copies in the same checkout directory.
+        lock_path = self.repo_locks_dir / f"repo-{digest}.lock"
         lock_file = lock_path.open("a+", encoding="utf-8")
         os.chmod(lock_path, 0o600)
         flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
@@ -910,7 +1182,12 @@ class BuildCacheManager:
 
     @staticmethod
     def eligible(operation: str, args: Dict[str, Any]) -> bool:
-        del args
+        # Module-scoped tests build in their own Swift Build scratch path, not the seeded `.build`.
+        if operation == "test" and args.get("module"):
+            return False
+        # Measurement builds use `.build/measure/<label>`, not the seeded `.build`.
+        if args.get("scratch"):
+            return False
         return operation in BUILD_CACHE_ELIGIBLE_OPERATIONS
 
     @staticmethod
@@ -974,6 +1251,8 @@ class BuildCacheManager:
             "configuration": configuration,
             "environment": {key: job_env.get(key) for key in BUILD_CACHE_ENV_KEYS},
             "manifests": self._manifest_hashes(),
+            # SwiftPM's database and derived products embed absolute checkout paths.
+            "checkoutPath": str(self.repo_root),
         }
         encoded = json_dumps(payload).encode("utf-8")
         toolchain_signature = hashlib.sha256(json_dumps(toolchain).encode("utf-8")).hexdigest()
@@ -984,13 +1263,16 @@ class BuildCacheManager:
             raise ConductorError("invalid build-cache key")
         return self.store_root / key
 
-    @contextlib.contextmanager
     def key_lock(self, key: str, *, exclusive: bool, nonblocking: bool = False):
-        self._key_dir(key)
+        return self._key_lock_at(self._key_dir(key), exclusive=exclusive, nonblocking=nonblocking)
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _key_lock_at(key_dir: Path, *, exclusive: bool, nonblocking: bool = False):
         # The persistent per-key inode is the cross-process flock authority.
         # Unlinking a seemingly idle lock can split exclusion when a waiter has
         # already opened the old inode, so zero-byte lock files are retained.
-        lock_path = self.locks_dir / f"{key}.lock"
+        lock_path = key_dir.parent / "locks" / f"{key_dir.name}.lock"
         lock_file = lock_path.open("a+", encoding="utf-8")
         os.chmod(lock_path, 0o600)
         flags = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
@@ -1084,23 +1366,32 @@ class BuildCacheManager:
             return False
 
     @staticmethod
-    def _source_head(repo_root: Path) -> Optional[str]:
+    def _checkout_git(checkout: Path, deadline: float, *args: str, stdin: bytes = b"") -> bytes:
+        timeout = deadline - time.monotonic()
+        if timeout <= 0:
+            raise subprocess.TimeoutExpired(args, 0)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        # Older Git may ignore NO_LAZY_FETCH; allow no fetch transports even
+        # when repository config or a partial clone would try to fetch an object.
+        env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_OPTIONAL_LOCKS="0")
+        return subprocess.run(["git", *args], cwd=checkout, input=stdin, env=env,
+                              capture_output=True, timeout=timeout, check=True).stdout
+
+    @classmethod
+    def _source_head(cls, repo_root: Path) -> Optional[str]:
+        deadline = time.monotonic() + 5
         try:
-            completed = subprocess.run(
-                ["git", "rev-parse", "HEAD"],
-                cwd=str(repo_root),
-                stdin=subprocess.DEVNULL,
-                text=True,
-                capture_output=True,
-                timeout=5.0,
-            )
-            value = completed.stdout.strip()
-            return value if completed.returncode == 0 and re.fullmatch(r"[0-9a-f]{40,64}", value) else None
-        except (OSError, subprocess.TimeoutExpired):
+            if cls._checkout_git(repo_root, deadline, "rev-parse", "--show-toplevel").removesuffix(b"\n") != os.fsencode(repo_root):
+                return None
+            value = cls._checkout_git(repo_root, deadline, "rev-parse", "HEAD").strip()
+            return value.decode("ascii") if re.fullmatch(rb"(?:[0-9a-f]{40}|[0-9a-f]{64})", value) else None
+        except (OSError, subprocess.SubprocessError, ValueError):
             return None
 
     def _validate_seed_at(self, key: str, meta: Dict[str, Any], seed: Path) -> bool:
-        marker = self._read_json_file(seed / ".generation.json")
+        if not private_retention_directory(seed):
+            return False
+        marker = read_storage_record(seed / ".generation.json")
         build = seed / ".build"
         return bool(
             marker
@@ -1113,11 +1404,13 @@ class BuildCacheManager:
     def _validate_seed(self, key: str, meta: Dict[str, Any]) -> bool:
         return self._validate_seed_at(key, meta, self._key_dir(key) / "seed")
 
-    def _quarantine_seed(self, key: str, reason: str) -> None:
+    def _quarantine_seed(self, key: str, reason: str, expected_meta: Dict[str, Any]) -> None:
         with self.key_lock(key, exclusive=True):
             key_dir = self._key_dir(key)
-            meta = self._meta(key) or {"key": key, "generation": 0}
+            meta = self._meta(key)
             seed = key_dir / "seed"
+            if meta != expected_meta or _path_identity(seed) is None or self._validate_seed(key, expected_meta):
+                return
             if seed.exists() and not seed.is_symlink():
                 quarantine = key_dir / f"suspect-{int(self._clock())}-{uuid.uuid4().hex[:8]}"
                 os.replace(seed, quarantine)
@@ -1155,6 +1448,7 @@ class BuildCacheManager:
         if (
             not self.eligible(operation, args)
             or self.env.get("REPOPROMPT_DEV_BUILD_CACHE_DISABLE") == "1"
+            or any(job_env.get(key) for key in OperationRegistry.REMOTE_NETWORKING_ENV_KEYS)
             or not (self.repo_root / "Package.swift").is_file()
         ):
             return None
@@ -1200,8 +1494,11 @@ class BuildCacheManager:
                     )
                     return context
                 if meta and not valid_seed:
-                    self._quarantine_seed(snapshot.key, "seed generation or shape did not match metadata")
-                    context.status["state"] = "corruptSeedCold"
+                    seed = self._key_dir(snapshot.key) / "seed"
+                    # Retention removes only the seed and preserves the generation floor.
+                    if _path_identity(seed) is not None:
+                        self._quarantine_seed(snapshot.key, "seed generation or shape did not match metadata", meta)
+                        context.status["state"] = "corruptSeedCold"
                     return context
                 if not valid_seed:
                     return context
@@ -1258,7 +1555,7 @@ class BuildCacheManager:
     @staticmethod
     def _sanitize_seed(build_dir: Path) -> None:
         deadline = BuildCacheManager._tree_deadline_seconds(build_dir)
-        for relative in ("xcode", "xcode-custom", ".conductor-cache-provenance.json"):
+        for relative in ("xcode", "xcode-custom", "measure", "swiftbuild", ".conductor-cache-provenance.json"):
             target = build_dir / relative
             if target.is_dir() and not target.is_symlink():
                 shutil.rmtree(target, ignore_errors=True)
@@ -1355,6 +1652,8 @@ class BuildCacheManager:
                 self._sanitize_seed(temporary / ".build")
                 _atomic_write_json(temporary / ".generation.json", {"key": key, "generation": next_generation})
                 size = self._disk_usage_bytes(temporary / ".build")
+                if size > self._retention_limit_bytes():
+                    return {"state": "publicationSkipped", "reason": "seed exceeds cache budget", "sizeBytes": size}
                 source_head = self._source_head(self.repo_root)
                 meta = {
                     "schemaVersion": BUILD_CACHE_SCHEMA_VERSION,
@@ -1398,56 +1697,204 @@ class BuildCacheManager:
                 if publication_committed and previous.exists():
                     with contextlib.suppress(OSError):
                         self._remove_owned_temporary(previous)
-        retention = self.enforce_retention(context.snapshot.toolchain_signature)
+        try:
+            retention = self.enforce_retention()
+        except (ConductorError, OSError) as exc:
+            retention = {"error": str(exc)[:500]}
         return {"state": "published", "key": key, "generation": next_generation, "sizeBytes": size, "retention": retention}
 
-    def confirm_seeded_failure(self, key: str) -> Dict[str, Any]:
-        with self.key_lock(key, exclusive=True):
-            key_dir = self._key_dir(key)
-            meta = self._meta(key) or {"key": key, "generation": 0}
+    def confirm_seeded_failure(self, key: str, provenance: Dict[str, Any]) -> Dict[str, Any]:
+        key_dir = self._key_dir(key)
+        seed_path = provenance.get("seedPath")
+        # A running legacy daemon can invoke this updated wrapper with a legacy seed.
+        legacy_key_dir = self.cache_root / key
+        if seed_path == str(legacy_key_dir / "seed"):
+            key_dir = legacy_key_dir
+        seed = key_dir / "seed"
+        if seed_path != str(seed) or not all(
+            private_retention_directory(path)
+            for path in (self.cache_root, key_dir.parent, key_dir.parent / "locks", key_dir)
+        ):
+            return {"suspectBookkeepingSkipped": "unrecognized seed namespace"}
+        generation = provenance.get("generation")
+        with self._key_lock_at(key_dir, exclusive=True):
+            meta = read_storage_record(key_dir / "meta.json")
+            if (
+                provenance.get("schemaVersion") != BUILD_CACHE_SCHEMA_VERSION
+                or type(generation) is not int
+                or meta.get("key") != key
+                or meta.get("generation") != generation
+                or not self._validate_seed_at(key, meta, seed)
+            ):
+                return {"suspectBookkeepingSkipped": "seed generation changed or was removed"}
             count = int(meta.get("suspectCount") or 0) + 1
             meta["suspectCount"] = count
             meta["lastSuspectAt"] = self._clock()
             quarantined = False
-            seed = key_dir / "seed"
-            if count >= 2 and seed.exists() and not seed.is_symlink():
+            if count >= 2:
                 quarantine = key_dir / f"suspect-{int(self._clock())}-{uuid.uuid4().hex[:8]}"
                 os.replace(seed, quarantine)
                 shutil.rmtree(quarantine, ignore_errors=True)
                 meta["quarantinedAt"] = self._clock()
                 quarantined = True
-            ensure_private_dir(key_dir)
             _atomic_write_json(key_dir / "meta.json", meta)
             return {"suspectCount": count, "quarantined": quarantined}
 
-    def enforce_retention(self, current_toolchain_signature: str) -> Dict[str, Any]:
-        self._ensure_store_dirs()
-        hygiene = self._sweep_stranded_store_temporaries()
+    def enforce_retention(self, *, dry_run: bool = False) -> Dict[str, Any]:
+        roots = self._retention_roots()
+        if dry_run or not roots:
+            return self._scan_retention(roots, dry_run=dry_run)
+        # Serialize budget calculations among updated daemons without waiting.
+        # Older daemons still coordinate mutations through the persistent key locks.
+        guard = self.cache_root / "retention.lock"
         try:
-            limit = int(self.env.get("REPOPROMPT_DEV_BUILD_CACHE_LIMIT_BYTES") or BUILD_CACHE_DEFAULT_LIMIT_BYTES)
+            descriptor = os.open(guard, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            os.close(descriptor)
+        try:
+            with existing_storage_lock(guard):
+                return self._scan_retention(roots, dry_run=False)
+        except BlockingIOError:
+            return {"storePath": str(self.store_root), "deferred": "retention lock busy", "reclaimedBytes": 0}
+
+    def _retention_roots(self) -> List[Path]:
+        if not self._retention_scope_valid or not private_retention_directory(self.cache_root):
+            return []
+        return [root for root in (self.cache_root, self.store_root)
+                if private_retention_directory(root) and private_retention_directory(root / "locks")]
+
+    def _retention_limit_bytes(self) -> int:
+        try:
+            return max(0, int(self.env.get("REPOPROMPT_DEV_BUILD_CACHE_LIMIT_BYTES") or BUILD_CACHE_DEFAULT_LIMIT_BYTES))
         except ValueError:
-            limit = BUILD_CACHE_DEFAULT_LIMIT_BYTES
-        rows: List[Tuple[bool, float, int, str]] = []
-        for child in self.store_root.iterdir():
-            if not child.is_dir() or not re.fullmatch(r"[0-9a-f]{64}", child.name):
+            return BUILD_CACHE_DEFAULT_LIMIT_BYTES
+
+    @classmethod
+    def _obsolete_source(cls, checkout: Path, source: Any, deadline: float) -> bool:
+        if not isinstance(source, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", source):
+            return False
+        # These are read-only local probes. An unavailable or ambiguous history
+        # is not evidence that a checkout's seed has become obsolete.
+        def git(*args: str, stdin: bytes = b"") -> bytes:
+            return cls._checkout_git(checkout, deadline, *args, stdin=stdin)
+
+        try:
+            if git("rev-parse", "--show-toplevel").removesuffix(b"\n") != os.fsencode(checkout):
+                return False
+            kind = git("cat-file", "--batch-check=%(objecttype)", stdin=source.encode() + b"\n").strip()
+            if kind == source.encode() + b" missing":
+                return True
+            if kind != b"commit":
+                return False
+            ahead = git("rev-list", "--count", f"--max-count={BUILD_CACHE_MAX_BEHIND_COMMITS + 1}",
+                        "HEAD", "--not", source)
+            return int(ahead) > BUILD_CACHE_MAX_BEHIND_COMMITS
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return False
+
+    def _scan_retention(self, roots: List[Path], *, dry_run: bool) -> Dict[str, Any]:
+        limit = self._retention_limit_bytes()
+        result: Dict[str, Any] = {
+            "storePath": str(self.cache_root), "limitBytes": limit, "remainingBytes": 0,
+            "reclaimableBytes": 0, "reclaimedBytes": 0, "evictedKeys": [], "skippedKeys": 0,
+            "strandedTemporariesRemoved": 0,
+        }
+        rows = []
+        newest: Dict[str, Tuple[float, Path]] = {}
+        history: Dict[Tuple[str, str], bool] = {}
+        history_deadline = time.monotonic() + BUILD_CACHE_HISTORY_SCAN_SECONDS
+        for child in (item for root in roots for item in root.iterdir()):
+            if not HASHED_STORAGE_NAME.fullmatch(child.name) or not private_retention_directory(child):
                 continue
-            meta = self._meta(child.name) or {}
-            rows.append((meta.get("toolchainSignature") == current_toolchain_signature, float(meta.get("lastUsedAt") or 0.0), int(meta.get("sizeBytes") or 0), child.name))
-        total = sum(row[2] for row in rows)
-        evicted: List[str] = []
-        for _same_toolchain, _used, size, key in sorted(rows):
-            if total <= max(0, limit):
-                break
+            seed = child / "seed"
+            meta = read_storage_record(child / "meta.json")
+            if meta.get("key") == child.name and meta.get("schemaVersion") == BUILD_CACHE_SCHEMA_VERSION:
+                if not dry_run:
+                    result["strandedTemporariesRemoved"] += self._expire_cache_temporaries(child)
+            if _path_identity(seed) is None:
+                continue  # A generation floor can outlive its seed.
+            used = meta.get("lastUsedAt")
+            size = meta.get("sizeBytes")
+            if not (
+                meta.get("key") == child.name and meta.get("schemaVersion") == BUILD_CACHE_SCHEMA_VERSION
+                and type(size) is int and size >= 0 and type(used) in (int, float)
+                and 0 < used < float("inf") and private_retention_directory(child / "seed")
+                and self._validate_seed_at(child.name, meta, seed)
+            ):
+                result["skippedKeys"] += 1
+                continue
+            compatibility = meta.get("compatibility")
+            checkout = compatibility.get("checkoutPath") if isinstance(compatibility, dict) else None
+            known_checkout = isinstance(checkout, str) and bool(checkout) and Path(checkout).is_absolute()
+            obsolete = child.parent == self.cache_root or not known_checkout
+            if not obsolete:
+                try:
+                    Path(checkout).lstat()
+                except FileNotFoundError:
+                    obsolete = True
+                except (OSError, ValueError):
+                    pass
+                source = meta.get("sourceHead")
+                if not obsolete and isinstance(source, str):
+                    identity = (checkout, source)
+                    if identity not in history:
+                        history[identity] = self._obsolete_source(Path(checkout), source, history_deadline)
+                    obsolete = history[identity]
+                if not obsolete:
+                    newest[checkout] = max(newest.get(checkout, (0, child)), (used, child))
+            rows.append((not obsolete, used, child, size, meta))
+        preferred = {child for _, child in newest.values()}
+        total = sum(row[3] for row in rows)
+        cutoff = self._clock() - BUILD_CACHE_RETENTION_SECONDS
+        # Remove obsolete seeds regardless of size; under pressure, keep the
+        # newest seed for each extant checkout ahead of redundant generations.
+        ordered = sorted(rows, key=lambda row: (row[0], row[1] >= cutoff, row[2] in preferred, row[1], row[2]))
+        for compatible, used, key_dir, size, snapshot in ordered:
+            key = key_dir.name
+            if compatible and used >= cutoff and total <= limit:
+                continue
             try:
-                with self.key_lock(key, exclusive=True, nonblocking=True):
-                    key_dir = self._key_dir(key)
-                    if key_dir.exists() and not key_dir.is_symlink():
-                        shutil.rmtree(key_dir)
+                with existing_storage_lock(key_dir.parent / "locks" / f"{key}.lock"):
+                    seed = key_dir / "seed"
+                    if not (
+                        private_retention_directory(key_dir) and private_retention_directory(seed)
+                        and read_storage_record(key_dir / "meta.json") == snapshot and self._validate_seed_at(key, snapshot, seed)
+                    ):
+                        result["skippedKeys"] += 1
+                        continue
+                    result["reclaimableBytes"] += size
+                    if not dry_run:
+                        # Keep the metadata (generation floor) and the flock inode.
+                        # Never recursively remove the key directory or its unknown siblings.
+                        retired = key_dir / f"seed.tmp-{uuid.uuid4().hex}"
+                        os.replace(seed, retired)
                         total -= size
-                        evicted.append(key)
-            except BlockingIOError:
-                continue
-        return {"limitBytes": limit, "remainingBytes": total, "evictedKeys": evicted, "hygiene": hygiene}
+                        shutil.rmtree(retired)
+                        result["reclaimedBytes"] += size
+                        result["evictedKeys"].append(key)
+                    else:
+                        total -= size
+            except OSError:
+                result["skippedKeys"] += 1
+        result["remainingBytes"] = total
+        return result
+
+    def _expire_cache_temporaries(self, key_dir: Path) -> int:
+        cutoff = self._clock() - STORAGE_SWEEP_INTERVAL
+        removed = 0
+        try:
+            with existing_storage_lock(key_dir.parent / "locks" / f"{key_dir.name}.lock"):
+                for child in key_dir.glob("seed.tmp-*"):
+                    if not self._is_store_temporary_name(child.name) or not private_retention_directory(child):
+                        continue
+                    if child.lstat().st_mtime < cutoff:
+                        shutil.rmtree(child)
+                        removed += 1
+        except OSError:
+            pass
+        return removed
 
     def status(self, limit: int = BUILD_CACHE_DIAGNOSTIC_MAX_ROWS) -> Dict[str, Any]:
         entries: List[Dict[str, Any]] = []
@@ -1483,10 +1930,20 @@ def machine_lock_dir() -> Path:
     return Path("/tmp") / f"repoprompt-ce-dev-locks-{uid}"
 
 
+@functools.lru_cache(maxsize=1)
+def default_global_heavy_slots() -> int:
+    try:
+        physical = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, stderr=subprocess.DEVNULL))
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        # Never opt into parallel heavy jobs when physical capacity is unknown.
+        return 1
+    return max(1, min(4, physical // (2 * HEAVY_RSS_UNIT_BYTES)))
+
+
 def configured_global_heavy_slots(env: Optional[Dict[str, str]] = None) -> int:
     raw = (env or os.environ).get("REPOPROMPT_DEV_HEAVY_SLOTS")
     if raw is None or raw == "":
-        return 1
+        return default_global_heavy_slots()
     try:
         slots = int(raw)
     except ValueError as exc:
@@ -1494,6 +1951,73 @@ def configured_global_heavy_slots(env: Optional[Dict[str, str]] = None) -> int:
     if slots < 1 or slots > MAX_GLOBAL_HEAVY_SLOTS:
         raise ConductorError(f"REPOPROMPT_DEV_HEAVY_SLOTS must be between 1 and {MAX_GLOBAL_HEAVY_SLOTS}")
     return slots
+
+
+def heavy_job_class(operation: str, args: Dict[str, Any]) -> str:
+    if operation == "test" and args.get("module"):
+        return f"module:{args['module']}"
+    if operation == "provider-test":
+        return "module:provider"
+    return "app-or-aggregate"
+
+
+def heavy_rss_history_path() -> Path:
+    return machine_lock_dir() / "heavy-rss-history.json"
+
+
+def read_heavy_rss_history() -> Dict[str, List[int]]:
+    try:
+        data = json.loads(heavy_rss_history_path().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("classes"), dict):
+        return {}
+    return {
+        name: [value for value in values if type(value) is int and value > 0][-HEAVY_RSS_HISTORY_LIMIT:]
+        for name, values in data["classes"].items()
+        if isinstance(name, str) and isinstance(values, list)
+    }
+
+
+def heavy_estimated_rss(operation: str, args: Dict[str, Any]) -> int:
+    samples = sorted(read_heavy_rss_history().get(heavy_job_class(operation, args), []))
+    if samples:
+        # Deterministic nearest-rank p90 with 384 MiB safety headroom.
+        return samples[math.ceil(0.9 * len(samples)) - 1] + HEAVY_RSS_UNIT_BYTES // 4
+    return HEAVY_RSS_UNIT_BYTES if heavy_job_class(operation, args).startswith("module:") else 5 * 1024**3
+
+
+def heavy_required_slots(operation: str, args: Dict[str, Any], env: Optional[Dict[str, str]]) -> int:
+    return max(1, min(configured_global_heavy_slots(env), math.ceil(
+        heavy_estimated_rss(operation, args) / HEAVY_RSS_UNIT_BYTES
+    )))
+
+
+def record_heavy_rss_sample(operation: str, args: Dict[str, Any], tree_bytes: int) -> None:
+    if tree_bytes <= 0:
+        return
+    root = machine_lock_dir()
+    ensure_private_dir(root)
+    lock_path = root / "heavy-rss-history.lock"
+    with lock_path.open("a+") as lock_file:
+        os.chmod(lock_path, 0o600)
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        classes = read_heavy_rss_history()
+        key = heavy_job_class(operation, args)
+        classes[key] = (classes.get(key, []) + [tree_bytes])[-HEAVY_RSS_HISTORY_LIMIT:]
+        temporary = root / f".heavy-rss-history.{uuid.uuid4().hex}.tmp"
+        try:
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump({"version": 1, "classes": classes}, stream, sort_keys=True)
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, heavy_rss_history_path())
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                temporary.unlink()
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def global_heavy_slot_paths(env: Optional[Dict[str, str]] = None) -> List[Path]:
@@ -1609,6 +2133,7 @@ class FairHeavyLease:
     lock_file: Any
     lock_path: Path
     waiter_id: str
+    extra_locks: Tuple[Tuple[Any, Path], ...] = ()
 
     def release(self) -> None:
         self.coordinator.release(self)
@@ -1628,6 +2153,10 @@ class FairHeavyAdmission:
     ) -> None:
         self.metadata = dict(metadata)
         self.env = dict(env or {})
+        self.required_slots = max(1, min(
+            configured_global_heavy_slots(self.env), int(self.metadata.get("requiredSlots") or configured_global_heavy_slots(self.env))
+        ))
+        self.reservation_bytes = int(self.metadata.get("reservationBytes") or self.required_slots * HEAVY_RSS_UNIT_BYTES)
         self._clock = clock
         self._on_warning = on_warning or (lambda _kind, _message: None)
         self._remote_process_snapshot: Optional[Dict[int, Tuple[int, str]]] = None
@@ -1858,10 +2387,25 @@ class FairHeavyAdmission:
                     "worktree": self.metadata.get("worktree"),
                     "enqueuedAt": now(),
                     "acquiredSlotPath": None,
+                    "acquiredSlotPaths": [],
+                    "requiredSlots": self.required_slots,
+                    "reservationBytes": self.reservation_bytes,
                     "notifySocketPath": str(self.notify_path),
                 }
             )
             self._write_queue(payload)
+
+    def _slots_for_waiter(self, waiter: Dict[str, Any]) -> int:
+        capacity = configured_global_heavy_slots(self.env)
+        reservation = waiter.get("reservationBytes")
+        if type(reservation) is int and reservation > 0:
+            return min(capacity, math.ceil(reservation / HEAVY_RSS_UNIT_BYTES))
+        # Legacy queue records used a single exclusive slot, regardless of
+        # how many slots the new daemon now advertises.
+        return capacity
+
+    def _weighted_eligible(self, ordered: List[Dict[str, Any]], index: int) -> bool:
+        return sum(self._slots_for_waiter(item) for item in ordered[:index + 1]) <= configured_global_heavy_slots(self.env)
 
     def _queue_snapshot(self) -> Tuple[Dict[str, Any], Dict[str, Any], int, List[Dict[str, Any]]]:
         with self._queue_lock():
@@ -1970,7 +2514,7 @@ class FairHeavyAdmission:
                 }
                 for item in ordered[: max(0, position - 1)]
             ]
-            eligible = position <= configured_global_heavy_slots(self.env)
+            eligible = self._weighted_eligible(ordered, position - 1)
             if eligible:
                 observed_at = self._clock()
                 if self._eligible_since is None:
@@ -1988,49 +2532,66 @@ class FairHeavyAdmission:
                 self._legacy_slot_holder_observed_at = None
             update(position, earlier)
             if eligible:
-                explained_slots = {
-                    str(item.get("acquiredSlotPath"))
-                    for item in ordered[: max(0, position - 1)]
-                    if item.get("state") == "acquired" and item.get("acquiredSlotPath")
-                }
-                observed_unexplained_holder = False
-                for slot_path in slot_paths:
-                    lock_file = slot_path.open("a+", encoding="utf-8")
-                    try:
-                        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError:
-                        lock_file.close()
-                        if str(slot_path) not in explained_slots and not observed_unexplained_holder:
-                            self._observe_legacy_slot_holder(slot_path)
-                            observed_unexplained_holder = True
-                        continue
-                    except OSError as exc:
-                        lock_file.close()
-                        if exc.errno == errno.EINTR:
-                            continue
-                        raise
-                    with self._queue_lock():
-                        payload = self._load_queue()
-                        ordered_now = sorted(payload["waiters"], key=lambda item: int(item.get("sequence", 0)))
-                        matching = [item for item in ordered_now if item.get("waiterID") == self.waiter_id]
-                        eligible = bool(
-                            matching
-                            and matching[0].get("ownerPID") == self.owner_pid
-                            and matching[0].get("ownerStartToken") == self.owner_start
-                            and ordered_now.index(matching[0]) < configured_global_heavy_slots(self.env)
-                        )
-                        if eligible:
-                            matching[0]["state"] = "acquired"
-                            matching[0]["acquiredSlotPath"] = str(slot_path)
-                            payload["generation"] += 1
-                            self._write_queue(payload)
-                            write_display_lock_metadata(lock_file, self.metadata)
-                            self.legacy_slot_holder = None
-                            self._legacy_slot_holder_observed_at = None
-                            return FairHeavyLease(self, lock_file, slot_path, self.waiter_id)
-                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-                    lock_file.close()
-                if observed_unexplained_holder:
+                # Claim all reservation units under the queue lock. Partial flocks are
+                # released before another waiter can inspect the queue. An unexplained
+                # holder (older conductor or direct lock user) fences *all* new work.
+                with self._queue_lock():
+                    payload = self._load_queue()
+                    ordered_now = sorted(payload["waiters"], key=lambda item: int(item.get("sequence", 0)))
+                    matching = [item for item in ordered_now if item.get("waiterID") == self.waiter_id]
+                    still_eligible = bool(
+                        matching
+                        and matching[0].get("ownerPID") == self.owner_pid
+                        and matching[0].get("ownerStartToken") == self.owner_start
+                        and self._weighted_eligible(ordered_now, ordered_now.index(matching[0]))
+                    )
+                    if still_eligible:
+                        explained = {
+                            path
+                            for item in ordered_now
+                            if item.get("state") == "acquired"
+                            for path in (item.get("acquiredSlotPaths") or [item.get("acquiredSlotPath")])
+                            if path
+                        }
+                        held: List[Tuple[Any, Path]] = []
+                        unexplained = False
+                        committed = False
+                        try:
+                            for slot_path in slot_paths:
+                                lock_file = slot_path.open("a+", encoding="utf-8")
+                                try:
+                                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                except BlockingIOError:
+                                    lock_file.close()
+                                    if str(slot_path) not in explained:
+                                        self._observe_legacy_slot_holder(slot_path)
+                                        unexplained = True
+                                    continue
+                                held.append((lock_file, slot_path))
+                            if not unexplained and len(held) >= self.required_slots:
+                                selected = held[:self.required_slots]
+                                for extra_file, _ in held[self.required_slots:]:
+                                    fcntl.flock(extra_file.fileno(), fcntl.LOCK_UN)
+                                    extra_file.close()
+                                held = selected
+                                matching[0]["state"] = "acquired"
+                                matching[0]["acquiredSlotPath"] = str(selected[0][1])
+                                matching[0]["acquiredSlotPaths"] = [str(path) for _, path in selected]
+                                payload["generation"] += 1
+                                self._write_queue(payload)
+                                for lock_file, _ in selected:
+                                    write_display_lock_metadata(lock_file, self.metadata)
+                                self.legacy_slot_holder = None
+                                self._legacy_slot_holder_observed_at = None
+                                committed = True
+                                return FairHeavyLease(self, selected[0][0], selected[0][1],
+                                                      self.waiter_id, tuple(selected[1:]))
+                        finally:
+                            if not committed:
+                                for lock_file, _ in held:
+                                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                                    lock_file.close()
+                if self.legacy_slot_holder:
                     update(position, earlier)
             self.notify_socket.settimeout(self.current_rescan_seconds)
             with contextlib.suppress(socket.timeout, BlockingIOError, OSError):
@@ -2050,14 +2611,15 @@ class FairHeavyAdmission:
     def release(self, lease: FairHeavyLease) -> None:
         if lease.waiter_id != self.waiter_id:
             raise ConductorError("refusing to release a different global-heavy waiter")
-        with contextlib.suppress(OSError):
-            lease.lock_file.seek(0)
-            lease.lock_file.truncate()
-            lease.lock_file.flush()
-        with contextlib.suppress(OSError):
-            fcntl.flock(lease.lock_file.fileno(), fcntl.LOCK_UN)
-        with contextlib.suppress(OSError):
-            lease.lock_file.close()
+        for lock_file, _ in ((lease.lock_file, lease.lock_path), *lease.extra_locks):
+            with contextlib.suppress(OSError):
+                lock_file.seek(0)
+                lock_file.truncate()
+                lock_file.flush()
+            with contextlib.suppress(OSError):
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                lock_file.close()
         try:
             self._remove_own_waiter()
         finally:
@@ -2263,6 +2825,7 @@ def process_start_token(pid: int) -> Optional[str]:
     try:
         completed = subprocess.run(
             ["ps", "-p", str(pid), "-o", "lstart="],
+            env={**os.environ, "LC_ALL": "C", "LANG": "C"},
             text=True,
             capture_output=True,
             timeout=2.0,
@@ -2279,6 +2842,7 @@ def process_table_snapshot() -> Optional[Dict[int, Tuple[int, str]]]:
     try:
         completed = subprocess.run(
             ["ps", "-axo", "pid=,ppid=,lstart="],
+            env={**os.environ, "LC_ALL": "C", "LANG": "C"},
             text=True,
             capture_output=True,
             timeout=2.0,
@@ -2309,6 +2873,7 @@ def process_command_snapshot(pids: Sequence[int]) -> Dict[int, str]:
     try:
         completed = subprocess.run(
             ["ps", "-ww", "-p", ",".join(str(pid) for pid in selected), "-o", "pid=,command="],
+            env={**os.environ, "LC_ALL": "C", "LANG": "C"},
             text=True,
             capture_output=True,
             timeout=2.0,
@@ -2337,6 +2902,7 @@ def process_command(pid: int) -> str:
     try:
         completed = subprocess.run(
             ["ps", "-ww", "-p", str(pid), "-o", "command="],
+            env={**os.environ, "LC_ALL": "C", "LANG": "C"},
             text=True,
             capture_output=True,
             timeout=2.0,
@@ -2396,10 +2962,193 @@ def now() -> float:
     return time.time()
 
 
+def read_storage_record(path: Path) -> Dict[str, Any]:
+    info = owned_storage_file(path)
+    if info is None or info.st_size > 64 * 1024:
+        return {}
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if (info.st_dev, info.st_ino) != (opened.st_dev, opened.st_ino):
+                return {}
+            value = json.loads(stream.read(64 * 1024 + 1))
+            return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def registered_checkout_hashes(repo_root: Path) -> Optional[set[str]]:
+    try:
+        listing = subprocess.run(
+            ["git", "worktree", "list", "--porcelain", "-z"], cwd=repo_root,
+            capture_output=True, check=True, timeout=5,
+        )
+        return {
+            hashlib.sha256(os.fsencode(Path(os.fsdecode(field[9:])).resolve())).hexdigest()
+            for field in listing.stdout.split(b"\0") if field.startswith(b"worktree ")
+            and Path(os.fsdecode(field[9:])).is_dir()
+        }
+    except (OSError, subprocess.SubprocessError, RuntimeError):
+        return None
+
+
+def sweep_ticket_artifacts(
+    jobs_dir: Path, cutoff: float, *, dry_run: bool,
+    protected: frozenset[str] = frozenset(), require_receipt: bool = False,
+) -> Tuple[int, int]:
+    if not private_retention_directory(jobs_dir):
+        return 0, 0
+    groups: Dict[str, Dict[str, Tuple[Path, os.stat_result]]] = {}
+    blocked = set(protected)
+    for child in jobs_dir.iterdir():
+        match = JOB_STORAGE_NAME.fullmatch(child.name)
+        if not match:
+            continue
+        ticket, kind = match.groups()
+        info = owned_storage_file(child)
+        if info is None or info.st_mtime >= cutoff:
+            blocked.add(ticket)
+        else:
+            groups.setdefault(ticket, {})[kind] = (child, info)
+    files = size = 0
+    for ticket, group in groups.items():
+        if ticket in blocked:
+            continue
+        if require_receipt:
+            receipt = read_storage_record(jobs_dir / f"{ticket}.timing.json")
+            state = receipt.get("state")
+            if (
+                receipt.get("schemaVersion") != 1 or receipt.get("ticket") != ticket
+                or not isinstance(state, str) or state not in TERMINAL_STATES
+            ):
+                continue
+        # Leave the receipt until last, so an interrupted legacy cleanup is retryable.
+        for kind in sorted(group, key=lambda name: name == "timing.json"):
+            child, info = group[kind]
+            current = owned_storage_file(child)
+            if current is None or (current.st_ino, current.st_dev, current.st_mtime_ns, current.st_size) != (
+                info.st_ino, info.st_dev, info.st_mtime_ns, info.st_size,
+            ):
+                break
+            try:
+                if not dry_run:
+                    child.unlink()
+            except OSError:
+                break
+            files += 1
+            size += info.st_blocks * 512
+    return files, size
+
+
+def sweep_sibling_storage(paths: Paths, *, dry_run: bool) -> Dict[str, Any]:
+    result: Dict[str, Any] = {"files": 0, "bytes": 0, "buckets": 0, "skippedBuckets": 0}
+    root = default_conductor_root()
+    if paths.state_dir != root / paths.repo_hash or not private_retention_directory(root) or root.resolve() != root:
+        return result
+    registered = registered_checkout_hashes(paths.repo_root)
+    if registered is None:
+        result["deferred"] = "checkout registration unavailable"
+        return result
+    cutoff = now() - TERMINAL_RETENTION_SECONDS
+    for bucket in root.iterdir():
+        if not HASHED_STORAGE_NAME.fullmatch(bucket.name) or not private_retention_directory(bucket):
+            continue
+        if bucket == paths.state_dir and not dry_run:
+            continue
+        socket = Path("/tmp") / f"conductor-{os.getuid()}" / f"{bucket.name[:16]}.sock"
+        try:
+            with existing_storage_lock(bucket / "daemon.start.lock"):
+                # A startup holds this lock until the daemon has published its PID,
+                # metadata and registry, including when the socket is overridden.
+                if any(_path_identity(path) is not None for path in (
+                    bucket / "daemon.pid", bucket / "daemon.json", bucket / "running-processes.json", socket,
+                )):
+                    result["skippedBuckets"] += 1
+                    continue
+                identity_path = bucket / "checkout.json"
+                legacy = _path_identity(identity_path) is None
+                require_receipt = legacy or bucket.name in registered
+                if not legacy:
+                    identity = read_storage_record(identity_path)
+                    checkout = identity.get("checkoutPath")
+                    if not (
+                        identity.get("schemaVersion") == 1 and isinstance(checkout, str)
+                        and Path(checkout).is_absolute()
+                        and hashlib.sha256(checkout.encode("utf-8")).hexdigest() == bucket.name
+                    ):
+                        result["skippedBuckets"] += 1
+                        continue
+                    try:
+                        Path(checkout).lstat()
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        # An extant checkout may be used again. Expire only
+                        # demonstrably terminal output, never incomplete jobs.
+                        require_receipt = True
+                files, size = sweep_ticket_artifacts(
+                    bucket / "jobs", cutoff, dry_run=dry_run, require_receipt=require_receipt,
+                )
+                if files:
+                    result["files"] += files
+                    result["bytes"] += size
+                    result["buckets"] += 1
+        except (OSError, ValueError):
+            result["skippedBuckets"] += 1
+    return result
+
+
 def iso_timestamp(ts: Optional[float]) -> Optional[str]:
     if ts is None:
         return None
     return time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(ts))
+
+
+def job_timing_record_path(log_path: Path) -> Path:
+    return log_path.with_suffix(JOB_TIMING_RECORD_SUFFIX)
+
+
+def job_timing_record_log_name(name: str) -> Optional[str]:
+    """Return the job log name that owns a `<ticket>.timing.json` record, else None."""
+    if not name.endswith(JOB_TIMING_RECORD_SUFFIX):
+        return None
+    return name[: -len(JOB_TIMING_RECORD_SUFFIX)] + ".log"
+
+
+def phase_timing_segments(marks: Dict[str, float], build_reported_seconds: Optional[float]) -> Dict[str, float]:
+    """Derive per-phase durations (seconds) from phase marks; segments with a missing endpoint are omitted."""
+    segments: Dict[str, float] = {}
+
+    def span(name: str, start: Optional[float], end: Optional[float]) -> None:
+        if start is not None and end is not None:
+            segments[name] = round(max(0.0, end - start), 3)
+
+    get = marks.get
+    span("queueSeconds", get("queued"), get("laneAdmitted"))
+    span("buildCachePrepareSeconds", get("buildCachePrepareStarted"), get("buildCachePrepareFinished"))
+    span("heavySlotWaitSeconds", get("heavySlotWaitStarted"), get("heavySlotAcquired"))
+    launch_from = [
+        value
+        for value in (get("laneAdmitted"), get("buildCachePrepareFinished"), get("heavySlotAcquired"))
+        if value is not None
+    ]
+    span("launchSeconds", max(launch_from) if launch_from else None, get("processStarted"))
+    span("processToBuildCompleteSeconds", get("processStarted"), get("buildCompleted"))
+    if build_reported_seconds is not None:
+        segments["buildReportedSeconds"] = round(build_reported_seconds, 3)
+        if "processToBuildCompleteSeconds" in segments:
+            segments["preBuildSeconds"] = round(
+                max(0.0, segments["processToBuildCompleteSeconds"] - build_reported_seconds), 3
+            )
+    span("buildCompleteToFirstTestSeconds", get("buildCompleted"), get("firstTestStarted"))
+    span("processToFirstTestSeconds", get("processStarted"), get("firstTestStarted"))
+    span("testSeconds", get("firstTestStarted"), get("processFinished"))
+    span("processSeconds", get("processStarted"), get("processFinished"))
+    span("finalizeSeconds", get("processFinished"), get("cachePublicationStarted") or get("finished"))
+    span("cachePublicationSeconds", get("cachePublicationStarted"), get("cachePublicationFinished"))
+    span("totalSeconds", get("queued"), get("finished"))
+    return segments
 
 
 def terminal_exit_code(payload: Dict[str, Any]) -> int:
@@ -2841,7 +3590,7 @@ def job_consumes_unlaned_capacity(operation: str, lanes: Sequence[str]) -> bool:
 
 
 def operation_requires_global_heavy_slot(operation: str, args: Dict[str, Any]) -> bool:
-    if operation in {"swift-build", "build", "package", "test", "provider-test", "install-debug-cli"}:
+    if operation in {"swift-build", "build", "package", "test", "ci-build-tests", "provider-test", "install-debug-cli"}:
         return True
     if operation in {"sleep", "fake-sleep"} and "build" in set(args.get("lanes") or []):
         return True
@@ -2933,6 +3682,7 @@ class Job:
     global_heavy_legacy_slot_holder: Optional[Dict[str, Any]] = None
     global_heavy_admission_state: str = "notRequired"
     global_heavy_queue_position: Optional[int] = None
+    global_heavy_required_slots: Optional[int] = None
     global_heavy_waiter_id: Optional[str] = None
     global_heavy_rescan_seconds: Optional[float] = None
     exit_code: Optional[int] = None
@@ -2961,6 +3711,7 @@ class Job:
     output_summary: Optional[Dict[str, Any]] = None
     summary_generation: int = 0
     summary_in_flight: bool = False
+    waiter_count: int = 0
     infrastructure_warnings: List[Dict[str, Any]] = dataclasses.field(default_factory=list)
     log_sequence: int = 0
     log_flushed_sequence: int = 0
@@ -2973,6 +3724,97 @@ class Job:
     tail_bytes: int = 0
     build_cache: Dict[str, Any] = dataclasses.field(default_factory=dict)
     tail: Deque[str] = dataclasses.field(default_factory=lambda: deque(maxlen=LOG_TAIL_LINES))
+    phase_marks: Dict[str, float] = dataclasses.field(default_factory=dict)
+    build_reported_seconds: Optional[float] = None
+    build_complete_count: int = 0
+    peak_rss: Dict[str, Any] = dataclasses.field(default_factory=dict)
+
+    def observe_rss_sample(self, sample: Dict[str, Any]) -> None:
+        """Fold one process-tree RSS sample into the job's peaks."""
+        peak = self.peak_rss
+        peak["samples"] = int(peak.get("samples", 0)) + 1
+        peak["sampleIntervalSeconds"] = JOB_RSS_SAMPLE_INTERVAL_SECONDS
+        if int(sample["treeBytes"]) > int(peak.get("treeBytes", -1)):
+            peak["treeBytes"] = int(sample["treeBytes"])
+            peak["treeProcesses"] = int(sample["processes"])
+        if int(sample["largestBytes"]) > int(peak.get("largestProcessBytes", -1)):
+            peak["largestProcessBytes"] = int(sample["largestBytes"])
+            peak["largestProcessName"] = str(sample["largestName"])
+
+    def mark_phase(self, name: str, at: Optional[float] = None) -> None:
+        """Record the first time a timing mark is reached; later calls keep the original time."""
+        if name not in JOB_TIMING_MARKS:
+            raise ConductorError(f"invalid job timing mark '{name}'")
+        self.phase_marks.setdefault(name, now() if at is None else at)
+
+    def observe_output_timing(self, text: str, at: Optional[float] = None) -> None:
+        """Derive build/test marks from process output lines as conductor receives them.
+
+        `buildCompleted` tracks the last `Build complete!` before the first test starts, so a
+        cold cache retry or a second build step reports the build that the tests actually used.
+        """
+        if "firstTestStarted" in self.phase_marks:
+            return
+        if "Build complete!" not in text and "started" not in text and "retrying cold" not in text:
+            return
+        observed_at = now() if at is None else at
+        for raw_line in text.splitlines():
+            line = XCTEST_ANSI_SGR_RE.sub("", raw_line).strip()
+            build = TIMING_BUILD_COMPLETE_RE.search(line)
+            if build is not None:
+                self.phase_marks["buildCompleted"] = observed_at
+                self.build_reported_seconds = float(build.group(1))
+                self.build_complete_count += 1
+            elif TIMING_FIRST_TEST_RE.match(line):
+                self.mark_phase("firstTestStarted", observed_at)
+                return
+            elif TIMING_COLD_RETRY_TEXT in line:
+                self.mark_phase("cacheColdRetryStarted", observed_at)
+
+    def phase_timings(self) -> Dict[str, Any]:
+        marks: Dict[str, float] = {}
+        derived = {
+            "queued": self.created_at,
+            "laneAdmitted": self.started_at,
+            "processStarted": self.process_started_at,
+            "processFinished": self.process_finished_at,
+            "finished": self.finished_at,
+        }
+        for name in JOB_TIMING_MARKS:
+            value = derived.get(name) if name in derived else self.phase_marks.get(name)
+            if value is not None:
+                marks[name] = value
+        timings: Dict[str, Any] = {
+            "schemaVersion": JOB_TIMING_SCHEMA_VERSION,
+            "marks": marks,
+            "segments": phase_timing_segments(marks, self.build_reported_seconds),
+            "buildCompleteCount": self.build_complete_count,
+            "outputMarksAreReceiptTimes": True,
+        }
+        if self.peak_rss:
+            timings["peakRss"] = dict(self.peak_rss)
+        return timings
+
+    def timing_record(self) -> Dict[str, Any]:
+        """Compact persisted record (`<ticket>.timing.json`) for retroactive timing analysis."""
+        build_cache = {
+            key: self.build_cache[key]
+            for key in ("state", "seeded", "cloneSeconds")
+            if key in self.build_cache
+        }
+        publication = self.build_cache.get("publication")
+        if isinstance(publication, dict) and "state" in publication:
+            build_cache["publicationState"] = publication["state"]
+        return {
+            "schemaVersion": JOB_TIMING_SCHEMA_VERSION,
+            "ticket": self.ticket,
+            "operation": self.operation,
+            "operationLabel": operation_display_name(self.operation, self.args),
+            "state": self.state,
+            "exitCode": self.exit_code,
+            "buildCache": build_cache,
+            "phaseTimings": self.phase_timings(),
+        }
 
     def to_payload(self, include_tail: bool = True, include_summary: bool = True) -> Dict[str, Any]:
         queue_wait_seconds = None
@@ -3018,6 +3860,7 @@ class Job:
                 "displayOnly": True,
                 "state": self.global_heavy_admission_state,
                 "configuredSlots": configured_global_heavy_slots(self.env),
+                "requiredSlots": self.global_heavy_required_slots,
                 "queuePosition": self.global_heavy_queue_position,
                 "waiterID": self.global_heavy_waiter_id,
                 "rescanSeconds": self.global_heavy_rescan_seconds,
@@ -3052,6 +3895,7 @@ class Job:
             "lastProgressObservedAt": self.xctest_last_progress_observed_at,
             "diagnosticPaths": [str(path) for path in self.diagnostic_paths],
             "buildCache": dict(self.build_cache),
+            "phaseTimings": self.phase_timings(),
         }
         if self.diagnostics:
             payload["diagnostics"] = list(self.diagnostics)
@@ -3088,6 +3932,7 @@ class OperationRegistry:
         "REPOPROMPT_DEBUG_CLI_INSTALL_PATH",
     ]
     BUILD_ENV_KEYS = [
+        "TYPECHECK_RATCHET_ENFORCE",
         "PATH",
         "DEVELOPER_DIR",
         "TOOLCHAINS",
@@ -3101,6 +3946,7 @@ class OperationRegistry:
         "SWIFTFLAGS",
         "TMPDIR",
         "HOME",
+        "CFFIXED_USER_HOME",
         "USER",
         "LOGNAME",
         "SHELL",
@@ -3109,6 +3955,7 @@ class OperationRegistry:
         "LC_CTYPE",
         "REPOPROMPT_CODEX_ARCH",
         "REPOPROMPT_CODEX_CACHE_ROOT",
+        "REPOPROMPT_CLEAN_PUBLIC_SWIFTPM_BUILDS",
     ]
     STYLE_ENV_KEYS = [
         "GITHUB_ACTIONS",
@@ -3118,23 +3965,16 @@ class OperationRegistry:
         "HOMEBREW_CACHE",
     ]
     TEST_ENV_KEYS = [
-        "RPCE_ENABLE_BENCHMARK_TESTS",
+        "REPOPROMPT_RUN_INTERACTIVE_MENU_TESTS",
         "RPCE_RUN_CODEMAP_E2E",
         "RPCE_RUN_SCALE_TESTS",
-        "RP_RUN_SWIFT_CODEMAP_PIPELINE_BENCHMARK",
-        "RP_RUN_TYPESCRIPT_CODEMAP_REFERENCE",
-        "RP_TYPESCRIPT_CODEMAP_REFERENCE_MODE",
-        "RP_TYPESCRIPT_CODEMAP_TS_REFERENCE_PATH",
-        "RP_TYPESCRIPT_CODEMAP_TSX_REFERENCE_PATH",
-        "RP_SWIFT_CODEMAP_ALLOWED_REMOVED_CAPTURES",
-        "RP_SWIFT_CODEMAP_REFERENCE_MODE",
-        "RP_SWIFT_CODEMAP_REFERENCE_PATH",
+        "REPOPROMPT_EXECUTION_LOCATION_UI_SMOKE_WAIT",
+        "REPOPROMPT_EXECUTION_LOCATION_UI_SMOKE_CYCLES",
     ]
     CONDUCTOR_ENV_KEYS = [
         "REPOPROMPT_DEV_HEAVY_SLOTS",
         "REPOPROMPT_DEV_BUILD_CACHE_DIR",
         "REPOPROMPT_DEV_BUILD_CACHE_DISABLE",
-        "REPOPROMPT_DEV_BUILD_CACHE_LIMIT_BYTES",
     ]
     TELEMETRY_ENV_KEYS = [
         "REPOPROMPT_ENABLE_SENTRY",
@@ -3146,6 +3986,11 @@ class OperationRegistry:
         "REPOPROMPT_SENTRY_UPLOAD_WAIT",
         "SENTRY_URL",
     ]
+    REMOTE_NETWORKING_ENV_KEYS = [
+        "REPOPROMPT_REMOTE_NETWORKING_PATH",
+        "REPOPROMPT_IROH_LOCAL_ARTIFACT",
+        "REPOPROMPT_IROH_USE_LOCAL_ARTIFACT",
+    ]
     PASSTHROUGH_ENV_KEYS = sorted(
         set(
             SIGNING_ENV_KEYS
@@ -3155,6 +4000,7 @@ class OperationRegistry:
             + TEST_ENV_KEYS
             + CONDUCTOR_ENV_KEYS
             + TELEMETRY_ENV_KEYS
+            + REMOTE_NETWORKING_ENV_KEYS
         )
     )
 
@@ -3232,17 +4078,33 @@ class OperationRegistry:
         if operation == "swift-build":
             product = args.get("product")
             lanes = ["build"]
+            measurement = measurement_build_args(self.repo_root, args)
             if product == "all":
+                if measurement:
+                    raise ConductorError("measurement builds need a single --product")
                 return self._internal_argv("swift_build_all", {}), lanes, cwd, env, effective_timeout
-            return ["swift", "build", "--product", str(product)], lanes, cwd, env, effective_timeout
+            return ["swift", "build", "--product", str(product), *measurement], lanes, cwd, env, effective_timeout
         if operation == "build":
             return [script("package_app.sh"), "debug"], ["build", "debugArtifact"], cwd, env, effective_timeout
         if operation == "package":
             config = str(args.get("config"))
             lanes = ["build", "debugArtifact"] + (["release"] if config == "release" else [])
             return [script("package_app.sh"), config], lanes, cwd, env, effective_timeout
+        if operation == "ci-build-tests":
+            return [sys.executable, script("modularization_ci_build.py")], ["build"], cwd, env, effective_timeout
+        if operation == "ci-shard":
+            return [sys.executable, script("ci_app_test_runner.py"), "--skip-build",
+                    "--shard-count", str(args["shardCount"]), "--shard-index", str(args["shardIndex"])], ["build"], cwd, env, effective_timeout
         if operation == "test":
-            argv = ["swift", "test"]
+            argv = [sys.executable, script("ci_app_test_runner.py"), "--local"]
+            measurement = measurement_build_args(self.repo_root, args)
+            if measurement and args.get("module"):
+                raise ConductorError("--scratch applies to the aggregate path; --module has its own scratch path")
+            if measurement:
+                argv.extend(["--scratch-path", measurement[1]])
+                argv.extend(f"--build-arg={value}" for value in measurement[2:])
+            if args.get("module"):
+                argv.extend(["--module", str(args["module"])])
             if args.get("testProduct"):
                 argv.extend(["--test-product", str(args["testProduct"])])
             if args.get("filter"):
@@ -3445,10 +4307,14 @@ class DaemonState:
         self._daemon_start_token = read_daemon_metadata(paths).get("processStart")
         self._running_registry_generation = 0
         self._retention_generation = 0
+        self._storage_sweep_pending = False
+        self._next_storage_sweep = 0.0
+        self._storage_retention: Dict[str, Any] = {}
         self._registry_publish_lock = threading.Lock()
         self._cache_write_lock = threading.Lock()
         self._cache_write_active_ticket: Optional[str] = None
         self.build_cache: Optional[BuildCacheManager] = None
+        self._observed_cache_roots: Deque[Path] = deque(maxlen=8)
         self._daemon_infrastructure_warnings: Deque[Dict[str, Any]] = deque(maxlen=MAX_INFRASTRUCTURE_WARNINGS)
         self._io_worker = ExternalIOWorker(self._record_io_worker_error)
         self._output_pump = ProcessOutputPump(
@@ -3457,14 +4323,25 @@ class DaemonState:
         )
 
     def _build_cache_manager(self, env: Optional[Dict[str, str]] = None) -> BuildCacheManager:
-        desired_env = dict(os.environ if env is None else env)
+        source = os.environ if env is None else env
+        desired_env = {key: source[key] for key in (
+            "REPOPROMPT_DEV_BUILD_CACHE_DIR", "REPOPROMPT_DEV_BUILD_CACHE_DISABLE",
+        ) if key in source}
         override = desired_env.get("REPOPROMPT_DEV_BUILD_CACHE_DIR")
         desired_root = (
             Path(override).expanduser().resolve()
             if override
             else (Path.home() / "Library" / "Application Support" / "RepoPrompt CE" / "Conductor" / "BuildCache").resolve()
         )
-        if self.build_cache is None or self.build_cache.store_root != desired_root:
+        # Retention is daemon policy, not a per-job input. A build may select a
+        # store, but cannot silently switch the budget applied to that store.
+        if override:
+            with self.condition:
+                if desired_root not in self._observed_cache_roots:
+                    self._observed_cache_roots.append(desired_root)
+        if "REPOPROMPT_DEV_BUILD_CACHE_LIMIT_BYTES" in os.environ:
+            desired_env["REPOPROMPT_DEV_BUILD_CACHE_LIMIT_BYTES"] = os.environ["REPOPROMPT_DEV_BUILD_CACHE_LIMIT_BYTES"]
+        if self.build_cache is None or self.build_cache.cache_root != desired_root or self.build_cache.env != desired_env:
             self.build_cache = BuildCacheManager(self.paths.repo_root, env=desired_env)
         return self.build_cache
 
@@ -3583,6 +4460,7 @@ class DaemonState:
                 "queuedJobs": queued_jobs,
                 "queueDepth": len(self.queue),
                 "retainedTerminalCount": terminal_count,
+                "storageRetention": dict(self._storage_retention),
                 "shutdownRequested": self.shutdown_requested,
                 "health": {
                     "state": "stopping" if self.shutdown_requested else ("degraded" if active_warnings else "healthy"),
@@ -3805,22 +4683,24 @@ class DaemonState:
         deadline = now() + timeout if timeout is not None else None
         with self.condition:
             job = self.resolve_job_locked(ticket, request_key)
-            while job.state not in TERMINAL_STATES:
-                remaining = None if deadline is None else deadline - now()
-                if remaining is not None and remaining <= 0:
-                    payload = self._job_payload_locked(job, include_tail=True)
-                    payload["waitTimedOut"] = True
-                    return payload
-                self.condition.wait(timeout=remaining if remaining is not None else 30.0)
-            if job.output_summary is not None:
+            job.waiter_count += 1
+        try:
+            with self.condition:
+                while job.state not in TERMINAL_STATES:
+                    remaining = None if deadline is None else deadline - now()
+                    if remaining is not None and remaining <= 0:
+                        payload = self._job_payload_locked(job, include_tail=True)
+                        payload["waitTimedOut"] = True
+                        return payload
+                    self.condition.wait(timeout=remaining if remaining is not None else 30.0)
+            self._refresh_output_summary(job)
+            with self.condition:
                 payload = self._job_payload_locked(job, include_tail=True)
                 payload["waitTimedOut"] = False
                 return payload
-        self._refresh_output_summary(job)
-        with self.condition:
-            payload = self._job_payload_locked(self.resolve_job_locked(ticket, request_key), include_tail=True)
-            payload["waitTimedOut"] = False
-            return payload
+        finally:
+            with self.condition:
+                job.waiter_count -= 1
 
     def job_cancel(self, ticket: Optional[str], request_key: Optional[str]) -> Dict[str, Any]:
         with self.condition:
@@ -4037,6 +4917,7 @@ class DaemonState:
             job = self.jobs.get(ticket)
             if job is None:
                 return None
+            job.mark_phase("heavySlotWaitStarted", wait_start)
             env = dict(job.env)
             lease = self._job_lease(job)
             metadata = display_lock_metadata(
@@ -4047,6 +4928,8 @@ class DaemonState:
                 repo_root=self.paths.repo_root,
                 repo_hash=self.paths.repo_hash,
             )
+            metadata["reservationBytes"] = heavy_estimated_rss(job.operation, job.args)
+            metadata["requiredSlots"] = heavy_required_slots(job.operation, job.args, env)
         def admission_warning(kind: str, message: str) -> None:
             with self.condition:
                 current = self._job_matches_lease_locked(lease)
@@ -4062,6 +4945,7 @@ class DaemonState:
             current = self._job_matches_lease_locked(lease)
             if current is not None:
                 current.global_heavy_waiter_id = coordinator.waiter_id
+                current.global_heavy_required_slots = coordinator.required_slots
 
         def cancel_check() -> bool:
             with self.condition:
@@ -4106,7 +4990,8 @@ class DaemonState:
                 self._terminalize_canceled_global_heavy_wait_locked(current)
             else:
                 current.global_heavy_slot_wait_seconds = waited
-                current.global_heavy_slot_path = str(acquired.lock_path)
+                current.mark_phase("heavySlotAcquired", wait_start + waited)
+                current.global_heavy_slot_path = ",".join(str(path) for _, path in ((acquired.lock_file, acquired.lock_path), *acquired.extra_locks))
                 current.global_heavy_slot_holder = None
                 current.global_heavy_legacy_slot_holder = None
                 current.global_heavy_admission_state = "acquired"
@@ -4114,7 +4999,8 @@ class DaemonState:
                 self._set_phase_locked(current, "startingProcess")
                 self._append_system_line_locked(
                     current,
-                    f"acquired fair global heavy slot {acquired.lock_path} after {format_duration(waited)}\n",
+                    f"acquired fair global heavy reservation {current.global_heavy_required_slots}/"
+                    f"{configured_global_heavy_slots(env)} slots after {format_duration(waited)}\n",
                 )
                 self.condition.notify_all()
         if release_stale_acquisition:
@@ -4214,6 +5100,7 @@ class DaemonState:
         cache_publish_after_success = False
         cache_wrapper_gate_read = -1
         cache_wrapper_gate_write = -1
+        app_index_source_before: Optional[Dict[str, str]] = None
         try:
             with self.lock:
                 job = self.jobs[ticket]
@@ -4233,8 +5120,12 @@ class DaemonState:
                     self._append_system_line_locked(job, "job canceled before process start\n")
                     return
             argv, _lanes, cwd, env, effective_timeout = self.registry.prepare(request)
-            env["REPOPROMPT_CONDUCTOR_JOB_TICKET"] = job.ticket
+            env.pop(CONDUCTOR_JOB_TICKET_ENV, None)
+            if argv_is_operation_runner(argv):
+                env[CONDUCTOR_JOB_TICKET_ENV] = job.ticket
             if BuildCacheManager.eligible(job.operation, job.args) and (self.paths.repo_root / "Package.swift").is_file():
+                with self.condition:
+                    job.mark_phase("buildCachePrepareStarted")
                 with self._cache_write_lock:
                     cache_manager = self._build_cache_manager(env)
                 cache_context = cache_manager.prepare(job.operation, job.args, env)
@@ -4258,6 +5149,7 @@ class DaemonState:
                             "cache_retry",
                             {
                                 "argv": argv,
+                                "testBuildReceipt": job.operation == "test",
                                 "key": cache_context.snapshot.key,
                                 "outcomePath": str(cache_context.outcome_path),
                                 "attemptTimeout": attempt_timeout,
@@ -4274,10 +5166,16 @@ class DaemonState:
                             job.build_cache["attemptTimeoutSeconds"] = attempt_timeout
                             job.build_cache["cleanupTimeoutSeconds"] = cleanup_timeout
                             job.build_cache["retryEnvelopeTimeoutSeconds"] = effective_timeout
+                with self.condition:
+                    job.mark_phase("buildCachePrepareFinished")
             if operation_requires_global_heavy_slot(job.operation, job.args):
                 global_heavy_slot = self._acquire_global_heavy_slot(job.ticket)
                 if global_heavy_slot is None:
                     return
+            if job_builds_app_index(job.operation, job.args):
+                app_index_source_before = app_source_hashes(self.paths.repo_root)
+                with contextlib.suppress(FileNotFoundError):
+                    (self.paths.repo_root / INDEX_SOURCE_FINGERPRINT).unlink()
             start_line = f"$ {format_argv(argv)}\n"
             with self.condition:
                 self._append_system_line_locked(job, start_line)
@@ -4345,6 +5243,12 @@ class DaemonState:
                     daemon=True,
                 )
                 watchdog.start()
+            if global_heavy_slot is not None:
+                threading.Thread(
+                    target=self._sample_job_rss,
+                    args=(job, process),
+                    daemon=True,
+                ).start()
             try:
                 exit_code = process.wait(timeout=effective_timeout)
             except subprocess.TimeoutExpired:
@@ -4446,6 +5350,9 @@ class DaemonState:
                         self._append_system_line_locked(job, job.error + "\n")
             with self.condition:
                 self._finalize_process_exit_locked(job, exit_code)
+                if job.state == "completed" and app_index_source_before is not None:
+                    if not save_app_index_fingerprint(self.paths.repo_root, app_index_source_before):
+                        self._append_system_line_locked(job, "index freshness unknown: app sources changed during build\n")
                 cache_publish_after_success = bool(
                     job.state == "completed" and cache_context is not None and cache_manager is not None
                 )
@@ -4487,6 +5394,13 @@ class DaemonState:
             # build lane through immutable publication. Coordinated mutators of
             # this checkout's .build remain blocked without stalling unrelated
             # worktrees behind the global heavy slot.
+            if (global_heavy_slot is not None and job is not None and
+                    (job.state == "completed" or cache_publish_after_success) and job.peak_rss.get("treeBytes")):
+                try:
+                    record_heavy_rss_sample(job.operation, job.args, int(job.peak_rss["treeBytes"]))
+                except (OSError, ValueError) as exc:
+                    with self.condition:
+                        self._append_system_line_locked(job, f"heavy RSS history not recorded: {exc}\n")
             self._release_global_heavy_slot(global_heavy_slot)
             released_heavy_slot = global_heavy_slot is not None
             global_heavy_slot = None
@@ -4503,6 +5417,8 @@ class DaemonState:
                 with contextlib.suppress(FileNotFoundError):
                     cache_context.outcome_path.unlink()
             if job is not None and cache_publish_after_success and cache_context is not None and cache_manager is not None:
+                with self.condition:
+                    job.mark_phase("cachePublicationStarted")
                 try:
                     with self._cache_write_lock:
                         with self.condition:
@@ -4525,6 +5441,7 @@ class DaemonState:
                         self._warn_job_locked(job, "buildCachePublicationFailed", str(exc))
                 finally:
                     with self.condition:
+                        job.mark_phase("cachePublicationFinished")
                         job.state = "completed"
                         job.exit_code = 0
                         job.result_summary = (
@@ -4555,6 +5472,24 @@ class DaemonState:
                 self.condition.notify_all()
             if job is not None and refresh_after_release:
                 threading.Thread(target=self._refresh_output_summary, args=(job,), daemon=True).start()
+            if job is not None:
+                self._submit_job_timing_record(job)
+
+    def _submit_job_timing_record(self, job: Job) -> None:
+        with self.condition:
+            if job.state not in TERMINAL_STATES:
+                return
+            record = job.timing_record()
+            path = job_timing_record_path(job.log_path)
+        if not self._io_worker.submit(_atomic_write_json, path, record):
+            with self.condition:
+                self._daemon_infrastructure_warnings.append(
+                    {
+                        "kind": "timingRecordQueueFull",
+                        "message": f"timing record for {job.ticket} dropped because the state-I/O queue is full",
+                        "observedAt": now(),
+                    }
+                )
 
     def _submit_process_output_chunk(self, ticket: str, chunk: bytes) -> None:
         with self.condition:
@@ -4568,6 +5503,7 @@ class DaemonState:
             job = self.jobs.get(ticket)
             if job:
                 self._append_tail_locked(job, text)
+                job.observe_output_timing(text)
                 self._record_xctest_progress_locked(job, text)
                 self.condition.notify_all()
 
@@ -4585,7 +5521,10 @@ class DaemonState:
         job.timed_out = True
         job.state = "failed"
         job.exit_code = 124
-        job.error = f"{attempt} cache build attempt timed out{suffix}"
+        if not cold_attempted and outcome.get("testBuildSucceeded"):
+            job.error = f"post-build test execution timed out{suffix}"
+        else:
+            job.error = f"{attempt} cache build attempt timed out{suffix}"
         job.result_summary = job.error
 
     def _finalize_process_exit_locked(self, job: Job, exit_code: int) -> None:
@@ -4684,6 +5623,17 @@ class DaemonState:
             wake_probe=bool(job.args.get("xctestStallWakeProbe")),
             triggered_at=timestamp,
         )
+
+    def _sample_job_rss(self, job: Job, process: subprocess.Popen[bytes]) -> None:
+        def record(sample: Dict[str, Any]) -> None:
+            with self.condition:
+                job.observe_rss_sample(sample)
+
+        try:
+            run_process_tree_rss_sampler(process.pid, lambda: process.returncode is None, record)
+        except Exception:
+            # Sampling is advisory; it must never affect the job.
+            return
 
     def _monitor_xctest_stall(self, ticket: str) -> None:
         while True:
@@ -5039,6 +5989,22 @@ class DaemonState:
             job.log_settled_sequences.remove(job.log_flushed_sequence)
         self.condition.notify_all()
 
+    @staticmethod
+    def _rotate_job_log(descriptor: int, log_path: Path, payload: bytes, size: int) -> None:
+        head = os.pread(descriptor, JOB_LOG_HEAD_BYTES, 0)
+        tail = os.pread(descriptor, JOB_LOG_TAIL_BYTES, max(JOB_LOG_HEAD_BYTES, size - JOB_LOG_TAIL_BYTES))
+        temporary = log_path.with_suffix(".log-rotation.tmp")
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(head)
+                stream.write(JOB_LOG_ROTATION_MARKER)
+                stream.write((tail + payload)[-JOB_LOG_TAIL_BYTES:])
+            os.replace(temporary, log_path)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                temporary.unlink()
+
     def _write_job_log_record(
         self,
         lease: JobLease,
@@ -5053,12 +6019,22 @@ class DaemonState:
         try:
             descriptor = os.open(
                 log_path,
-                os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
+                os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK,
                 0o600,
             )
             try:
-                if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-                    raise ConductorError(f"refusing non-regular job log {log_path}")
+                info = os.fstat(descriptor)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+                    raise ConductorError(f"refusing unsafe job log {log_path}")
+                if info.st_size + len(payload) > JOB_LOG_LIMIT_BYTES:
+                    self._rotate_job_log(descriptor, log_path, payload, info.st_size)
+                    with self.condition:
+                        current = self._job_matches_lease_locked(lease)
+                        if current is not None:
+                            current.log_truncated = True
+                            if current.log_truncation_reason is None:
+                                current.log_truncation_reason = "storageLimit"
+                    return
                 remaining = memoryview(payload)
                 while remaining:
                     written = os.write(descriptor, remaining)
@@ -5425,7 +6401,12 @@ class DaemonState:
 
     def _retention_pass_locked(self) -> None:
         cutoff = now() - TERMINAL_RETENTION_SECONDS
-        terminal = [job for job in self.jobs.values() if job.state in TERMINAL_STATES]
+        terminal = [
+            job for job in self.jobs.values()
+            if job.state in TERMINAL_STATES and not job.waiter_count and not job.summary_in_flight
+            and not job.cleanup_in_flight and job.ticket not in self.active_unlaned
+            and job.ticket not in self.active_lanes.values()
+        ]
         prune: set[str] = set()
         for job in terminal:
             if job.finished_at is not None and job.finished_at < cutoff:
@@ -5433,34 +6414,27 @@ class DaemonState:
         terminal_sorted = sorted(terminal, key=lambda job: job.finished_at or job.created_at)
         excess = max(0, len(terminal_sorted) - MAX_TERMINAL_JOBS)
         for job in terminal_sorted[:excess]:
-            prune.add(job.ticket)
+            if job.finished_at is not None and job.finished_at < now() - STORAGE_SWEEP_INTERVAL:
+                prune.add(job.ticket)
 
         detached_paths: List[Path] = []
         for ticket in prune:
             job = self.jobs.pop(ticket, None)
             if not job:
                 continue
-            detached_paths.append(job.log_path)
-            detached_paths.extend(job.diagnostic_paths)
+            if JOB_STORAGE_NAME.fullmatch(f"{ticket}.log"):
+                detached_paths.extend(
+                    self.paths.jobs_dir / f"{ticket}.{suffix}"
+                    for suffix in ("log", "cache-attempt.json", "cache-outcome.json", "xctest-stall.json",
+                                   "xctest-stall.sample.txt", "log-rotation.tmp", "timing.json")
+                )
             for key, mapped_ticket in list(self.request_keys.items()):
                 if mapped_ticket == ticket:
                     del self.request_keys[key]
 
         self._retention_generation += 1
         generation = self._retention_generation
-        retained_logs = {job.log_path.name for job in self.jobs.values()}
-        retained_diagnostics = {
-            diagnostic_path.name
-            for job in self.jobs.values()
-            for diagnostic_path in job.diagnostic_paths
-        }
-        submitted = self._io_worker.submit(
-            self._retention_external,
-            generation,
-            tuple(detached_paths),
-            frozenset(retained_logs),
-            frozenset(retained_diagnostics),
-        )
+        submitted = self._io_worker.submit(self._retention_external, generation, tuple(detached_paths))
         if not submitted:
             self._daemon_infrastructure_warnings.append(
                 {
@@ -5474,44 +6448,62 @@ class DaemonState:
         self,
         generation: int,
         detached_paths: Sequence[Path],
-        retained_logs: frozenset[str],
-        retained_diagnostics: frozenset[str],
     ) -> None:
+        if not private_retention_directory(self.paths.jobs_dir):
+            return
+        files = size = 0
         for path in detached_paths:
-            with contextlib.suppress(FileNotFoundError):
-                path.unlink()
-
-        cutoff = now() - TERMINAL_RETENTION_SECONDS
-        candidates: List[Path] = []
-        with contextlib.suppress(FileNotFoundError):
-            candidates.extend(
-                path for path in self.paths.jobs_dir.glob("*.log") if path.name not in retained_logs
-            )
-            candidates.extend(
-                path
-                for path in self.paths.jobs_dir.glob("*.xctest-stall.*")
-                if path.name not in retained_diagnostics
-            )
-        for path in candidates:
-            try:
-                stale = path.stat().st_mtime < cutoff
-            except OSError:
-                continue
-            if not stale:
-                continue
-            with self.condition:
-                if generation != self._retention_generation:
-                    return
-                current_names = {job.log_path.name for job in self.jobs.values()}
-                current_names.update(
-                    diagnostic_path.name
-                    for job in self.jobs.values()
-                    for diagnostic_path in job.diagnostic_paths
-                )
-                if path.name in current_names:
+            info = owned_storage_file(path)
+            if info is not None:
+                try:
+                    path.unlink()
+                except OSError:
                     continue
-            with contextlib.suppress(FileNotFoundError):
-                path.unlink()
+                files += 1
+                size += info.st_blocks * 512
+        with self.condition:
+            # Current tickets can only be added with a fresh UUID; those admitted
+            # after this snapshot cannot have any files older than the cutoff.
+            protected = frozenset(self.jobs)
+        if generation == self._retention_generation:
+            count, allocated = sweep_ticket_artifacts(
+                self.paths.jobs_dir, now() - TERMINAL_RETENTION_SECONDS, dry_run=False, protected=protected,
+            )
+            files += count
+            size += allocated
+        if files:
+            with self.condition:
+                self._storage_retention["checkoutFilesReclaimed"] = self._storage_retention.get("checkoutFilesReclaimed", 0) + files
+                self._storage_retention["checkoutBytesReclaimed"] = self._storage_retention.get("checkoutBytesReclaimed", 0) + size
+
+    def schedule_storage_maintenance(self) -> None:
+        with self.condition:
+            if self.shutdown_requested or self._storage_sweep_pending or time.monotonic() < self._next_storage_sweep:
+                return
+            self._next_storage_sweep = time.monotonic() + STORAGE_SWEEP_INTERVAL
+            self._retention_pass_locked()
+            # Recursive cache removal must not stall the single log/registry I/O worker.
+            self._storage_sweep_pending = True
+            threading.Thread(target=self._maintain_shared_storage, name="conductor-storage", daemon=True).start()
+
+    def _maintain_shared_storage(self) -> None:
+        try:
+            siblings = sweep_sibling_storage(self.paths, dry_run=False)
+            manager = BuildCacheManager(self.paths.repo_root, startup_hygiene=False)
+            caches = [manager.enforce_retention()]
+            with self.condition:
+                overrides = tuple(self._observed_cache_roots)
+            for root in overrides:
+                if root != manager.cache_root:
+                    caches.append(BuildCacheManager(self.paths.repo_root, store_root=root, startup_hygiene=False).enforce_retention())
+            with self.condition:
+                self._storage_retention.update(lastSweepAt=now(), siblingBuckets=siblings, buildCache=caches[0],
+                                               cacheOverrides=caches[1:])
+        except (OSError, ValueError, ConductorError) as exc:
+            self._record_io_worker_error(f"storage retention: {exc}")
+        finally:
+            with self.condition:
+                self._storage_sweep_pending = False
 
 
 def validate_json_shape(value: Any, depth: int = 0) -> None:
@@ -5547,6 +6539,9 @@ class ThreadedUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamSer
         self.handler_permits = threading.BoundedSemaphore(MAX_ACTIVE_REQUEST_HANDLERS)
         self.wait_permits = threading.BoundedSemaphore(MAX_ACTIVE_WAIT_HANDLERS)
         super().__init__(server_address, handler_cls)
+
+    def service_actions(self) -> None:
+        self.state.schedule_storage_maintenance()
 
     def process_request(self, request: Any, client_address: Any) -> None:
         if not self.handler_permits.acquire(blocking=False):
@@ -5654,6 +6649,13 @@ def run_daemon(paths: Paths) -> int:
     with contextlib.suppress(OSError):
         os.chmod(paths.pid_path, 0o600)
     write_daemon_metadata(paths)
+    if paths.state_dir == default_conductor_root() / paths.repo_hash:
+        identity_path = paths.state_dir / "checkout.json"
+        try:
+            if _path_identity(identity_path) is None:
+                _atomic_write_json(identity_path, {"schemaVersion": 1, "checkoutPath": str(paths.repo_root)})
+        except OSError:
+            pass  # A provenance write failure must not block daemon startup.
     paths.running_processes_path.write_text(json.dumps({"updatedAt": now(), "processes": []}, indent=2), encoding="utf-8")
     with contextlib.suppress(OSError):
         os.chmod(paths.running_processes_path, 0o600)
@@ -6290,6 +7292,13 @@ def render_daemon_status(payload: Dict[str, Any], shorthand: bool = False) -> No
     print(f"conductor daemon running (pid {payload.get('pid')})")
     print(f"protocol: {payload.get('protocolVersion')}")
     print(f"socket:   {payload.get('socketPath')}")
+    storage = payload.get("storageRetention") or {}
+    if storage:
+        siblings = storage.get("siblingBuckets") or {}
+        cache = storage.get("buildCache") or {}
+        print(f"storage reclaimed: checkout={format_bytes(storage.get('checkoutBytesReclaimed', 0))}, "
+              f"last background sweep: siblings={format_bytes(siblings.get('bytes', 0))}, "
+              f"cache={format_bytes(cache.get('reclaimedBytes', 0))}")
     print(f"state:    {payload.get('stateDir')}")
     active = payload.get("activeJobsByLane") or {}
     if active:
@@ -7069,6 +8078,65 @@ def is_already_on_workspace(stderr: str, workspace: str) -> bool:
     return expected in lines or f"Error: [-32600] Invalid Request: {expected}." in lines
 
 
+_WORKSPACE_SWITCH_BLOCKED_PATTERN = re.compile(
+    r'Workspace switch to ".*" is blocked by an? (?:active|stale) switch to ".*"',
+)
+
+
+def is_workspace_switch_blocked_by_active_switch(stderr: str) -> bool:
+    """True when `workspace switch` was refused because the app is still mid-switch.
+
+    Right after launch the app restores/hydrates its last workspace (reason `restore`,
+    phase `hydrating roots` / `restoring state`). That refusal is transient: the smoke flow
+    must wait and retry it instead of reporting a false failure.
+    """
+    return bool(_WORKSPACE_SWITCH_BLOCKED_PATTERN.search(stderr or ""))
+
+
+def run_workspace_switch_with_readiness_retry(
+    name: str,
+    argv: Sequence[str],
+    workspace: str,
+    repo_root: Path,
+    env: Optional[Dict[str, str]],
+    readiness_deadline: float,
+    poll_seconds: float = SMOKE_WORKSPACE_READINESS_POLL_SECONDS,
+) -> Tuple[int, str, str]:
+    """Run the smoke `workspace switch` stage, retrying while the app is still restoring.
+
+    Returns the final `(code, stdout, stderr)`; `code == 0` also covers the already-on-workspace
+    refusal, which is not a failure. Any other refusal is returned unchanged so the caller can
+    report it. The retry window is bounded by `readiness_deadline` (conductor `now()` clock).
+    """
+    attempt = 0
+    while True:
+        attempt += 1
+        code, stdout, stderr = run_operation_command(name, argv, repo_root, env=env, allow_exit_codes={0, 1})
+        if code == 0:
+            return code, stdout, stderr
+        if code == 1 and is_already_on_workspace(stderr, workspace):
+            print(f'Already on workspace "{workspace}"; continuing smoke flow.', flush=True)
+            return 0, stdout, stderr
+        if code == 1 and is_workspace_switch_blocked_by_active_switch(stderr):
+            if now() >= readiness_deadline:
+                print(
+                    f"ERROR: workspace switch to \"{workspace}\" stayed blocked by an active switch "
+                    f"after {attempt} attempt(s); the app did not finish restoring in time.",
+                    flush=True,
+                )
+                return code, stdout, stderr
+            print(
+                f'Workspace switch to "{workspace}" is blocked while the app restores (attempt {attempt}); '
+                f"retrying in {poll_seconds:g}s...",
+                flush=True,
+            )
+            time.sleep(poll_seconds)
+            continue
+        if code == 1:
+            print(f"FAILED stage '{name}' with status {code}", flush=True)
+        return code, stdout, stderr
+
+
 def routed_structured_cli_argv(cli: str, window_id: int, command: str, payload: Dict[str, Any]) -> List[str]:
     routed_payload = dict(payload)
     routed_payload["_windowID"] = window_id
@@ -7153,11 +8221,17 @@ def debug_app_bundle_path() -> Path:
 
 
 def debug_app_executable_path() -> Path:
+    return debug_app_bundle_path() / "Contents" / "MacOS" / "RepoPromptDebug"
+
+
+def legacy_debug_app_executable_path() -> Path:
+    # Older installed debug bundles used the release executable name.
     return debug_app_bundle_path() / "Contents" / "MacOS" / "RepoPrompt"
 
 
 def find_debug_app_pids() -> List[str]:
-    return [str(pid) for pid in matching_processes(debug_app_executable_path())]
+    paths = (debug_app_executable_path(), legacy_debug_app_executable_path())
+    return sorted({str(pid) for path in paths for pid in matching_processes(path)})
 
 
 def execution_location_ui_smoke_timeout(env: Dict[str, str]) -> float:
@@ -7173,7 +8247,8 @@ def execution_location_ui_smoke_timeout(env: Dict[str, str]) -> float:
 
 
 def terminate_debug_app_processes() -> List[str]:
-    return [str(pid) for pid in terminate_matching_processes(debug_app_executable_path())]
+    paths = (debug_app_executable_path(), legacy_debug_app_executable_path())
+    return sorted({str(pid) for path in paths for pid in terminate_matching_processes(path)})
 
 
 def debug_app_provenance_path(bundle: Path) -> Path:
@@ -7359,7 +8434,7 @@ def package_debug_app_under_heavy(repo_root: Path, operation_label: str) -> Tupl
     staged_bundle = staging_parent / live_bundle.name
     metadata = display_lock_metadata(
         lock_kind="global-heavy",
-        ticket=os.environ.get("REPOPROMPT_CONDUCTOR_JOB_TICKET"),
+        ticket=current_job_ticket(),
         operation=operation_label,
         operation_label=operation_label,
         repo_root=repo_root,
@@ -7378,7 +8453,7 @@ def package_debug_app_under_heavy(repo_root: Path, operation_label: str) -> Tupl
         if code != 0:
             cleanup_staged_debug_bundle(staged_bundle)
             return code, None
-        executable = staged_bundle / "Contents" / "MacOS" / "RepoPrompt"
+        executable = staged_bundle / "Contents" / "MacOS" / "RepoPromptDebug"
         if not executable.is_file() or not os.access(executable, os.X_OK):
             print(f"ERROR: staged debug app is not launchable: {staged_bundle}", flush=True)
             cleanup_staged_debug_bundle(staged_bundle)
@@ -7413,7 +8488,7 @@ def activate_staged_debug_bundle(staged_bundle: Path, live_bundle: Optional[Path
     live = live_bundle or debug_app_bundle_path()
     if not staged_bundle.exists():
         raise ConductorError(f"staged debug app bundle is missing: {staged_bundle}")
-    executable = staged_bundle / "Contents" / "MacOS" / "RepoPrompt"
+    executable = staged_bundle / "Contents" / "MacOS" / "RepoPromptDebug"
     if not executable.is_file() or not os.access(executable, os.X_OK):
         raise ConductorError(f"staged debug app bundle is not launchable: {staged_bundle}")
     live.parent.mkdir(parents=True, exist_ok=True)
@@ -7444,14 +8519,14 @@ def operation_app_launch_existing(repo_root: Path, args: Dict[str, Any]) -> int:
     staged_value = args.get("stagedBundle")
     staged_bundle = Path(str(staged_value)) if staged_value else None
     activated = False
-    executable = bundle / "Contents" / "MacOS" / "RepoPrompt"
-    if staged_bundle is None and (not bundle.exists() or not executable.is_file() or not os.access(executable, os.X_OK)):
+    executables = (debug_app_executable_path(), legacy_debug_app_executable_path())
+    if staged_bundle is None and (not bundle.exists() or not any(path.is_file() and os.access(path, os.X_OK) for path in executables)):
         print(f"ERROR: existing debug app bundle is not launchable: {bundle}", flush=True)
         print("Build it first with './conductor build' or './conductor run'.", flush=True)
         return 1
     metadata = display_lock_metadata(
         lock_kind="live-app",
-        ticket=os.environ.get("REPOPROMPT_CONDUCTOR_JOB_TICKET"),
+        ticket=current_job_ticket(),
         operation="app launch-existing" if staged_bundle is None else "app activate-staged-and-launch",
         operation_label="app launch-existing" if staged_bundle is None else "app activate staged and launch",
         repo_root=repo_root,
@@ -7546,7 +8621,7 @@ def operation_app_status(repo_root: Path) -> int:
 def operation_app_stop(repo_root: Path, args: Dict[str, Any]) -> int:
     metadata = display_lock_metadata(
         lock_kind="live-app",
-        ticket=os.environ.get("REPOPROMPT_CONDUCTOR_JOB_TICKET"),
+        ticket=current_job_ticket(),
         operation="app stop",
         operation_label="app stop",
         repo_root=repo_root,
@@ -7623,6 +8698,9 @@ def operation_smoke(repo_root: Path, args: Dict[str, Any]) -> int:
                 return code or 1
             time.sleep(2.0)
 
+    # `windows` can succeed while the app is still restoring its last workspace; the switch
+    # stage therefore waits (bounded) through a restore/hydration refusal instead of failing.
+    readiness_deadline = min(deadline, now() + SMOKE_WORKSPACE_READINESS_SECONDS)
     stages = [
         ("windows", [cli, "-e", "windows"]),
         ("workspace switch", [cli, "-w", str(window_id), "-e", f"workspace switch {workspace}"]),
@@ -7634,14 +8712,13 @@ def operation_smoke(repo_root: Path, args: Dict[str, Any]) -> int:
         ),
     ]
     for name, argv in stages:
-        allow_exit_codes = {0, 1} if name == "workspace switch" else None
-        code, _stdout, stderr = run_operation_command(name, argv, repo_root, env=env, allow_exit_codes=allow_exit_codes)
-        if name == "workspace switch" and code == 1 and is_already_on_workspace(stderr, workspace):
-            print(f'Already on workspace "{workspace}"; continuing smoke flow.', flush=True)
-            continue
+        if name == "workspace switch":
+            code, _stdout, _stderr = run_workspace_switch_with_readiness_retry(
+                name, argv, workspace, repo_root, env, readiness_deadline
+            )
+        else:
+            code, _stdout, _stderr = run_operation_command(name, argv, repo_root, env=env)
         if code != 0:
-            if name == "workspace switch" and code == 1:
-                print(f"FAILED stage '{name}' with status {code}", flush=True)
             return code
 
     if args.get("executionLocationUI"):
@@ -7878,6 +8955,7 @@ def _run_cache_attempt(
     attempt_timeout: Optional[float],
     attempt_record_path: Path,
     ticket: str,
+    env: Optional[Dict[str, str]] = None,
 ) -> Tuple[int, bool]:
     wrapper_start = process_start_token(os.getpid())
     if not wrapper_start:
@@ -7898,6 +8976,7 @@ def _run_cache_attempt(
         process = subprocess.Popen(
             gate_argv,
             cwd=str(repo_root),
+            env=env,
             stdin=subprocess.DEVNULL,
             pass_fds=(read_fd,),
             start_new_session=True,
@@ -8035,13 +9114,25 @@ def operation_cache_retry(repo_root: Path, args: Dict[str, Any]) -> int:
     if not math.isfinite(cleanup_timeout) or cleanup_timeout < 0:
         raise ConductorError("cache retry cleanup timeout must be a finite non-negative number")
 
-    first_code, first_timed_out = _run_cache_attempt(
-        argv,
-        repo_root,
-        attempt_timeout,
-        attempt_record_path,
-        ticket,
-    )
+    # A test invocation contains both compilation and execution. Only failures before
+    # its successful build boundary are candidates for seeded-cache recovery. Use a
+    # private per-attempt receipt, not log matching or an inherited/stale .build file.
+    with contextlib.ExitStack() as stack:
+        test_build_receipt = None
+        attempt_env = dict(os.environ)
+        if args.get("testBuildReceipt"):
+            directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="conductor-cache-attempt-"))
+            test_build_receipt = Path(directory) / "test-build-succeeded"
+            attempt_env["REPOPROMPT_CONDUCTOR_TEST_BUILD_RECEIPT"] = str(test_build_receipt)
+        first_code, first_timed_out = _run_cache_attempt(
+            argv,
+            repo_root,
+            attempt_timeout,
+            attempt_record_path,
+            ticket,
+            env=attempt_env,
+        )
+        test_build_succeeded = test_build_receipt is not None and test_build_receipt.is_file()
     if first_code == 0:
         return 0
     build_dir = repo_root / ".build"
@@ -8051,8 +9142,14 @@ def operation_cache_retry(repo_root: Path, args: Dict[str, Any]) -> int:
         "cleanupTimeoutSeconds": cleanup_timeout,
         "seededExitCode": first_code,
         "seededTimedOut": first_timed_out,
+        "testBuildSucceeded": test_build_succeeded,
         "coldRetryAttempted": False,
     }
+    if test_build_succeeded:
+        outcome["reason"] = "test build succeeded; post-build failure is not a seeded-cache failure"
+        if outcome_path.parent.is_dir():
+            _atomic_write_json(outcome_path, outcome)
+        return first_code
     if not (
         provenance
         and provenance.get("key") == key
@@ -8083,8 +9180,8 @@ def operation_cache_retry(repo_root: Path, args: Dict[str, Any]) -> int:
     outcome["coldSucceeded"] = cold_code == 0
     if cold_code == 0:
         try:
-            manager = BuildCacheManager(repo_root)
-            outcome.update(manager.confirm_seeded_failure(key))
+            manager = BuildCacheManager(repo_root, startup_hygiene=False)
+            outcome.update(manager.confirm_seeded_failure(key, provenance))
         except Exception as exc:
             # A successful cold build is authoritative. Suspect bookkeeping is
             # advisory, but its failure remains visible in the retained outcome.
@@ -8179,6 +9276,29 @@ def parse_no_args(prog: str, argv: List[str]) -> None:
     parser.parse_args(argv)
 
 
+def add_measurement_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--scratch", help="measurement build in .build/measure/<label> (plan P0.5)")
+    parser.add_argument(
+        "--swiftc-flag", action="append", default=[],
+        help="extra -Xswiftc argument for a --scratch build; write --swiftc-flag=<flag>",
+    )
+    parser.add_argument(
+        "--linker-flag", action="append", default=[],
+        help="extra -Xlinker argument for a --scratch build; write --linker-flag=<flag>",
+    )
+
+
+def apply_measurement_arguments(ns: argparse.Namespace, args: Dict[str, Any]) -> None:
+    if ns.scratch:
+        args["scratch"] = ns.scratch
+    if ns.swiftc_flag:
+        args["swiftcFlags"] = list(ns.swiftc_flag)
+    if ns.linker_flag:
+        args["linkerFlags"] = list(ns.linker_flag)
+    # Validate on the client too, so a bad label fails before enqueueing.
+    measurement_build_args(Path("."), args)
+
+
 def handle_real_operation(paths: Paths, operation: str, argv: List[str]) -> int:
     global_flags, rest = split_operation_flags(argv)
     if global_flags.timeout is not None and global_flags.timeout < 0:
@@ -8190,6 +9310,7 @@ def handle_real_operation(paths: Paths, operation: str, argv: List[str]) -> int:
         "guardrails",
         "codex-schema-check",
         "build",
+        "ci-build-tests",
         "install-debug-cli",
         "debug-cli-status",
         "format",
@@ -8200,11 +9321,24 @@ def handle_real_operation(paths: Paths, operation: str, argv: List[str]) -> int:
         "install-format-tools",
     }:
         parse_no_args(f"conductor {operation}", rest)
+    elif operation == "ci-shard":
+        parser = argparse.ArgumentParser(prog="conductor ci-shard")
+        parser.add_argument("--shard-count", type=int, required=True)
+        parser.add_argument("--shard-index", type=int, required=True)
+        ns = parser.parse_args(rest)
+        if ns.shard_count < 1 or not 1 <= ns.shard_index <= ns.shard_count:
+            raise ConductorError("ci-shard requires 1 <= --shard-index <= --shard-count")
+        args["shardCount"] = ns.shard_count
+        args["shardIndex"] = ns.shard_index
     elif operation == "swift-build":
         parser = argparse.ArgumentParser(prog="conductor swift-build")
         parser.add_argument("--product", required=True, choices=["RepoPrompt", "repoprompt-mcp", "all"])
+        add_measurement_arguments(parser)
         ns = parser.parse_args(rest)
         args["product"] = ns.product
+        apply_measurement_arguments(ns, args)
+        if args.get("scratch") and ns.product == "all":
+            raise ConductorError("measurement builds need a single --product")
     elif operation == "package":
         parser = argparse.ArgumentParser(prog="conductor package")
         parser.add_argument("config", choices=["debug", "release"])
@@ -8214,9 +9348,20 @@ def handle_real_operation(paths: Paths, operation: str, argv: List[str]) -> int:
         parser = argparse.ArgumentParser(prog=f"conductor {operation}")
         parser.add_argument("--filter")
         parser.add_argument("--test-product")
+        if operation == "test":
+            parser.add_argument(
+                "--module",
+                help="build and run only this test target's closure with the Swift Build engine",
+            )
         parser.add_argument("--xctest-stall-seconds", type=float)
         parser.add_argument("--xctest-stall-wake-probe", action="store_true")
+        if operation == "test":
+            add_measurement_arguments(parser)
         ns = parser.parse_args(rest)
+        if operation == "test":
+            apply_measurement_arguments(ns, args)
+            if args.get("scratch") and ns.module:
+                raise ConductorError("--scratch applies to the aggregate path; --module has its own scratch path")
         if ns.xctest_stall_seconds is not None and (
             not math.isfinite(ns.xctest_stall_seconds) or ns.xctest_stall_seconds <= 0
         ):
@@ -8227,6 +9372,12 @@ def handle_real_operation(paths: Paths, operation: str, argv: List[str]) -> int:
             args["filter"] = ns.filter
         if ns.test_product:
             args["testProduct"] = ns.test_product
+        if getattr(ns, "module", None):
+            if ns.test_product:
+                raise ConductorError("--module cannot be combined with --test-product")
+            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*Tests", ns.module):
+                raise ConductorError("--module must name a test target, for example RepoPromptMCPCoreTests")
+            args["module"] = ns.module
         if ns.xctest_stall_seconds is not None:
             args["xctestStallSeconds"] = ns.xctest_stall_seconds
         if ns.xctest_stall_wake_probe:
@@ -8342,9 +9493,10 @@ def handle_real_operation(paths: Paths, operation: str, argv: List[str]) -> int:
 def main(argv: List[str]) -> int:
     repo_root = resolve_repo_root()
 
-    if argv and argv[0] == "__operation_runner":
+    if argv and argv[0] == OPERATION_RUNNER_ARG:
         if len(argv) != 2:
             raise ConductorError("__operation_runner requires one JSON payload argument")
+        capture_job_ticket(os.environ)
         return run_operation_runner(argv[1])
     if argv and argv[0] == "__cache_attempt_gate":
         if len(argv) != 3:
@@ -8365,6 +9517,17 @@ def main(argv: List[str]) -> int:
         return run_daemon(daemon_paths)
 
     paths = compute_paths(repo_root)
+    if argv and argv[0] == "storage":
+        parser = argparse.ArgumentParser(prog="conductor storage")
+        parser.add_argument("action", choices=("report",))
+        parser.parse_args(argv[1:])
+        siblings = sweep_sibling_storage(paths, dry_run=True)
+        cache = BuildCacheManager(repo_root, startup_hygiene=False).enforce_retention(dry_run=True)
+        print_json({
+            "readOnly": True, "siblingBuckets": siblings, "buildCache": cache,
+            "reclaimableBytes": siblings["bytes"] + cache["reclaimableBytes"],
+        })
+        return 0
     ensure_state_dirs(paths)
 
     if not argv or argv[0] in {"-h", "--help"}:

@@ -1,3 +1,7 @@
+import RepoPromptFileSystem
+import RepoPromptSettingsCore
+import RepoPromptWorkspaceContext
+
 //
 //  AdvancedSettingsView.swift
 //  RepoPrompt
@@ -41,6 +45,13 @@ struct AdvancedSettingsView: View {
 
     private var canonicalURLPrefix: String {
         "\(AppDeepLinkURLScheme.canonical)://"
+    }
+
+    private var respectGitignoreBinding: Binding<Bool> {
+        Binding(
+            get: { globalSettings.respectGitignore() },
+            set: { setFileSystemPreference($0, key: "file_system.respect_gitignore", store: { globalSettings.setRespectGitignore($0) }) }
+        )
     }
 
     private var respectRepoIgnoreBinding: Binding<Bool> {
@@ -167,6 +178,12 @@ struct AdvancedSettingsView: View {
                 description: "Changes refresh open folders and are shared with app_settings MCP writes."
             ) {
                 SettingToggle(
+                    title: "Respect .gitignore rules",
+                    description: "Hide paths matched by .gitignore files. Turning this off can expose ignored files to agents; other ignore rules still apply.",
+                    isOn: respectGitignoreBinding
+                )
+
+                SettingToggle(
                     title: "Respect .repo_ignore rules",
                     description: "Honor RepoPrompt-specific .repo_ignore files. Edit local .repo_ignore content through the Ignore Patterns editor or file editing tools.",
                     isOn: respectRepoIgnoreBinding
@@ -220,6 +237,15 @@ struct AdvancedSettingsView: View {
                     isOn: Binding(
                         get: { globalSettings.codeMapsGloballyDisabled },
                         set: { globalSettings.setCodeMapsGloballyDisabled($0) }
+                    )
+                )
+
+                SettingToggle(
+                    title: "Enable Code Maps in non-Git folders",
+                    description: "Off by default for existing workspaces. Enable to allow background Code Map scanning for plain folders.",
+                    isOn: Binding(
+                        get: { globalSettings.nonGitCodeMapsEnabled },
+                        set: { globalSettings.setNonGitCodeMapsEnabled($0) }
                     )
                 )
 

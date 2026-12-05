@@ -1,4 +1,7 @@
 import Foundation
+import RepoPromptAIContracts
+import RepoPromptFileSystem
+import RepoPromptSettingsCore
 
 /// Chat modes available for Oracle/chat presets.
 enum ChatPresetMode: String, CaseIterable {

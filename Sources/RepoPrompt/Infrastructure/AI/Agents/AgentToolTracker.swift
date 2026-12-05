@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptMCPServer
 
 /// Observes MCP tool usage for a single agent session and emits uniform events.
 /// Tool observers are registered by runID (not connectionID) to survive connection handovers.
@@ -8,12 +9,21 @@ actor AgentToolTracker {
     private var observerToken: UUID?
     private var hasUnregistered = false
 
+    #if DEBUG
+        private var beforeConnectionLookupForTesting: (@Sendable () async -> Void)?
+
+        func setBeforeConnectionLookupForTesting(_ operation: (@Sendable () async -> Void)?) {
+            beforeConnectionLookupForTesting = operation
+        }
+    #endif
+
     /// Registers an enhanced tool event observer that receives args on call and result on completion.
+    @discardableResult
     func registerEnhancedObserver(
         runID: UUID,
         onCalled: @escaping @Sendable (UUID, String, [String: Value]?) async -> Void,
         onCompleted: @escaping @Sendable (UUID, String, [String: Value]?, String, Bool) async -> Void
-    ) async {
+    ) async -> UUID {
         let manager = ServerNetworkManager.shared
 
         // Register enhanced observer with args and results before waiting for
@@ -27,22 +37,27 @@ actor AgentToolTracker {
         trackedRunID = runID
         observerToken = token
         hasUnregistered = false
+        return token
     }
 
     /// Wait for a matching MCP connection after an observer has already been registered.
     func waitForConnectionAfterRegistration(
         runID: UUID,
+        observerToken expectedToken: UUID,
         clientNameHint: String?,
         connectionTimeoutSeconds: TimeInterval = 10.0,
         fallbackTimeoutSeconds: TimeInterval = 5.0,
         keepObserversOnTimeout: Bool = true
     ) async {
         let manager = ServerNetworkManager.shared
-        guard trackedRunID == runID, !hasUnregistered else { return }
+        guard trackedRunID == runID, observerToken == expectedToken, !hasUnregistered else { return }
+        #if DEBUG
+            await beforeConnectionLookupForTesting?()
+        #endif
 
         // Wait for connection (with cancellation checks)
         guard !Task.isCancelled else {
-            await unregisterObserverOnce(for: runID, manager: manager)
+            await unregisterObserverOnce(for: runID, expectedToken: expectedToken, manager: manager)
             return
         }
 
@@ -55,9 +70,9 @@ actor AgentToolTracker {
         }
 
         if Task.isCancelled {
-            await unregisterObserverOnce(for: runID, manager: manager)
+            await unregisterObserverOnce(for: runID, expectedToken: expectedToken, manager: manager)
         } else if resolvedID == nil, !keepObserversOnTimeout {
-            await unregisterObserverOnce(for: runID, manager: manager)
+            await unregisterObserverOnce(for: runID, expectedToken: expectedToken, manager: manager)
         }
     }
 
@@ -71,13 +86,14 @@ actor AgentToolTracker {
         onCalled: @escaping @Sendable (UUID, String, [String: Value]?) async -> Void,
         onCompleted: @escaping @Sendable (UUID, String, [String: Value]?, String, Bool) async -> Void
     ) async {
-        await registerEnhancedObserver(
+        let token = await registerEnhancedObserver(
             runID: runID,
             onCalled: onCalled,
             onCompleted: onCompleted
         )
         await waitForConnectionAfterRegistration(
             runID: runID,
+            observerToken: token,
             clientNameHint: clientNameHint,
             connectionTimeoutSeconds: connectionTimeoutSeconds,
             fallbackTimeoutSeconds: fallbackTimeoutSeconds,
@@ -86,8 +102,9 @@ actor AgentToolTracker {
     }
 
     /// Unregister exactly once to avoid double-cleanup races
-    private func unregisterObserverOnce(for runID: UUID, manager: ServerNetworkManager) async {
-        guard !hasUnregistered, trackedRunID == runID else { return }
+    private func unregisterObserverOnce(for runID: UUID, expectedToken: UUID? = nil, manager: ServerNetworkManager) async {
+        guard !hasUnregistered, trackedRunID == runID,
+              expectedToken == nil || observerToken == expectedToken else { return }
         let token = observerToken
         hasUnregistered = true
         trackedRunID = nil
@@ -95,9 +112,9 @@ actor AgentToolTracker {
 
         if let token {
             await manager.unregisterToolEventObserver(for: runID, token: token)
-        } else {
-            await manager.unregisterToolObservers(for: runID)
         }
+        // Registration publishes trackedRunID and token together. No token means no owned
+        // observer, never permission to unregister another tracker's run-scoped observers.
     }
 
     /// Detaches the observer if one was registered.
@@ -150,6 +167,10 @@ final class AgentToolEventDeliveryMailbox: @unchecked Sendable {
     }
 
     #if DEBUG
+        func idleWaiterCountForTesting() -> Int {
+            lock.withLock { idleContinuations.count }
+        }
+
         func queuedOperationCountForTesting() -> Int {
             lock.lock()
             defer { lock.unlock() }
@@ -220,7 +241,7 @@ final class AgentToolEventDeliveryMailbox: @unchecked Sendable {
 /// (Claude, Codex, ACP) don't need to duplicate this state. Each provider owner
 /// keeps one instance per tab (via `[UUID: AgentToolTrackingController]` dictionary).
 ///
-/// Starting tracking for the same `runID` is a no-op. Starting for a different `runID`
+/// Starting tracking for the same `runID` and optional attempt scope is a no-op. Starting for a different `runID`
 /// serializes teardown of the prior registration before re-registering. Callbacks are suppressed if the `trackedRunID`
 /// has changed by delivery time (stale-delivery protection).
 ///
@@ -236,28 +257,32 @@ final class AgentToolTrackingController {
     private var registrationTask: Task<Void, Never>?
     private var registrationRunID: UUID?
     private var trackingGeneration: UInt64 = 0
+    private var trackingAttemptID: UUID?
     private(set) var trackedRunID: UUID?
 
     // MARK: - Callback-Based API (used by Claude, Codex, ACP)
 
     /// Start tracking MCP tool events for a run, delivering callbacks on the main actor.
     ///
-    /// - If `runID` matches the current tracked run, this is a no-op.
+    /// - The default is unchanged run-scoped reuse. Exact owners may refresh an attempt scope.
+    /// - If run and optional attempt scope match, this is a no-op.
     /// - If a different run is tracked, prior teardown is serialized before registration.
     /// - Stale callbacks (where `trackedRunID` has changed) are silently dropped.
     @MainActor func startTracking(
         runID: UUID,
+        attemptID: UUID? = nil,
         clientNameHint: String?,
         onCalled: @escaping @MainActor (_ invocationID: UUID, _ toolName: String, _ args: [String: Value]?) -> Void,
         onCompleted: @escaping @MainActor (_ invocationID: UUID, _ toolName: String, _ args: [String: Value]?, _ resultJSON: String, _ isError: Bool) -> Void
     ) async {
-        if trackedRunID == runID {
+        if trackedRunID == runID, trackingAttemptID == attemptID {
             if registrationRunID == runID, let registrationTask {
                 await registrationTask.value
             }
             return
         }
 
+        trackingAttemptID = attemptID
         trackingGeneration &+= 1
         let generation = trackingGeneration
         let previousRegistrationTask = registrationTask
@@ -278,9 +303,10 @@ final class AgentToolTrackingController {
                 return trackedRunID == runID && trackingGeneration == generation
             }
             guard shouldRegister else { return }
-            await tracker.registerEnhancedObserver(
+            let token = await tracker.registerEnhancedObserver(
                 runID: runID,
                 onCalled: { [weak self, eventDeliveryMailbox] invocationID, toolName, args in
+                    let invocationContext = MCPInvocationContextBridge.current
                     #if DEBUG
                         let scheduledAt = DispatchTime.now().uptimeNanoseconds
                         EditFlowPerf.lifecycleEvent(
@@ -306,7 +332,7 @@ final class AgentToolTrackingController {
                                     )
                                 )
                                 guard let self, shouldDeliverCallback(for: runID) else { return 0 }
-                                onCalled(invocationID, toolName, args)
+                                MCPInvocationContextBridge.currentTaskLocal.withValue(invocationContext) { onCalled(invocationID, toolName, args) }
                                 return Int((DispatchTime.now().uptimeNanoseconds - enteredAt) / 1000)
                             }
                             EditFlowPerf.lifecycleEvent(
@@ -321,12 +347,13 @@ final class AgentToolTrackingController {
                         #else
                             await MainActor.run { [weak self] in
                                 guard let self, shouldDeliverCallback(for: runID) else { return }
-                                onCalled(invocationID, toolName, args)
+                                MCPInvocationContextBridge.currentTaskLocal.withValue(invocationContext) { onCalled(invocationID, toolName, args) }
                             }
                         #endif
                     }
                 },
                 onCompleted: { [weak self, eventDeliveryMailbox] invocationID, toolName, args, resultJSON, isError in
+                    let invocationContext = MCPInvocationContextBridge.current
                     #if DEBUG
                         let scheduledAt = DispatchTime.now().uptimeNanoseconds
                         EditFlowPerf.lifecycleEvent(
@@ -352,7 +379,7 @@ final class AgentToolTrackingController {
                                     )
                                 )
                                 guard let self, shouldDeliverCallback(for: runID) else { return 0 }
-                                onCompleted(invocationID, toolName, args, resultJSON, isError)
+                                MCPInvocationContextBridge.currentTaskLocal.withValue(invocationContext) { onCompleted(invocationID, toolName, args, resultJSON, isError) }
                                 return Int((DispatchTime.now().uptimeNanoseconds - enteredAt) / 1000)
                             }
                             EditFlowPerf.lifecycleEvent(
@@ -368,12 +395,20 @@ final class AgentToolTrackingController {
                         #else
                             await MainActor.run { [weak self] in
                                 guard let self, shouldDeliverCallback(for: runID) else { return }
-                                onCompleted(invocationID, toolName, args, resultJSON, isError)
+                                MCPInvocationContextBridge.currentTaskLocal.withValue(invocationContext) { onCompleted(invocationID, toolName, args, resultJSON, isError) }
                             }
                         #endif
                     }
                 }
             )
+            guard let self, trackedRunID == runID, trackingGeneration == generation else { return }
+            // Carry the exact registration across the Task hop. A cancelled predecessor may
+            // finish its connection lookup after a new attempt has reused the same run ID.
+            trackingTask = Task { [tracker] in
+                await tracker.waitForConnectionAfterRegistration(
+                    runID: runID, observerToken: token, clientNameHint: clientNameHint
+                )
+            }
         }
         self.registrationTask = registrationTask
         registrationRunID = runID
@@ -383,13 +418,6 @@ final class AgentToolTrackingController {
         if registrationRunID == runID {
             self.registrationTask = nil
             registrationRunID = nil
-        }
-        trackingTask = Task { [weak self] in
-            guard let self else { return }
-            await tracker.waitForConnectionAfterRegistration(
-                runID: runID,
-                clientNameHint: clientNameHint
-            )
         }
     }
 
@@ -477,9 +505,23 @@ final class AgentToolTrackingController {
         registrationTask = nil
     }
 
+    /// Flush the already-enqueued call observation before capturing its stable transcript row.
+    func waitForPendingEventDeliveries() async {
+        await eventDeliveryMailbox.waitUntilIdle()
+    }
+
     #if DEBUG
         func waitForPendingEventDeliveriesForTesting() async {
-            await eventDeliveryMailbox.waitUntilIdle()
+            await waitForPendingEventDeliveries()
+        }
+
+        var pendingEventDeliveryWaiterCountForTesting: Int {
+            eventDeliveryMailbox.idleWaiterCountForTesting()
+        }
+
+        /// A deterministic suspension of this existing FIFO, not an observer-completion fence.
+        func enqueueEventDeliveryBarrierForTesting(_ operation: @escaping @Sendable () async -> Void) {
+            eventDeliveryMailbox.enqueue(operation)
         }
     #endif
 

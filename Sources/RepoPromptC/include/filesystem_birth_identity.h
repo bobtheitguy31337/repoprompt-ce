@@ -5,4 +5,8 @@
 
 int rp_filesystem_birth_identity(const char *path, uint64_t *seconds, uint32_t *nanoseconds);
 
+#if defined(__linux__)
+int rp_descriptor_birth_identity(int descriptor, uint64_t *seconds, uint32_t *nanoseconds);
+#endif
+
 #endif

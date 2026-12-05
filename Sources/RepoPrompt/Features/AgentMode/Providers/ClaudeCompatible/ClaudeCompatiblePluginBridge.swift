@@ -1,4 +1,6 @@
 import Foundation
+import RepoPromptAIContracts
+import RepoPromptClaudeProvider
 
 /// Agent Mode facade for Claude-compatible provider package DTOs.
 ///
@@ -18,7 +20,7 @@ enum ClaudeCompatiblePluginBridge {
             .kimiClaudeCode
         case .customClaudeCompatible:
             .customClaudeCompatible
-        case .codexExec, .openCode, .cursor, .grokBuild:
+        case .codexExec, .openCode, .cursor, .grokBuild, .antigravity, .devin:
             nil
         }
     }
@@ -103,39 +105,15 @@ enum ClaudeCompatiblePluginBridge {
         return runtimeConfig(from: config, mode: .discovery)
     }
 
-    static func launchEnvironment(from environment: ClaudeCodeLaunchEnvironment) -> ClaudeCompatiblePluginLaunchEnvironment {
-        ClaudeCompatibleProviderRuntimeBridge.launchEnvironment(from: environment)
-    }
-
-    static func coreLaunchEnvironment(from environment: ClaudeCompatiblePluginLaunchEnvironment) -> ClaudeCodeLaunchEnvironment {
-        ClaudeCompatibleProviderRuntimeBridge.coreLaunchEnvironment(from: environment)
-    }
-
     static func backendEnvironment(
         config: ClaudeCodeCompatibleBackendConfig,
         apiKey: String
-    ) -> [String: String] {
-        ClaudeCompatibleProviderRuntimeBridge.backendEnvironment(config: config, apiKey: apiKey)
+    ) throws -> [String: String] {
+        try ClaudeCompatibleProviderRuntimeBridge.backendEnvironment(config: config, apiKey: apiKey)
     }
 
     static func removedBackendEnvironmentKeys(config: ClaudeCodeCompatibleBackendConfig) -> Set<String> {
         ClaudeCompatibleProviderRuntimeBridge.removedBackendEnvironmentKeys(config: config)
-    }
-
-    static func resolveLaunchEnvironment(
-        variant: ClaudeCodeRuntimeVariant,
-        requestedModel: String?,
-        backendConfigProvider: @escaping @Sendable (ClaudeCodeCompatibleBackendID) -> ClaudeCodeCompatibleBackendConfig,
-        zaiKeyProvider: @escaping @Sendable () async throws -> String?,
-        backendSecretProvider: @escaping @Sendable (ClaudeCodeCompatibleBackendID) async throws -> String?
-    ) async throws -> ClaudeCodeLaunchEnvironment {
-        try await ClaudeCompatibleProviderRuntimeBridge.resolveLaunchEnvironment(
-            variant: variant,
-            requestedModel: requestedModel,
-            backendConfigProvider: backendConfigProvider,
-            zaiKeyProvider: zaiKeyProvider,
-            backendSecretProvider: backendSecretProvider
-        )
     }
 
     static func decoratedUserMessage(_ userMessage: String, instructions: String) -> String {
@@ -208,7 +186,7 @@ enum ClaudeCompatiblePluginBridge {
             "Claude Code is unavailable."
         case .claudeCodeGLM, .kimiCode, .customClaudeCompatible:
             "Claude-compatible backend is not configured."
-        case .codexExec, .openCode, .cursor, .grokBuild:
+        case .codexExec, .openCode, .cursor, .grokBuild, .antigravity, .devin:
             "Not a Claude-compatible provider."
         }
     }

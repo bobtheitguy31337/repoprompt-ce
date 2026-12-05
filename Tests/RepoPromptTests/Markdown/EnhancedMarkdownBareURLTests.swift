@@ -216,3 +216,138 @@ final class EnhancedMarkdownBareURLTests: XCTestCase {
         return compiler.attributedString(from: Document(parsing: markdown, options: options))
     }
 }
+
+@MainActor
+final class MarkdownPresentationUpdateTests: XCTestCase {
+    private final class TextEditRecorder: NSObject, NSTextStorageDelegate {
+        var characterEditRanges: [NSRange] = []
+
+        func textStorage(
+            _: NSTextStorage,
+            willProcessEditing editedMask: NSTextStorageEditActions,
+            range editedRange: NSRange,
+            changeInLength _: Int
+        ) {
+            if editedMask.contains(.editedCharacters) {
+                characterEditRanges.append(editedRange)
+            }
+        }
+    }
+
+    func testHiddenUpdatesKeepSelectionAndRevealOnlyLatestLargeMarkdown() {
+        let source = String(repeating: "## Section\n\nA **bold** paragraph with a [link](https://example.com).\n\n```swift\nlet value = 42\n```\n\n", count: 1200)
+        var compiler = EnhancedMarkdownCompiler()
+        let initial = compiler.attributedString(from: Document(parsing: source))
+        let textView = CodeBlockTextView()
+        let coordinator = MarkdownTextViewCoordinator()
+        func render(_ text: NSAttributedString, visible: Bool) {
+            AttributedTextView(attributedString: text, isEditable: false, allowsTextSelection: true)
+                .updateTextView(textView, coordinator: coordinator, presentationVisible: visible)
+        }
+        render(initial, visible: true)
+        let selection = NSRange(location: 100, length: 500)
+        textView.setSelectedRange(selection)
+        // AppKit normalizes text-storage attributes; preserve its installed representation.
+        let installed = NSAttributedString(attributedString: textView.attributedString())
+        let initialVersion = textView.contentVersion
+        for index in 0 ..< 20 {
+            render(NSAttributedString(string: source + "Intermediate \(index)"), visible: false)
+        }
+        XCTAssertTrue(textView.attributedString().isEqual(to: installed))
+        XCTAssertEqual(textView.selectedRange(), selection)
+        XCTAssertEqual(textView.contentVersion, initialVersion)
+
+        let latest = NSMutableAttributedString(attributedString: initial)
+        latest.append(NSAttributedString(string: "Latest state"))
+        render(latest, visible: true)
+        XCTAssertEqual(textView.string, latest.string)
+        XCTAssertEqual(textView.contentVersion, initialVersion + 1)
+        XCTAssertEqual(textView.selectedRange(), selection)
+        let installedLatest = NSAttributedString(attributedString: textView.attributedString())
+        render(installedLatest, visible: true)
+        XCTAssertEqual(textView.contentVersion, initialVersion + 1, "An unchanged reveal must not replace text storage again")
+    }
+
+    func testStreamingAppendPreservesSelectionAndRemeasures() {
+        let textView = CodeBlockTextView()
+        textView.textContainer?.widthTracksTextView = false
+        textView.textContainer?.heightTracksTextView = false
+        let coordinator = MarkdownTextViewCoordinator()
+        func render(_ text: NSAttributedString) {
+            AttributedTextView(attributedString: text, isEditable: false, allowsTextSelection: true)
+                .updateTextView(textView, coordinator: coordinator, presentationVisible: true)
+        }
+
+        let initial = NSAttributedString(string: "中文 mixed with English 👩🏽‍💻", attributes: [.font: NSFont.systemFont(ofSize: 13)])
+        render(initial)
+        let selection = NSRange(location: 0, length: 2)
+        textView.setSelectedRange(selection)
+        let initialHeight = textView.measuredHeight(constrainedTo: 240)
+        let initialVersion = textView.contentVersion
+
+        let next = NSMutableAttributedString(attributedString: initial)
+        let suffix = NSAttributedString(string: "\n新增內容")
+        next.append(suffix)
+        let edits = TextEditRecorder()
+        textView.textStorage?.delegate = edits
+        let published = NSAttributedString(attributedString: next)
+        render(published)
+        XCTAssertEqual(textView.string, next.string)
+        XCTAssertEqual(edits.characterEditRanges, [NSRange(location: initial.length, length: suffix.length)])
+        XCTAssertEqual(textView.selectedRange(), selection)
+        XCTAssertGreaterThan(textView.measuredHeight(constrainedTo: 240), initialHeight)
+        XCTAssertEqual(textView.contentVersion, initialVersion + 1)
+
+        render(published)
+        XCTAssertEqual(textView.contentVersion, initialVersion + 1)
+
+        render(next)
+        let versionBeforeAttributeEdit = textView.contentVersion
+        next.addAttribute(.foregroundColor, value: NSColor.red, range: selection)
+        next.append(suffix)
+        render(next)
+        XCTAssertEqual(textView.string, next.string)
+        XCTAssertEqual(textView.contentVersion, versionBeforeAttributeEdit + 1)
+        XCTAssertEqual(textView.textStorage?.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor, .red)
+    }
+
+    func testHiddenEditableContentStillUpdates() {
+        let textView = CodeBlockTextView()
+        let coordinator = MarkdownTextViewCoordinator()
+        let text = NSAttributedString(string: "Latest editable draft")
+        AttributedTextView(attributedString: text, isEditable: true, allowsTextSelection: true)
+            .updateTextView(textView, coordinator: coordinator, presentationVisible: false)
+        XCTAssertEqual(textView.string, text.string)
+        XCTAssertTrue(textView.isEditable)
+        XCTAssertEqual(textView.contentVersion, 1)
+    }
+
+    func testInteractionFlagsAreRepairedAndDelegateRefreshDoesNotReplaceEqualContent() {
+        let textView = CodeBlockTextView()
+        let text = NSAttributedString(string: "Selectable markdown")
+        let view = AttributedTextView(attributedString: text, isEditable: false, allowsTextSelection: true)
+        let first = MarkdownTextViewCoordinator()
+        view.updateTextView(textView, coordinator: first, presentationVisible: true)
+        let version = textView.contentVersion
+        textView.isEditable = true
+        textView.isSelectable = false
+        textView.isContinuousSpellCheckingEnabled = true
+        textView.isGrammarCheckingEnabled = true
+        textView.isAutomaticSpellingCorrectionEnabled = true
+        textView.isAutomaticQuoteSubstitutionEnabled = true
+        textView.isAutomaticTextReplacementEnabled = true
+        let next = MarkdownTextViewCoordinator()
+        let installed = NSAttributedString(attributedString: textView.attributedString())
+        AttributedTextView(attributedString: installed, isEditable: false, allowsTextSelection: true)
+            .updateTextView(textView, coordinator: next, presentationVisible: true)
+        XCTAssertFalse(textView.isEditable)
+        XCTAssertTrue(textView.isSelectable)
+        XCTAssertFalse(textView.isContinuousSpellCheckingEnabled)
+        XCTAssertFalse(textView.isGrammarCheckingEnabled)
+        XCTAssertFalse(textView.isAutomaticSpellingCorrectionEnabled)
+        XCTAssertFalse(textView.isAutomaticQuoteSubstitutionEnabled)
+        XCTAssertFalse(textView.isAutomaticTextReplacementEnabled)
+        XCTAssertTrue(textView.delegate === next)
+        XCTAssertEqual(textView.contentVersion, version)
+    }
+}

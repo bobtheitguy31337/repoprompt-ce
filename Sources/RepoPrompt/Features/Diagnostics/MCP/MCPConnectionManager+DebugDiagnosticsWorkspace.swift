@@ -2,6 +2,9 @@
 
 import Foundation
 import MCP
+import RepoPromptFoundation
+import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 
 #if DEBUG
     extension ServerNetworkManager {
@@ -99,7 +102,7 @@ import MCP
             let requestedFields = WorkspaceSelectionDebugSignature.unprefixedFields(for: selection)
             let targetTabID = window.selectionCoordinator.activeTabID()
             if let targetTabID, window.promptManager.activeComposeTabID != targetTabID {
-                await window.promptManager.switchComposeTab(targetTabID)
+                await window.promptManager.switchComposeTab(targetTabID, focusIntent: .preservesLiveText)
             }
             if window.workspaceFilesViewModel.currentTabIDForDebugOwnerTrace != targetTabID {
                 window.workspaceFilesViewModel.setActiveTabID(targetTabID)
@@ -118,7 +121,7 @@ import MCP
                 if let candidateTabID,
                    candidate.promptManager.activeComposeTabID != candidateTabID
                 {
-                    await candidate.promptManager.switchComposeTab(candidateTabID)
+                    await candidate.promptManager.switchComposeTab(candidateTabID, focusIntent: .preservesLiveText)
                 }
                 if candidate.workspaceFilesViewModel.currentTabIDForDebugOwnerTrace != candidateTabID {
                     candidate.workspaceFilesViewModel.setActiveTabID(candidateTabID)
@@ -169,7 +172,7 @@ import MCP
                         fields: WorkspaceSelectionDebugSignature.unprefixedFields(for: window.workspaceManager.composeTab(with: flushed.tabID ?? UUID())?.selection ?? flushed.selection)
                     )
                     let finalURL = try await window.workspaceManager.saveWorkspaceToFileAsync(activeWorkspace, source: .debugWorkspaceSelectionFixtureApply)
-                    await WorkspaceManagerViewModel.WorkspaceDiskWriter.shared.flush(url: finalURL)
+                    await WorkspaceDiskWriterComposition.processWriter.flush(url: finalURL)
                     extra["workspaceSaveFlushed"] = true
                     if let diskSelection = Self.debugDiskActiveComposeTabSelection(window: window) {
                         WorkspaceRestorePerfLog.event(

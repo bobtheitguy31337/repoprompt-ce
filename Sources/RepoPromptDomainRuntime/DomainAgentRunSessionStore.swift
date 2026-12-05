@@ -208,6 +208,7 @@ package actor DomainAgentRunSessionStore {
         var epochStates: [UUID: EpochState] = [:]
         var waiters: [Waiter] = []
         var expiryTask: Task<Void, Never>?
+        var registrationEnded: (@Sendable (Registration) async -> Void)?
         var nextEpochOrdinal: UInt64 = 1
         var continuityGeneration: UInt64 = 0
     }
@@ -284,7 +285,15 @@ package actor DomainAgentRunSessionStore {
         )
     }
 
-    package func claimResumableSession(sessionID: UUID) async -> DomainAgentSessionResumeClaimResult {
+    /// Installs cancellation in the same actor turn as the registration, including before a
+    /// resumable claim suspends for its durable write. The generated registration qualifies
+    /// the command so a later replacement cannot be cancelled through an older capability.
+    package typealias RegistrationCancellationHandler = @Sendable (Registration) async -> Void
+
+    package func claimResumableSession(
+        sessionID: UUID,
+        cancellationHandler: RegistrationCancellationHandler? = nil
+    ) async -> DomainAgentSessionResumeClaimResult {
         guard !isShuttingDown else { return .shuttingDown }
         guard records[sessionID] == nil else { return .alreadyActive }
         guard persistenceHealth == .ready,
@@ -300,9 +309,14 @@ package actor DomainAgentRunSessionStore {
         record.nextEpochOrdinal = max(1, metadata.lastEpochOrdinal &+ 1)
         record.continuityGeneration = metadata.continuityGeneration
         records[sessionID] = record
+        bindCancellationHandler(cancellationHandler, to: registration)
         updateMetadata(for: record, state: .active, resumable: true)
-        guard await persistMetadataImmediately() else {
+        let persistedClaim = await persistMetadataImmediately()
+        guard !isShuttingDown else { return .shuttingDown }
+        guard records[sessionID]?.registration == registration else { return .alreadyActive }
+        guard persistedClaim else {
             records.removeValue(forKey: sessionID)
+            cancellationHandlers.removeValue(forKey: sessionID)
             durableMetadata[sessionID] = metadata
             dirtyMetadataSessionIDs.remove(sessionID)
             return .unavailable
@@ -310,7 +324,10 @@ package actor DomainAgentRunSessionStore {
         return .accepted(registration)
     }
 
-    package func register(sessionID: UUID) -> Registration {
+    package func register(
+        sessionID: UUID,
+        cancellationHandler: RegistrationCancellationHandler? = nil
+    ) -> Registration {
         guard !isShuttingDown else {
             return Registration(
                 runtimeID: identity.runtimeID,
@@ -321,6 +338,7 @@ package actor DomainAgentRunSessionStore {
         }
         if let previous = records.removeValue(forKey: sessionID) {
             previous.expiryTask?.cancel()
+            notifyRegistrationEnded(previous)
             expireWaiters(previous.waiters)
             cancellationHandlers.removeValue(forKey: sessionID)
             recordRejectedOperation(
@@ -332,18 +350,41 @@ package actor DomainAgentRunSessionStore {
         }
         let registration = makeRegistration(sessionID: sessionID)
         records[sessionID] = Record(registration: registration)
+        bindCancellationHandler(cancellationHandler, to: registration)
         updateMetadata(for: records[sessionID], state: .active, resumable: true)
         scheduleMetadataPersistence()
         return registration
     }
 
-    package func registerIfMissing(sessionID: UUID) -> Registration? {
+    package func registerIfMissing(
+        sessionID: UUID,
+        cancellationHandler: RegistrationCancellationHandler? = nil
+    ) -> Registration? {
         guard !isShuttingDown, records[sessionID] == nil else { return nil }
         let registration = makeRegistration(sessionID: sessionID)
         records[sessionID] = Record(registration: registration)
+        bindCancellationHandler(cancellationHandler, to: registration)
         updateMetadata(for: records[sessionID], state: .active, resumable: true)
         scheduleMetadataPersistence()
         return registration
+    }
+
+    /// Missing-record recovery is only valid inside the original runtime incarnation.
+    /// A rejected epoch from a foreign/restarted runtime must not mint a new local owner.
+    package func registerIfMissing(
+        recovering previous: Registration,
+        cancellationHandler: @escaping RegistrationCancellationHandler
+    ) -> Registration? {
+        guard previous.runtimeID == identity.runtimeID,
+              previous.runtimeGeneration == identity.lifecycleGeneration,
+              previous.generation > 0 else { return nil }
+        return registerIfMissing(sessionID: previous.sessionID, cancellationHandler: cancellationHandler)
+    }
+
+    private func bindCancellationHandler(_ handler: RegistrationCancellationHandler?, to registration: Registration) {
+        cancellationHandlers[registration.sessionID] = handler.map { handler in
+            { @Sendable in await handler(registration) }
+        }
     }
 
     package func beginEpoch(
@@ -816,10 +857,27 @@ package actor DomainAgentRunSessionStore {
         records[sessionID] != nil
     }
 
+    /// Join the existing exact registration lifetime; this does not add a timer or renew it.
+    package func observeRegistrationEnd(
+        _ registration: Registration, observer: @escaping @Sendable (Registration) async -> Void
+    ) -> Bool {
+        guard var record = currentRecord(for: registration, operation: "observe_registration_end") else { return false }
+        record.registrationEnded = observer
+        records[registration.sessionID] = record
+        return true
+    }
+
+    private func notifyRegistrationEnded(_ record: Record) {
+        guard let observer = record.registrationEnded else { return }
+        let registration = record.registration
+        Task { await observer(registration) }
+    }
+
     package func cleanup(registration: Registration) {
         guard let record = currentRecord(for: registration, operation: "cleanup") else { return }
         records.removeValue(forKey: registration.sessionID)
         record.expiryTask?.cancel()
+        notifyRegistrationEnded(record)
         expireWaiters(record.waiters)
         cancellationHandlers.removeValue(forKey: registration.sessionID)
         updateMetadata(for: record, state: .dormant, resumable: true)
@@ -859,6 +917,7 @@ package actor DomainAgentRunSessionStore {
         #endif
         for record in activeRecords.values {
             record.expiryTask?.cancel()
+            notifyRegistrationEnded(record)
             resume(record.waiters, with: .cancelled)
         }
 
@@ -1055,6 +1114,7 @@ package actor DomainAgentRunSessionStore {
         else { return }
         records.removeValue(forKey: cursor.registration.sessionID)
         expireWaiters(record.waiters)
+        notifyRegistrationEnded(record)
         cancellationHandlers.removeValue(forKey: cursor.registration.sessionID)
         updateMetadata(for: record, state: .dormant, resumable: true)
         scheduleMetadataPersistence()
@@ -1383,6 +1443,16 @@ package actor DomainAgentRunSessionStore {
 
         package func test_cancelWaiter(sessionID: UUID, waiterID: UUID) {
             cancelWaiter(sessionID: sessionID, waiterID: waiterID)
+        }
+
+        /// Exercises the same exact-registration capability shutdown consumes, without shutting
+        /// down the shared process runtime used by app integration tests.
+        package func test_invokeCancellationHandler(registration: Registration) async -> Bool {
+            guard records[registration.sessionID]?.registration == registration,
+                  let handler = cancellationHandlers[registration.sessionID]
+            else { return false }
+            await handler()
+            return true
         }
 
         package func test_shutdownOwnedState() -> (recordCount: Int, cancellationHandlerCount: Int) {

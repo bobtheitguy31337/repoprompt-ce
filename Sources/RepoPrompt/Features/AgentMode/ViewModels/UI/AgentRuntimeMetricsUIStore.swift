@@ -1,7 +1,11 @@
 import Foundation
+import RepoPromptAIContracts
+import RepoPromptDomainRuntime
+import RepoPromptInstrumentation
 
 @MainActor
 final class AgentRuntimeMetricsUIStore: ObservableObject {
+    var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
     let runtimeVM = AgentRuntimeSidebarViewModel()
     @Published private(set) var revision: Int = 0
 
@@ -11,12 +15,14 @@ final class AgentRuntimeMetricsUIStore: ObservableObject {
         liveSelectedFileCount: Int?,
         liveSelectionSummary: AgentContextSelectionSummary? = nil,
         selectedAgent: AgentProviderKind,
-        selectedModelRaw: String
+        selectedModelRaw: String,
+        claudeWakePressure: ClaudeWakeContextPressure.Presentation? = nil
     ) {
         let previousSnapshot = runtimeVM.snapshot
         runtimeVM.update(
             snapshot: transcriptSnapshot,
             codexUsage: codexUsage,
+            claudeWakePressure: claudeWakePressure,
             liveSelectedFileCount: liveSelectedFileCount,
             liveSelectionSummary: liveSelectionSummary,
             selectedAgent: selectedAgent,
@@ -27,7 +33,7 @@ final class AgentRuntimeMetricsUIStore: ObservableObject {
             revision &+= 1
         }
         #if DEBUG
-            AgentModePerfDiagnostics.recordStoreUpdate(
+            perfRecorder.recordStoreUpdate(
                 "runtimeMetrics",
                 published: didPublish,
                 details: [

@@ -1,50 +1,18 @@
 import Foundation
 import OSLog
-
-struct WorkspaceRootSetKey: Hashable {
-    let normalizedPaths: [String]
-
-    var isEmpty: Bool {
-        normalizedPaths.isEmpty
-    }
-
-    init(paths: [String]) {
-        var canonicalByLowercasedPath: [String: String] = [:]
-        for rawPath in paths {
-            let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            let expanded = (trimmed as NSString).expandingTildeInPath
-            let normalizedPath = URL(fileURLWithPath: expanded).standardizedFileURL.path
-            guard !normalizedPath.isEmpty else { continue }
-            let lowercasedPath = normalizedPath.lowercased()
-            if let existing = canonicalByLowercasedPath[lowercasedPath] {
-                canonicalByLowercasedPath[lowercasedPath] = min(existing, normalizedPath)
-            } else {
-                canonicalByLowercasedPath[lowercasedPath] = normalizedPath
-            }
-        }
-        normalizedPaths = canonicalByLowercasedPath.values.sorted {
-            let lhsKey = $0.lowercased()
-            let rhsKey = $1.lowercased()
-            if lhsKey != rhsKey {
-                return lhsKey < rhsKey
-            }
-            return $0 < $1
-        }
-    }
-
-    static func == (lhs: WorkspaceRootSetKey, rhs: WorkspaceRootSetKey) -> Bool {
-        lhs.normalizedPaths.map { $0.lowercased() } == rhs.normalizedPaths.map { $0.lowercased() }
-    }
-
-    func hash(into hasher: inout Hasher) {
-        for path in normalizedPaths {
-            hasher.combine(path.lowercased())
-        }
-    }
-}
+import RepoPromptDomainRuntime
+import RepoPromptFoundation
+import RepoPromptSettingsCore
+import RepoPromptWorkspaceContext
 
 struct WorkspaceDuplicateGroupSummary: Identifiable, Equatable {
+    struct DuplicateWorkspaceRow: Identifiable, Equatable {
+        let id: Int
+        let workspaceID: UUID
+        let name: String
+        let windowIDs: [Int]
+    }
+
     let id: String
     let normalizedRepoPaths: [String]
     let canonicalWorkspaceID: UUID
@@ -52,6 +20,19 @@ struct WorkspaceDuplicateGroupSummary: Identifiable, Equatable {
     let duplicateWorkspaceIDs: [UUID]
     let duplicateWorkspaceNames: [String]
     let windowIDsByWorkspaceID: [UUID: [Int]]
+
+    /// A value snapshot for display. Ordinal IDs keep repeated recovered workspace IDs distinct.
+    var duplicateWorkspaceRows: [DuplicateWorkspaceRow] {
+        zip(duplicateWorkspaceIDs, duplicateWorkspaceNames).enumerated().map { entry in
+            let (workspaceID, name) = entry.element
+            return DuplicateWorkspaceRow(
+                id: entry.offset,
+                workspaceID: workspaceID,
+                name: name,
+                windowIDs: windowIDsByWorkspaceID[workspaceID] ?? []
+            )
+        }
+    }
 }
 
 struct WorkspaceDuplicateCleanupSkippedItem: Equatable {
@@ -65,7 +46,7 @@ struct WorkspaceDuplicateCleanupResult: Equatable {
     let groupsDetected: Int
     let groupsConsolidated: Int
     let reassignedWindowIDs: [Int]
-    let deletedWorkspaceIDs: [UUID]
+    let retiredWorkspaceIDs: [UUID]
     let skipped: [WorkspaceDuplicateCleanupSkippedItem]
     let backupURL: URL?
 }
@@ -121,7 +102,7 @@ struct WorkspacePreset: Codable, Identifiable, Equatable {
     /// Partial decoding approach to skip errors for mismatch or missing fields.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = (try? c.decode(UUID.self, forKey: .id)) ?? UUID()
+        id = (try? c.decode(UUID.self, forKey: .id)) ?? WorkspaceDecodeSynthesis.mark(UUID())
         name = (try? c.decode(String.self, forKey: .name)) ?? "Unnamed Preset"
         capturesFileSelection = (try? c.decode(Bool.self, forKey: .capturesFileSelection)) ?? true
         capturesFileTreeExpansion = (try? c.decode(Bool.self, forKey: .capturesFileTreeExpansion)) ?? true
@@ -129,7 +110,7 @@ struct WorkspacePreset: Codable, Identifiable, Equatable {
         selectedFilePaths = (try? c.decode([String].self, forKey: .selectedFilePaths)) ?? []
         expandedFolders = (try? c.decode([String].self, forKey: .expandedFolders)) ?? []
         selectedPromptIDs = (try? c.decode([UUID].self, forKey: .selectedPromptIDs)) ?? []
-        lastUpdated = (try? c.decode(Date.self, forKey: .lastUpdated)) ?? Date()
+        lastUpdated = (try? c.decode(Date.self, forKey: .lastUpdated)) ?? WorkspaceDecodeSynthesis.mark(Date())
     }
 
     enum CodingKeys: String, CodingKey {
@@ -145,49 +126,30 @@ struct WorkspacePreset: Codable, Identifiable, Equatable {
     }
 }
 
-struct StoredSelection: Codable, Equatable, Hashable {
-    let selectedPaths: [String]
-    let manualCodemapPaths: [String]
-    let slices: [String: [LineRange]]
-    let codemapAutoEnabled: Bool
-
-    init(
-        selectedPaths: [String] = [],
-        manualCodemapPaths: [String] = [],
-        slices: [String: [LineRange]] = [:],
-        codemapAutoEnabled: Bool = true
-    ) {
-        self.selectedPaths = selectedPaths
-        self.manualCodemapPaths = manualCodemapPaths
-        self.slices = slices
-        self.codemapAutoEnabled = codemapAutoEnabled
+/// Records when workspace decoding synthesized values that are not a pure
+/// function of the input bytes — `UUID()`/`Date()` fallbacks in the custom
+/// decoders, and `normalizeComposeTabInvariants` creating a tab. Results that
+/// synthesized values must not be memoized by the digest-keyed decode cache:
+/// two distinct documents with identical minimal bytes previously received
+/// independent identities, and must continue to.
+enum WorkspaceDecodeSynthesis {
+    /// Bound by `decodeWorkspace` for the duration of one decode; decodes
+    /// outside that scope (other JSONDecoder call sites) leave it nil and
+    /// `mark` is a no-op for them. Safe under `@unchecked Sendable` because
+    /// each decode binds a fresh recorder and uses it only within that one
+    /// synchronous call — adding detached/concurrent work inside the bound
+    /// scope would require revisiting this.
+    final class Recorder: @unchecked Sendable {
+        var occurred = false
     }
 
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        try self.init(
-            selectedPaths: container.decodeIfPresent([String].self, forKey: .selectedPaths) ?? [],
-            manualCodemapPaths: container.decodeIfPresent([String].self, forKey: .manualCodemapPaths) ?? [],
-            slices: container.decodeIfPresent([String: [LineRange]].self, forKey: .slices) ?? [:],
-            codemapAutoEnabled: container.decodeIfPresent(Bool.self, forKey: .codemapAutoEnabled) ?? true
-        )
-    }
+    @TaskLocal static var recorder: Recorder?
 
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(selectedPaths, forKey: .selectedPaths)
-        try container.encode(manualCodemapPaths, forKey: .manualCodemapPaths)
-        try container.encode([String](), forKey: .autoCodemapPaths)
-        try container.encode(slices, forKey: .slices)
-        try container.encode(codemapAutoEnabled, forKey: .codemapAutoEnabled)
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case selectedPaths
-        case manualCodemapPaths
-        case autoCodemapPaths
-        case slices
-        case codemapAutoEnabled
+    /// Marks the enclosing scoped decode as having synthesized a value, then
+    /// returns the value. Use at every `UUID()`/`Date()` decode fallback.
+    static func mark<T>(_ value: @autoclosure () -> T) -> T {
+        recorder?.occurred = true
+        return value()
     }
 }
 
@@ -246,6 +208,12 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
     var name: String
     var lastModified: Date
     var isPinned: Bool
+    /// Explicit order among pinned Agent sessions. nil preserves legacy activity sorting.
+    var pinnedOrder: Int?
+    /// Optional sidebar group label for this tab's Agent session. nil means ungrouped.
+    var sidebarGroup: String?
+    /// Order of `sidebarGroup` among the workspace's groups, mirrored on every tab in the group.
+    var sidebarGroupOrder: Int?
     var activeChatSessionID: UUID?
     var activeAgentSessionID: UUID?
 
@@ -259,11 +227,46 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
     /// Active Context Builder tab config. Encodes/decodes under the legacy JSON key `discover`.
     var contextBuilder: ContextBuilderTabConfig
 
+    static func nextDefaultName(in tabs: [Self]) -> String {
+        let used = Set(tabs.compactMap { defaultTitleIndex($0.name) })
+        let firstFree = (1 ... 999).first { !used.contains($0) }
+        return "T\(firstFree ?? tabs.count + 1)"
+    }
+
+    static func defaultTitleIndex(_ name: String) -> Int? {
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        guard trimmed.count >= 2, trimmed.first == "T" || trimmed.first == "t" else { return nil }
+        return Int(trimmed.dropFirst())
+    }
+
+    static func taskTitle(from prompt: String) -> String? {
+        let pattern = #"^[ \t]*<taskname=(?:"([^"]*)"|'([^']*)'|([^/>]+?))\s*/?>"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .anchorsMatchLines]),
+              let match = regex.firstMatch(in: prompt, range: NSRange(prompt.startIndex..., in: prompt)),
+              let range = (1 ..< match.numberOfRanges).compactMap({ Range(match.range(at: $0), in: prompt) }).first else { return nil }
+        let title = prompt[range].components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+            .filter { !$0.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) }
+        return title.isEmpty ? nil : String(title.prefix(80))
+    }
+
+    /// Matches empty, chat-placeholder and T-number titles eligible for automatic naming.
+    var hasDefaultName: Bool {
+        if ChatSession.isPlaceholderName(name) { return true }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2 else { return false }
+        let prefix = trimmed.prefix(1)
+        guard prefix == "T" || prefix == "t" else { return false }
+        return Int(trimmed.dropFirst()) != nil
+    }
+
     init(
         id: UUID = UUID(),
         name: String = "T1",
         lastModified: Date = Date(),
         isPinned: Bool = false,
+        pinnedOrder: Int? = nil,
+        sidebarGroup: String? = nil,
+        sidebarGroupOrder: Int? = nil,
         activeChatSessionID: UUID? = nil,
         activeAgentSessionID: UUID? = nil,
         selection: StoredSelection = .init(),
@@ -278,6 +281,9 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
         self.name = name
         self.lastModified = lastModified
         self.isPinned = isPinned
+        self.pinnedOrder = pinnedOrder
+        self.sidebarGroup = sidebarGroup
+        self.sidebarGroupOrder = sidebarGroupOrder
         self.activeChatSessionID = activeChatSessionID
         self.activeAgentSessionID = activeAgentSessionID
         self.selection = selection
@@ -291,10 +297,16 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? WorkspaceDecodeSynthesis.mark(UUID())
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? "T1"
-        lastModified = try c.decodeIfPresent(Date.self, forKey: .lastModified) ?? Date()
+        lastModified = try c.decodeIfPresent(Date.self, forKey: .lastModified) ?? WorkspaceDecodeSynthesis.mark(Date())
         isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+        pinnedOrder = try? c.decode(Int.self, forKey: .pinnedOrder)
+        // Additive and optional like `pinnedOrder`: absent, malformed, or invalid names (empty,
+        // multi-line, over-long) decode as ungrouped; valid names are trimmed like the ops write them.
+        sidebarGroup = (try? c.decode(String.self, forKey: .sidebarGroup))
+            .flatMap(DomainAgentSessionSidebarGroup.normalizedName)
+        sidebarGroupOrder = sidebarGroup == nil ? nil : try? c.decode(Int.self, forKey: .sidebarGroupOrder)
         activeChatSessionID = try c.decodeIfPresent(UUID.self, forKey: .activeChatSessionID)
         activeAgentSessionID = try c.decodeIfPresent(UUID.self, forKey: .activeAgentSessionID)
         selection = (try? c.decodeIfPresent(StoredSelection.self, forKey: .selection)) ?? .init()
@@ -312,6 +324,9 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
         try c.encode(name, forKey: .name)
         try c.encode(lastModified, forKey: .lastModified)
         try c.encode(isPinned, forKey: .isPinned)
+        try c.encodeIfPresent(pinnedOrder, forKey: .pinnedOrder)
+        try c.encodeIfPresent(sidebarGroup, forKey: .sidebarGroup)
+        try c.encodeIfPresent(sidebarGroupOrder, forKey: .sidebarGroupOrder)
         try c.encodeIfPresent(activeChatSessionID, forKey: .activeChatSessionID)
         try c.encodeIfPresent(activeAgentSessionID, forKey: .activeAgentSessionID)
         try c.encode(selection, forKey: .selection)
@@ -328,6 +343,9 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
         case name
         case lastModified
         case isPinned
+        case pinnedOrder
+        case sidebarGroup
+        case sidebarGroupOrder
         case activeChatSessionID
         case activeAgentSessionID
         case selection
@@ -350,12 +368,29 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
 
     var isSystemWorkspace: Bool
     var isHiddenInMenus: Bool
+    /// Library membership is independent of persistence: automation can retain history without
+    /// occupying the user workspace list. nil preserves legacy classification until chosen.
+    var isSavedWorkspace: Bool?
+    /// The canonical workspace this recoverable duplicate was consolidated into.
+    ///
+    /// Distinct from `isHiddenInMenus`, which is a user-controlled visibility preference. A
+    /// non-`nil` value retires this record from duplicate detection without deleting its unmerged
+    /// sidecar data.
+    var consolidatedIntoWorkspaceID: UUID?
 
     /// When true, the workspace is temporary and should not be persisted to disk
     var ephemeralFlag: Bool?
 
     var name: String
     var repoPaths: [String]
+
+    /// User-chosen colour id (`workspace.json` key `color`); nil means None. Stored raw, so an id
+    /// unknown to this build is preserved on re-save. Render through `workspaceColor`.
+    var color: String?
+
+    var workspaceColor: WorkspaceColor? {
+        WorkspaceColor.resolve(color)
+    }
 
     var presets: [WorkspacePreset]
     var activePresetID: UUID?
@@ -384,14 +419,73 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
     /// compose-tab invariant normalization once. Excluded from CodingKeys/Equatable.
     var normalizationRequiresSave: Bool
 
+    /// Transient decode-time count of compose tabs that could not be decoded and were dropped
+    /// (at least 1 when the whole `composeTabs` value was unreadable). Excluded from
+    /// CodingKeys/Equatable. Loaders use it to preserve the original document bytes before any
+    /// writer can replace them with this lossy value, and to skip automatic write-backs (#335).
+    var composeTabsDroppedDuringDecode: Int
+
+    var composeTabsDecodeWasLossy: Bool {
+        composeTabsDroppedDuringDecode > 0
+    }
+
     private static let decodeLogger = Logger(subsystem: "com.repoprompt.workspace", category: "decode")
     private static var composeTabsDecodeWarningEmitted = false
 
-    private static func logComposeTabsDecodeFailure(error: Error, workspaceID: UUID) {
+    private static func logComposeTabsDecodeFailure(error: Error, workspaceID: UUID, droppedCount: Int, keptCount: Int) {
         guard !composeTabsDecodeWarningEmitted else { return }
         composeTabsDecodeWarningEmitted = true
-        let message = "Failed to decode composeTabs for workspace \(workspaceID.uuidString); falling back to empty array. Error: \(error.localizedDescription)"
+        let message = "Failed to decode \(droppedCount) composeTabs entr\(droppedCount == 1 ? "y" : "ies") for workspace \(workspaceID.uuidString); kept \(keptCount). Error: \(error.localizedDescription)"
         decodeLogger.error("\(message, privacy: .public)")
+    }
+
+    /// Consumes one unkeyed element without interpreting it, so an unreadable tab can be skipped.
+    private struct SkippedComposeTabPayload: Decodable {
+        init(from decoder: Decoder) throws {}
+    }
+
+    /// Decodes compose tabs one at a time so a single stale or malformed tab cannot collapse the
+    /// whole array (and, through normalization, the workspace into a fresh `T1`).
+    private static func decodeComposeTabs(
+        from c: KeyedDecodingContainer<CodingKeys>,
+        workspaceID: UUID
+    ) -> (tabs: [ComposeTabState], droppedCount: Int) {
+        guard c.contains(.composeTabs), (try? c.decodeNil(forKey: .composeTabs)) == false else {
+            return ([], 0)
+        }
+        var container: UnkeyedDecodingContainer
+        do {
+            container = try c.nestedUnkeyedContainer(forKey: .composeTabs)
+        } catch {
+            logComposeTabsDecodeFailure(error: error, workspaceID: workspaceID, droppedCount: 1, keptCount: 0)
+            return ([], 1)
+        }
+
+        var tabs: [ComposeTabState] = []
+        var droppedCount = 0
+        var firstError: Error?
+        while !container.isAtEnd {
+            do {
+                try tabs.append(container.decode(ComposeTabState.self))
+            } catch {
+                droppedCount += 1
+                if firstError == nil { firstError = error }
+                // A failed decode leaves the cursor on the element; consume it to move on. If the
+                // cursor still cannot advance, stop rather than loop forever.
+                let indexBeforeSkip = container.currentIndex
+                _ = try? container.decode(SkippedComposeTabPayload.self)
+                if container.currentIndex == indexBeforeSkip { break }
+            }
+        }
+        if let firstError {
+            logComposeTabsDecodeFailure(
+                error: firstError,
+                workspaceID: workspaceID,
+                droppedCount: droppedCount,
+                keptCount: tabs.count
+            )
+        }
+        return (tabs, droppedCount)
     }
 
     /// Default init used by code
@@ -401,6 +495,7 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
         dateModified: Date = Date(),
         name: String,
         repoPaths: [String],
+        color: String? = nil,
         presets: [WorkspacePreset] = [],
         activePresetID: UUID? = nil,
         lastUsed: Date = Date(),
@@ -412,6 +507,8 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
         customStoragePath: URL? = nil,
         ephemeralFlag: Bool? = nil,
         isHiddenInMenus: Bool = false,
+        isSavedWorkspace: Bool? = nil,
+        consolidatedIntoWorkspaceID: UUID? = nil,
         copyPresetId: UUID? = nil,
         copyCustomizations: CopyCustomizations? = nil,
         chatPresetId: UUID? = nil,
@@ -424,6 +521,7 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
         self.dateModified = dateModified
         self.name = name
         self.repoPaths = repoPaths
+        self.color = WorkspaceColor.normalizedID(color)
         self.presets = presets
         self.activePresetID = activePresetID
         self.lastUsed = lastUsed
@@ -435,6 +533,8 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
         self.customStoragePath = customStoragePath
         self.ephemeralFlag = ephemeralFlag
         self.isHiddenInMenus = isHiddenInMenus
+        self.isSavedWorkspace = isSavedWorkspace
+        self.consolidatedIntoWorkspaceID = consolidatedIntoWorkspaceID
         self.copyPresetId = copyPresetId
         self.copyCustomizations = copyCustomizations
         self.chatPresetId = chatPresetId
@@ -442,6 +542,7 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
         self.activeComposeTabID = activeComposeTabID
         self.stashedTabs = stashedTabs
         normalizationRequiresSave = false
+        composeTabsDroppedDuringDecode = 0
         normalizeComposeTabInvariants()
         normalizationRequiresSave = false
     }
@@ -450,18 +551,24 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
 
-        id = (try? c.decode(UUID.self, forKey: .id)) ?? UUID()
+        id = (try? c.decode(UUID.self, forKey: .id)) ?? WorkspaceDecodeSynthesis.mark(UUID())
         schemaVersion = (try? c.decode(Int.self, forKey: .schemaVersion)) ?? 1
-        dateModified = (try? c.decode(Date.self, forKey: .dateModified)) ?? Date()
+        let persistedDateModified = try? c.decode(Date.self, forKey: .dateModified)
+        dateModified = persistedDateModified ?? WorkspaceDecodeSynthesis.mark(Date())
         customStoragePath = (try? c.decode(URL.self, forKey: .customStoragePath))
         isSystemWorkspace = (try? c.decode(Bool.self, forKey: .isSystemWorkspace)) ?? false
         isHiddenInMenus = (try? c.decode(Bool.self, forKey: .isHiddenInMenus)) ?? false
+        isSavedWorkspace = try? c.decodeIfPresent(Bool.self, forKey: .isSavedWorkspace)
+        consolidatedIntoWorkspaceID = try? c.decodeIfPresent(UUID.self, forKey: .consolidatedIntoWorkspaceID)
         ephemeralFlag = (try? c.decode(Bool?.self, forKey: .ephemeralFlag)) ?? nil
         name = (try? c.decode(String.self, forKey: .name)) ?? "Untitled Workspace"
         repoPaths = (try? c.decode([String].self, forKey: .repoPaths)) ?? []
+        color = WorkspaceColor.normalizedID(try? c.decodeIfPresent(String.self, forKey: .color))
         presets = (try? c.decode([WorkspacePreset].self, forKey: .presets)) ?? []
         activePresetID = (try? c.decode(UUID.self, forKey: .activePresetID))
-        lastUsed = (try? c.decode(Date.self, forKey: .lastUsed)) ?? Date()
+        lastUsed = (try? c.decode(Date.self, forKey: .lastUsed))
+            ?? persistedDateModified
+            ?? .distantPast
         customPath = (try? c.decode(String.self, forKey: .customPath))
         currentPromptText = (try? c.decode(String.self, forKey: .currentPromptText))
         lastSearchQuery = (try? c.decode(String.self, forKey: .lastSearchQuery))
@@ -469,14 +576,20 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
         copyPresetId = (try? c.decode(UUID.self, forKey: .copyPresetId))
         copyCustomizations = (try? c.decode(CopyCustomizations.self, forKey: .copyCustomizations))
         chatPresetId = (try? c.decode(UUID.self, forKey: .chatPresetId))
-        do {
-            composeTabs = try c.decodeIfPresent([ComposeTabState].self, forKey: .composeTabs) ?? []
-        } catch {
-            Self.logComposeTabsDecodeFailure(error: error, workspaceID: id)
-            composeTabs = []
-        }
+        let decodedComposeTabs = Self.decodeComposeTabs(from: c, workspaceID: id)
+        composeTabs = decodedComposeTabs.tabs
+        composeTabsDroppedDuringDecode = decodedComposeTabs.droppedCount
         activeComposeTabID = (try? c.decode(UUID.self, forKey: .activeComposeTabID))
-        stashedTabs = (try? c.decode([StashedTab].self, forKey: .stashedTabs)) ?? []
+        if let decodedStash = try? c.decode([StashedTab].self, forKey: .stashedTabs) {
+            stashedTabs = decodedStash
+        } else {
+            stashedTabs = []
+            // An unreadable stash is replaced by `[]` on the next save just like an unreadable
+            // compose tab, so it counts as a lossy decode (#335).
+            if c.contains(.stashedTabs), (try? c.decodeNil(forKey: .stashedTabs)) != true {
+                composeTabsDroppedDuringDecode += 1
+            }
+        }
         normalizationRequiresSave = false
         normalizeComposeTabInvariants()
     }
@@ -489,8 +602,11 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
         try c.encodeIfPresent(customStoragePath, forKey: .customStoragePath)
         try c.encode(isSystemWorkspace, forKey: .isSystemWorkspace)
         try c.encode(isHiddenInMenus, forKey: .isHiddenInMenus)
+        try c.encodeIfPresent(isSavedWorkspace, forKey: .isSavedWorkspace)
+        try c.encodeIfPresent(consolidatedIntoWorkspaceID, forKey: .consolidatedIntoWorkspaceID)
         try c.encode(name, forKey: .name)
         try c.encode(repoPaths, forKey: .repoPaths)
+        try c.encodeIfPresent(color, forKey: .color)
         try c.encode(presets, forKey: .presets)
         try c.encodeIfPresent(activePresetID, forKey: .activePresetID)
         try c.encode(lastUsed, forKey: .lastUsed)
@@ -513,6 +629,7 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
             lhs.dateModified == rhs.dateModified &&
             lhs.name == rhs.name &&
             lhs.repoPaths == rhs.repoPaths &&
+            lhs.color == rhs.color &&
             lhs.presets == rhs.presets &&
             lhs.activePresetID == rhs.activePresetID &&
             lhs.lastUsed == rhs.lastUsed &&
@@ -521,6 +638,8 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
             lhs.lastSearchQuery == rhs.lastSearchQuery &&
             lhs.selectedMetaPromptIDs == rhs.selectedMetaPromptIDs &&
             lhs.isHiddenInMenus == rhs.isHiddenInMenus &&
+            lhs.isSavedWorkspace == rhs.isSavedWorkspace &&
+            lhs.consolidatedIntoWorkspaceID == rhs.consolidatedIntoWorkspaceID &&
             lhs.isSystemWorkspace == rhs.isSystemWorkspace &&
             lhs.customStoragePath == rhs.customStoragePath &&
             lhs.ephemeralFlag == rhs.ephemeralFlag &&
@@ -539,8 +658,11 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
         case customStoragePath
         case isSystemWorkspace
         case isHiddenInMenus
+        case isSavedWorkspace
+        case consolidatedIntoWorkspaceID
         case name
         case repoPaths
+        case color
         case presets
         case activePresetID
         case lastUsed
@@ -559,6 +681,12 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
 }
 
 extension WorkspaceModel {
+    /// Legacy managed scratch roots are grouped for presentation only. No document is migrated
+    /// or deleted from this heuristic, and an explicit library choice always takes precedence.
+    var isTemporaryWorkspace: Bool {
+        WorkspaceLibraryClassification.isTemporary(isEphemeral: isEphemeral, isSavedWorkspace: isSavedWorkspace, repoPaths: repoPaths)
+    }
+
     /// Indicates whether this workspace should not be persisted to disk
     var isEphemeral: Bool {
         get { ephemeralFlag ?? false }
@@ -568,8 +696,14 @@ extension WorkspaceModel {
     @discardableResult
     mutating func normalizeComposeTabInvariants() -> Bool {
         var mutated = false
+        #if DEBUG
+            let interval = WorkspaceProjectionDecodeDiagnostics.beginNormalization()
+            defer { interval?.finish(mutated: mutated) }
+        #endif
 
         if composeTabs.isEmpty {
+            // The memberwise init defaults synthesize a fresh id and timestamp.
+            _ = WorkspaceDecodeSynthesis.mark(())
             let tab = ComposeTabState(
                 name: "T1",
                 promptText: currentPromptText ?? "",

@@ -1,4 +1,8 @@
 import Foundation
+import RepoPromptFoundation
+import RepoPromptSettingsCore
+import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 
 enum SelectedGitDiffArtifactPolicy {
     case includeBeforeGitInclusion
@@ -100,6 +104,8 @@ struct PromptContextPreAssemblyResult {
     let gitDiff: String?
     let gitDiffResolution: PromptGitDiffResolution
     let selectedGitArtifactDispositions: [SelectedGitArtifactDisposition]
+    var artifactDisplayAliases: [String: String] = [:]
+    var rejectedArtifactDiagnostics: [String] = []
     let lookupContext: WorkspaceLookupContext
     let filePathDisplay: FilePathDisplay
     let roots: [WorkspaceRootRef]
@@ -338,6 +344,12 @@ enum PromptContextPreAssemblyService {
             entries: allEntries,
             rootScope: prepared.ordinaryRootScope
         )
+        if request.finalReviewAuthorization != nil,
+           case let .automatic(result) = gitDiffResolution,
+           let reason = result.authorizationFailure
+        {
+            throw reason
+        }
         let packagingEntries = entriesForPackaging(request: request, entries: allEntries)
 
         return PromptContextPreAssemblyResult(
@@ -350,6 +362,8 @@ enum PromptContextPreAssemblyService {
             gitDiff: gitDiffResolution.text,
             gitDiffResolution: gitDiffResolution,
             selectedGitArtifactDispositions: prepared.artifactAuthorization.dispositions,
+            artifactDisplayAliases: prepared.artifactAuthorization.displayAliasesByAbsolutePath,
+            rejectedArtifactDiagnostics: prepared.artifactAuthorization.rejectedDisplayDiagnostics,
             lookupContext: request.lookupContext,
             filePathDisplay: request.filePathDisplay,
             roots: roots,

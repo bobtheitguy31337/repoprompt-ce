@@ -91,7 +91,8 @@ public actor RepoPromptMCPAdapter {
     package func install(
         runtime: MCPDomainRuntime,
         scopeID: DomainStandaloneScopeID,
-        binding: RepoPromptMCPBinding
+        binding: RepoPromptMCPBinding,
+        conversation: (any DomainConversationCapabilityBackend)? = nil
     ) async throws -> MCPDomainStandaloneToolInstallation {
         let backend = AuthorityDomainBackend(adapter: self, binding: binding)
         return try await MCPDomainStandaloneToolInstaller.install(
@@ -101,7 +102,7 @@ public actor RepoPromptMCPAdapter {
                 global: backend,
                 workspace: backend,
                 filesystem: backend,
-                conversation: backend,
+                conversation: conversation ?? backend,
                 versionControl: backend,
                 agent: backend,
                 history: backend
@@ -212,6 +213,12 @@ private struct AuthorityDomainBackend: DomainGlobalControlBackend, DomainWorkspa
 
     func manage(_ request: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
         try await call(MCPWindowToolName.agentManage, request)
+    }
+
+    func monitorSessionLink(_ request: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
+        throw MCPError.invalidRequest(
+            "agent_session_link requires two live RepoPrompt window sessions and a user-granted oversight link."
+        )
     }
 
     func shareThoughts(_ request: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
@@ -847,16 +854,16 @@ private actor AuthorityToolBackend {
     private static func promptSectionsOrderValue(_ value: Value?, key: String) throws -> String {
         guard let raw = value?.stringValue,
               let data = raw.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode([PromptSection].self, from: data),
-              decoded.count == PromptSection.allCases.count,
-              Set(decoded) == Set(PromptSection.allCases)
+              let decoded = try? JSONDecoder().decode([RepoPromptServiceProtocol.PromptSection].self, from: data),
+              decoded.count == RepoPromptServiceProtocol.PromptSection.allCases.count,
+              Set(decoded) == Set(RepoPromptServiceProtocol.PromptSection.allCases)
         else {
             throw ServiceAPIError(
                 code: .invalidRequest,
                 message: "\(key) must be a JSON array of each PromptSection once"
             )
         }
-        return PromptSection.encode(decoded)
+        return RepoPromptServiceProtocol.PromptSection.encode(decoded)
     }
 
     private static func enumValue<ValueType: RawRepresentable>(
@@ -1017,7 +1024,7 @@ private actor AuthorityToolBackend {
             let settings = try await authority.advancedSettings().settings
             return .object([
                 "key": .string(key),
-                "value": .string(PromptSection.encode(settings.resolvedPromptSectionOrder()))
+                "value": .string(RepoPromptServiceProtocol.PromptSection.encode(settings.resolvedPromptSectionOrder()))
             ])
         case "prompt_packaging.duplicate_user_instructions_at_top":
             let settings = try await authority.advancedSettings().settings

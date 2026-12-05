@@ -226,13 +226,22 @@ enum MarkdownStreamingFreezeBoundaryResolver {
         let candidates = blankLineBoundaryOffsets(in: text)
         guard !candidates.isEmpty else { return nil }
 
-        let boundaries = candidates.compactMap { makeBoundary(in: text, utf16Offset: $0, totalLineCount: totalLineCount) }
-        if let preferred = boundaries.reversed().first(where: {
-            $0.tailCharacterCount >= preferredTailCharacterCount || $0.tailLineCount >= preferredTailLineCount
-        }) {
-            return preferred
+        // Search backwards and stop at the first preferred boundary. This returns the same
+        // result as evaluating every candidate and scanning the results in reverse
+        // (latest preferred, else latest valid) while skipping work that cannot affect it.
+        var fallback: MarkdownStreamingFreezeBoundary?
+        for offset in candidates.reversed() {
+            guard let boundary = makeBoundary(in: text, utf16Offset: offset, totalLineCount: totalLineCount) else {
+                continue
+            }
+            if fallback == nil {
+                fallback = boundary
+            }
+            if boundary.tailCharacterCount >= preferredTailCharacterCount || boundary.tailLineCount >= preferredTailLineCount {
+                return boundary
+            }
         }
-        return boundaries.last
+        return fallback
     }
 
     static func split(text: String, atUTF16Offset utf16Offset: Int) -> (prefix: String, tail: String)? {
@@ -465,6 +474,7 @@ struct MarkdownTextView: View, Equatable {
     let suppressBareLinksTouchingEndBoundary: Bool
     let renderCadence: MarkdownRenderCadence
     private let allowsStreamingSegmentation: Bool
+    @Environment(\.windowIsPresentationVisible) private var windowIsPresentationVisible
     @Environment(\.markdownFileLinkOpener) private var markdownFileLinkOpener
     @ObservedObject private var fontScale = FontScaleManager.shared
     private var fontPreset: FontScalePreset {
@@ -520,6 +530,9 @@ struct MarkdownTextView: View, Equatable {
                     updateMarkdownRenderingLifecycle()
                 }
                 .onChange(of: renderRequestContext) { _, _ in
+                    updateMarkdownRenderingLifecycle()
+                }
+                .onChange(of: windowIsPresentationVisible) { _, _ in
                     updateMarkdownRenderingLifecycle()
                 }
                 .onDisappear {
@@ -603,7 +616,7 @@ struct MarkdownTextView: View, Equatable {
     }
 
     private func updateMarkdownRenderingLifecycle(now: Date = Date()) {
-        guard isMarkdown else {
+        guard isMarkdown, windowIsPresentationVisible else {
             cancelPendingCompile()
             return
         }
@@ -615,7 +628,7 @@ struct MarkdownTextView: View, Equatable {
     }
 
     private func scheduleMarkdownCompile(for context: MarkdownRenderRequestContext, now: Date = Date()) {
-        guard isMarkdown else {
+        guard isMarkdown, windowIsPresentationVisible else {
             cancelPendingCompile()
             return
         }
@@ -703,7 +716,7 @@ struct MarkdownTextView: View, Equatable {
         guard latestRequestedSignature == signature else { return }
         guard renderRequestContext.signature == signature else { return }
 
-        attributedText = compiled
+        attributedText = NSAttributedString(attributedString: compiled)
         lastPublishedSignature = signature
         lastPublishedAt = Date()
         compileTask = nil

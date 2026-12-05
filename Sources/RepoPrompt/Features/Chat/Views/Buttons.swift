@@ -5,6 +5,7 @@
 //  Created by Eric Provencher on 2024-10-30.
 //
 
+import RepoPromptInstrumentation
 import SwiftUI
 
 struct TrashButton: View {
@@ -71,7 +72,9 @@ struct SendOrResendButton: View {
     let inputText: String
     let hasMessages: Bool
     let sendWhenEmpty: Bool
+    let isDisabled: Bool
     let sendTooltip: String
+    let disabledTooltip: String?
     let foregroundColor: Color
     let sendAction: () -> Void
     let resendAction: () -> Void
@@ -80,7 +83,9 @@ struct SendOrResendButton: View {
         inputText: String,
         hasMessages: Bool,
         sendWhenEmpty: Bool = false,
+        isDisabled: Bool = false,
         sendTooltip: String = "Send Message",
+        disabledTooltip: String? = nil,
         foregroundColor: Color = .accentColor,
         sendAction: @escaping () -> Void,
         resendAction: @escaping () -> Void
@@ -88,7 +93,9 @@ struct SendOrResendButton: View {
         self.inputText = inputText
         self.hasMessages = hasMessages
         self.sendWhenEmpty = sendWhenEmpty
+        self.isDisabled = isDisabled
         self.sendTooltip = sendTooltip
+        self.disabledTooltip = disabledTooltip
         self.foregroundColor = foregroundColor
         self.sendAction = sendAction
         self.resendAction = resendAction
@@ -123,11 +130,15 @@ struct SendOrResendButton: View {
                 isHovered = hovering && isEnabled
             }
         }
-        .hoverTooltip(inputText.isEmpty && hasMessages ? "Resend Last Message" : sendTooltip)
+        .hoverTooltip(
+            isDisabled
+                ? (disabledTooltip ?? sendTooltip)
+                : (inputText.isEmpty && hasMessages ? "Resend Last Message" : sendTooltip)
+        )
     }
 
     private var isEnabled: Bool {
-        !inputText.isEmpty || hasMessages || sendWhenEmpty
+        !isDisabled && (!inputText.isEmpty || hasMessages || sendWhenEmpty)
     }
 }
 
@@ -138,16 +149,19 @@ enum CancelButtonSource: String {
 }
 
 struct CancelButton: View {
+    @Environment(\.agentModePerfRecorder) private var perfRecorder
     let source: CancelButtonSource
     let action: () -> Void
+    let tooltip: String
     @State private var isHovered = false
     #if DEBUG
         @State private var visibleStartMS: Double?
     #endif
 
-    init(source: CancelButtonSource = .unknown, action: @escaping () -> Void) {
+    init(source: CancelButtonSource = .unknown, tooltip: String = "Cancel AI Response", action: @escaping () -> Void) {
         self.source = source
         self.action = action
+        self.tooltip = tooltip
     }
 
     var body: some View {
@@ -170,23 +184,23 @@ struct CancelButton: View {
                 isHovered = hovering
             }
         }
-        .hoverTooltip("Cancel AI Response")
+        .hoverTooltip(tooltip)
     }
 
     private func recordAppear() {
         #if DEBUG
-            visibleStartMS = AgentModePerfDiagnostics.timestampMSIfEnabled()
+            visibleStartMS = perfRecorder.timestampMSIfEnabled()
             let sourceName = source.rawValue
-            AgentModePerfDiagnostics.increment(AgentModePerfDiagnostics.counterKey("cancelButton.visible.appear", source: sourceName))
-            AgentModePerfDiagnostics.event("cancelButton.visible.appear", fields: ["source": sourceName])
+            perfRecorder.increment(perfRecorder.counterKey("cancelButton.visible.appear", source: sourceName))
+            perfRecorder.event("cancelButton.visible.appear", fields: ["source": sourceName])
         #endif
     }
 
     private func recordDisappear() {
         #if DEBUG
             let sourceName = source.rawValue
-            AgentModePerfDiagnostics.increment(AgentModePerfDiagnostics.counterKey("cancelButton.visible.disappear", source: sourceName))
-            AgentModePerfDiagnostics.durationEvent(
+            perfRecorder.increment(perfRecorder.counterKey("cancelButton.visible.disappear", source: sourceName))
+            perfRecorder.durationEvent(
                 "cancelButton.visibleDuration",
                 startMS: visibleStartMS,
                 fields: ["source": sourceName]

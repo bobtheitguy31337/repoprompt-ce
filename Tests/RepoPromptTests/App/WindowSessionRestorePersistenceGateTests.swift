@@ -7,6 +7,16 @@ import XCTest
 /// snapshot (and the workspace whose agent/oracle settings it points at) is not
 /// overwritten by the transient default/system-workspace startup state.
 final class WindowSessionRestorePersistenceGateTests: XCTestCase {
+    func testAbandonedEntriesNeverProveAbsenceAfterPendingWindowExecutionFinishes() {
+        var gate = WindowSessionRestorePersistenceGate()
+        gate.finishRestoreSessionLoad(pendingEntryCount: 1)
+        gate.abandonPendingRestoreEntries()
+        XCTAssertEqual(gate.oversightTopologyState(hasPendingWindowExecution: true, abandonedEntryCount: 1), .pending)
+        let settled = gate.oversightTopologyState(hasPendingWindowExecution: false, abandonedEntryCount: 1)
+        XCTAssertEqual(settled, .incompleteLeftoversAbandoned(count: 1))
+        XCTAssertFalse(settled.provesAbsence)
+    }
+
     func testIdleGateAllowsImmediatePersistAndHasNothingToFlush() {
         var gate = WindowSessionRestorePersistenceGate()
 
@@ -111,6 +121,73 @@ final class WindowSessionRestorePersistenceGateTests: XCTestCase {
         XCTAssertFalse(gate.isRestoreInProgress)
         XCTAssertTrue(gate.shouldPersistNow(reason: "workspaceSwitch"))
     }
+
+    func testSnapshotKeepsUnclaimedEntriesWhenALiveWindowCloses() {
+        func entry(name: String, instance: Int) -> WindowSessionEntry {
+            WindowSessionEntry(
+                windowKind: .standard,
+                workspaceID: UUID(),
+                workspaceName: name,
+                isSystemWorkspace: false,
+                isEphemeral: false,
+                primaryRepoPath: nil,
+                lastFocused: false,
+                workspaceInstanceNumber: instance,
+                mcpToolsEnabled: true
+            )
+        }
+
+        let live = entry(name: "Live", instance: 1)
+        let closing = entry(name: "Closing", instance: 2)
+        let unclaimed = entry(name: "Unclaimed", instance: 3)
+        let snapshot = WindowSessionSnapshotBuilder.build(
+            version: 4,
+            candidates: [
+                WindowSessionCaptureCandidate(windowID: 1, entry: live),
+                WindowSessionCaptureCandidate(windowID: 2, entry: closing)
+            ],
+            excludedWindowIDs: [2],
+            unclaimedRestoreEntries: [unclaimed]
+        )
+
+        XCTAssertEqual(snapshot.windows.map(\.workspaceID), [live.workspaceID, unclaimed.workspaceID])
+        XCTAssertEqual(snapshot.windows.last?.workspaceInstanceNumber, 3)
+        XCTAssertEqual(snapshot.windows.last?.mcpToolsEnabled, true)
+    }
+
+    #if DEBUG
+        @MainActor
+        func testLiveSwitchCannotTakeAnUnclaimedRestoreNumber() {
+            let sessionURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("windowSessions-\(UUID().uuidString).json")
+            let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: sessionURL)
+            let target = WorkspaceModel(name: "Saved", repoPaths: [])
+            let outgoing = WorkspaceModel(name: "Outgoing", repoPaths: [])
+            let returningID = WindowState.reserveWindowIDForTesting()
+            let freshID = WindowState.reserveWindowIDForTesting()
+            let restoredID = WindowState.reserveWindowIDForTesting()
+
+            XCTAssertEqual(manager.recordWorkspaceSwitch(forWindowID: returningID, to: target), 1)
+            manager.recordWorkspaceSwitch(forWindowID: returningID, to: outgoing)
+            let unclaimed = WindowSessionEntry(
+                windowKind: .standard,
+                workspaceID: target.id,
+                workspaceName: target.name,
+                isSystemWorkspace: false,
+                isEphemeral: false,
+                primaryRepoPath: nil,
+                lastFocused: false,
+                workspaceInstanceNumber: 1
+            )
+            manager.preseedInstanceNumberStateForTesting(from: WindowSessionSnapshot(version: 4, windows: [unclaimed]))
+            manager.setUnclaimedRestoreEntriesForTesting([unclaimed])
+
+            XCTAssertEqual(manager.recordWorkspaceSwitch(forWindowID: returningID, to: target), 2)
+            XCTAssertEqual(manager.recordWorkspaceSwitch(forWindowID: freshID, to: target), 3)
+            manager.setUnclaimedRestoreEntriesForTesting([])
+            XCTAssertEqual(manager.recordWorkspaceSwitch(forWindowID: restoredID, to: target), 1)
+        }
+    #endif
 
     func testWindowClosedMidRestoreReleasesGateAndUnknownWindowFinishIsHarmless() {
         var gate = WindowSessionRestorePersistenceGate()

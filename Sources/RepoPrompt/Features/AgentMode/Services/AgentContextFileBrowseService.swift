@@ -1,5 +1,7 @@
 import Foundation
 import OSLog
+import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 
 struct AgentContextFileBrowseRoot: Equatable, Hashable {
     let id: UUID

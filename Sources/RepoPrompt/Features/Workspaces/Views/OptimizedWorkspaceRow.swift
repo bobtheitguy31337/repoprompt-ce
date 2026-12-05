@@ -3,12 +3,16 @@ import SwiftUI
 /// Optimized workspace row that minimizes re-renders
 struct OptimizedWorkspaceRow: View {
     let workspace: WorkspaceModel
-    let onSwitch: () -> Void
+    let onSwitch: (() -> Void)?
     let onRename: () -> Void
     let onToggleHidden: () -> Void
     let onDelete: () -> Void
+    /// Sets the workspace colour from the row's sticker and context menu; nil shows only the dot
+    /// and offers no menu.
+    let onSetColor: ((WorkspaceColor?) -> Void)?
 
     @State private var showingDeleteConfirmation = false
+    @State private var showingColorPicker = false
     @ObservedObject private var fontScale = FontScaleManager.shared
     private var fontPreset: FontScalePreset {
         fontScale.preset
@@ -17,17 +21,26 @@ struct OptimizedWorkspaceRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(workspace.name)
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 16, weight: .medium))
+                HStack(spacing: 6) {
+                    if let onSetColor {
+                        colorSticker(onSetColor: onSetColor)
+                    } else if let color = workspace.workspaceColor {
+                        WorkspaceColorDot(color: color)
+                    }
+                    Text(workspace.name)
+                        .font(fontPreset.swiftUIFont(sizeAtNormal: 16, weight: .medium))
+                }
 
                 Spacer()
 
-                // Switch to workspace
-                Button(action: onSwitch) {
-                    Image(systemName: "arrow.right.circle")
+                if let onSwitch {
+                    // Switch to workspace
+                    Button(action: onSwitch) {
+                        Image(systemName: "arrow.right.circle")
+                    }
+                    .buttonStyle(CustomButtonStyle())
+                    .hoverTooltip("Switch to workspace")
                 }
-                .buttonStyle(CustomButtonStyle())
-                .hoverTooltip("Switch to workspace")
 
                 // Rename
                 Button(action: onRename) {
@@ -55,7 +68,7 @@ struct OptimizedWorkspaceRow: View {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Delete workspace?")
                             .font(fontPreset.headlineFont)
-                        Text("This will delete \"\(workspace.name)\" from your workspace list.")
+                        Text("This will delete \"\(workspace.name)\" and its saved tabs and session history, including pinned tabs. Running work will be stopped and affected windows will return to the welcome screen. Your project folders are kept.")
                             .font(fontPreset.subheadlineFont)
                             .foregroundColor(.secondary)
                         HStack {
@@ -93,5 +106,24 @@ struct OptimizedWorkspaceRow: View {
             RoundedRectangle(cornerRadius: 8)
                 .fill(Color(NSColor.windowBackgroundColor).opacity(0.85))
         )
+        .contentShape(RoundedRectangle(cornerRadius: 8))
+        .workspaceColorContextMenu(selection: workspace.workspaceColor, onSelect: onSetColor)
+    }
+
+    /// The workspace sticker at row size; a click opens the same swatch picker as the titlebar.
+    private func colorSticker(onSetColor: @escaping (WorkspaceColor?) -> Void) -> some View {
+        Button {
+            showingColorPicker.toggle()
+        } label: {
+            WorkspaceSticker(color: workspace.workspaceColor, size: 16)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .hoverTooltip("Workspace Color")
+        .accessibilityLabel("Workspace Color")
+        .accessibilityValue(workspace.workspaceColor?.accessibilityLabel ?? "None")
+        .popover(isPresented: $showingColorPicker, arrowEdge: .bottom) {
+            WorkspaceColorSwatchPicker(selection: workspace.workspaceColor, onSelect: onSetColor)
+        }
     }
 }
