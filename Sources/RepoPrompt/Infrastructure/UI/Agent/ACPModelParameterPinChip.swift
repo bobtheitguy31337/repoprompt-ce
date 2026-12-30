@@ -1,4 +1,5 @@
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
 import RepoPromptSettingsCore
 import SwiftUI
 
@@ -21,11 +22,7 @@ struct ACPModelParameterPinChip: View {
     /// saved pin round-trips the provider's actual selector key.
     let onSelect: (_ configID: String, _ valueRaw: String?) -> Void
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var pinnedChoice: ACPModelParameterChoice? {
         guard let pinnedValueRaw else { return nil }

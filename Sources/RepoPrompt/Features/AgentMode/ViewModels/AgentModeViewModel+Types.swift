@@ -1,69 +1,67 @@
+import Combine
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
+import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 
-/// Qualifies transcript presentation facts by owner, tab, session object, binding
-/// incarnation and transition. Presentation-only; never an authorization token.
-struct AgentSessionPresentationScope: Equatable {
-    let owner: AgentWorkspaceSessionIndexStore.SessionIndexOwner
-    let tabID: UUID
-    let sessionIdentity: ObjectIdentifier?
-    let binding: AgentPersistentSessionBindingIdentity?
-    let bindingTransitionGeneration: UInt64
-}
+/// Narrow Combine event bus owned by `AgentModeViewModel` for non-SwiftUI observers
+/// (such as Reprompt invalidation and pre-validation hooks) without broad `ObservableObject` fan-out.
+@MainActor
+final class AgentModeEventBus {
+    let sessionsWillChange = PassthroughSubject<Void, Never>()
+    let stateChanges = PassthroughSubject<Void, Never>()
 
-struct AgentPersistedLoadAttempt: Equatable {
-    let scope: AgentSessionPresentationScope
-    let attemptID: UUID
-    let sourceItemsRevision: Int
-    /// The loader's existing commit fence for this bound attempt (never a new authority).
-    let commitToken: AgentModeViewModel.PersistedHydrationCommitToken?
-    /// The settled attempt an explicit Retry admitted this replacement for.
-    let retriedAttemptID: UUID?
+    func sendSessionsWillChange() {
+        sessionsWillChange.send()
+        stateChanges.send()
+    }
 
-    init(
-        scope: AgentSessionPresentationScope,
-        attemptID: UUID,
-        sourceItemsRevision: Int,
-        commitToken: AgentModeViewModel.PersistedHydrationCommitToken? = nil,
-        retriedAttemptID: UUID? = nil
-    ) {
-        self.scope = scope
-        self.attemptID = attemptID
-        self.sourceItemsRevision = sourceItemsRevision
-        self.commitToken = commitToken
-        self.retriedAttemptID = retriedAttemptID
+    func sendStateChange() {
+        stateChanges.send()
     }
 }
 
-enum AgentPersistedLoadExit: Equatable {
-    case payloadApplied
-    case missingPayload
-    case loadFailed
-    case cancelled
-    case sourceRevisionSuperseded
-    case persistenceSuppressed
+enum NormalizedMCPSessionSelector {
+    case exact(tabID: UUID, sessionID: UUID)
+    case session(UUID)
+    case tab(tabID: UUID, sessionID: UUID?, creation: AgentSessionCreationClaim?)
+    case fresh(AgentSessionCreationClaim)
+
+    var intendedSessionID: UUID? {
+        switch self {
+        case let .exact(_, sessionID), let .session(sessionID):
+            sessionID
+        case let .fresh(creation):
+            creation.sessionID
+        case let .tab(_, sessionID, _):
+            sessionID
+        }
+    }
 }
 
-struct AgentSessionPresentationRecord: Equatable {
-    enum Origin: Equatable {
-        case fresh
-        case saved
-    }
+struct PendingMCPSessionTargetDiscard {
+    let target: AgentModeViewModel.MCPSessionTarget
+    let provisionalIndexEntry: AgentSessionIndexEntry?
+    var worktreeOwnershipToken: WorkspaceSessionWorktreeOwnershipToken?
+    var attempt: (id: UUID, task: Task<AgentModeViewModel.MCPSessionTargetDiscardResult, Never>)?
+    var automaticRetryStarted = false
+}
 
-    enum Phase: Equatable {
-        /// Saved load is scheduled/deferred for this scope but has not installed an attempt.
-        case notStarted
-        case loading(AgentPersistedLoadAttempt)
-        case settled(AgentPersistedLoadAttempt, AgentPersistedLoadExit)
-        /// Local state owns the scope (fresh creation, already-loaded or competing local transaction).
-        case settledLocal
-    }
+struct ProvisionalRuntimeTargetIdentity {
+    let sessionObjectIdentifier: ObjectIdentifier
+    let lifecycleIdentity: AgentSessionLifecycleAuthority.Identity
+}
 
-    let scope: AgentSessionPresentationScope
-    let origin: Origin
-    let phase: Phase
+/// The most recent active workspace ID emission observed from the workspace manager.
+struct ActiveWorkspaceEmission {
+    let workspaceID: UUID?
+    /// Emitted while the manager was switching workspaces.
+    let duringSwitch: Bool
+    /// The workspace switch operation the ID was emitted inside, if any.
+    let switchOperationID: UUID?
 }
 
 enum AgentSidebarThreadKey: Hashable, Equatable {
@@ -95,14 +93,33 @@ struct AgentSidebarRenderedActiveRow: Identifiable {
     let showsHeader: Bool
     let isFirstHeader: Bool
     let headerTitle: String
-    /// Set on the first row of a sidebar group section; its header is collapsible.
-    var groupName: String?
-    var isGroupCollapsed = false
-    var groupRowCount = 0
-    /// A collapsed group's first row carries only the header.
+    /// Typed section identifier for the header when `showsHeader` is true.
+    var sectionID: AgentSidebarSectionID?
+    /// Section this row belongs to (present on every row for drag/drop and pin suppression).
+    var containingSection: AgentSidebarSectionID?
+    var isSectionCollapsed = false
+    var sectionRowCount = 0
+    var sectionContainsActive = false
+    var sectionAttentionCount = 0
+    /// True when the row renders inside the dedicated `Pinned` section so inline pin icons hide.
+    var suppressesInlinePinIndicator = false
+    /// A collapsed section's first row carries only the header.
     var hidesRow = false
     /// Set only when a session can render more than once (Overseers tab).
     var occurrenceID: AgentSidebarActiveOccurrenceID?
+
+    /// Convenience accessor for custom group headers.
+    var groupName: String? {
+        sectionID?.groupName
+    }
+
+    var isGroupCollapsed: Bool {
+        sectionID?.groupName != nil && isSectionCollapsed
+    }
+
+    var groupRowCount: Int {
+        sectionID?.groupName != nil ? sectionRowCount : 0
+    }
 
     var id: AgentSidebarActiveOccurrenceID {
         occurrenceID ?? .canonical(session.id)
@@ -110,6 +127,9 @@ struct AgentSidebarRenderedActiveRow: Identifiable {
 }
 
 extension AgentModeViewModel {
+    /// Source-compatibility alias for the per-tab runtime session.
+    typealias TabSession = AgentTabSession
+
     enum UserTurnSubmissionResult: Equatable {
         case submitted
         case blocked(message: String)
@@ -119,10 +139,6 @@ extension AgentModeViewModel {
 
     typealias AgentComposerSubmitClaimRejection = AgentSessionComposerSubmitClaimRejection
     typealias AgentComposerSubmitClaimResult = AgentSessionComposerSubmitClaimResult
-
-    typealias RunInteractionStateChangeReason = AgentRunInteractionStateChangeReason
-
-    typealias AgentInteractionTransport = AgentRunInteractionTransport
 
     typealias UIRefreshScope = AgentSessionPresentationRefreshScope
 
@@ -136,11 +152,6 @@ extension AgentModeViewModel {
     }
 
     typealias PersistentBindingTransitionToken = AgentPersistentBindingTransitionToken
-
-    struct PersistedHydrationCommitToken: Equatable {
-        let transition: PersistentBindingTransitionToken
-        let requestedSessionID: UUID
-    }
 
     struct RemovalPreflightSessionClaim: Equatable {
         let tabID: UUID
@@ -197,62 +208,130 @@ extension AgentModeViewModel {
         case restoreProjection
     }
 
+    /// The common case reuses the box. Distinct boxes can come from different windows.
+    final class SidebarSignatureBox<Element: Equatable>: Equatable {
+        let elements: [Element]
+
+        init(elements: [Element]) {
+            self.elements = elements
+        }
+
+        static func == (lhs: SidebarSignatureBox<Element>, rhs: SidebarSignatureBox<Element>) -> Bool {
+            lhs === rhs || lhs.elements == rhs.elements
+        }
+    }
+
+    struct SidebarComposeTabSignaturesMemo {
+        /// Retention keeps the array immutable under copy-on-write while it is cached.
+        let retainedTabs: [ComposeTabState]
+        let boundSessionIDs: Set<UUID>
+        let foreignWriters: [AgentSidebarWriterObserver.ForeignWriterKey: AgentSidebarWriterObserver.Status]
+        let box: SidebarSignatureBox<AgentSessionSidebarTabMetadataSignature>
+        /// Subset of tabs with `activeAgentSessionID == nil` so foreground-draft checks
+        /// scan only unbound tabs instead of the full workspace tab list.
+        let unboundDraftCandidates: [(id: UUID, isForegroundAgentDraft: Bool)]
+
+        var signatures: [AgentSessionSidebarTabMetadataSignature] {
+            box.elements
+        }
+    }
+
+    struct SidebarStashedTabSignaturesMemo {
+        let retainedStashedTabs: [StashedTab]
+        let boundSessionIDs: Set<UUID>
+        let foreignWriters: [AgentSidebarWriterObserver.ForeignWriterKey: AgentSidebarWriterObserver.Status]
+        let box: SidebarSignatureBox<AgentSessionSidebarStashedTabSignature>
+
+        var signatures: [AgentSessionSidebarStashedTabSignature] {
+            box.elements
+        }
+    }
+
     struct SidebarSessionRowsCacheKey: Equatable {
         let workspaceID: UUID?
         let rowContentRevision: Int
-        let tabMetadataSignatures: [AgentSessionSidebarTabMetadataSignature]
+        let tabMetadataSignatures: SidebarSignatureBox<AgentSessionSidebarTabMetadataSignature>
         let restorePresentation: SidebarRestorePresentationKey
+        var unsentForegroundDraftTabIDs: Set<UUID> = []
+    }
+
+    struct ArchivedSidebarProjectionCacheKey: Equatable {
+        let workspaceID: UUID?
+        let rowContentRevision: Int
+        let searchText: String
+        let sortConfig: AgentSidebarSortConfiguration
+        let isAllTab: Bool
+        let stashedTabSignatures: SidebarSignatureBox<AgentSessionSidebarStashedTabSignature>
+        let archivedSessionsExpanded: Bool
+        let restorePresentation: SidebarRestorePresentationKey
+        let dateSectionDayBoundaries: AgentSidebarDateSectionBucket.DayBoundaries
+    }
+
+    struct ArchivedSidebarProjection {
+        let tabsForHeader: [StashedTab]
+        let tabsForRows: [StashedTab]
+        let dateInfoByStashedTabID: [UUID: SidebarSessionDateInfo]
+        let sessionIDByStashedTabID: [UUID: UUID]
+        let renderedRows: [AgentSidebarRenderedArchivedRow]
     }
 
     struct SidebarListProjectionCacheKey: Equatable {
         let workspaceID: UUID?
         let sidebarSnapshot: AgentSessionSidebarSnapshot
-        let currentTabID: UUID?
-        let composeTabMetadataSignatures: [AgentSessionSidebarTabMetadataSignature]
-        let stashedTabSignatures: [AgentSessionSidebarStashedTabSignature]
+        let composeTabMetadataSignatures: SidebarSignatureBox<AgentSessionSidebarTabMetadataSignature>
+        let stashedTabSignatures: SidebarSignatureBox<AgentSessionSidebarStashedTabSignature>
         let archivedSessionsExpanded: Bool
         let showComposeTabsWithoutAgentSessions: Bool
         let restorePresentation: SidebarRestorePresentationKey
+        let dateSectionDayBoundaries: AgentSidebarDateSectionBucket.DayBoundaries
         /// Live oversight pairs; non-empty only while the Overseers tab is selected, so link changes
         /// (including a retarget that keeps the same overseers) rebuild that tab and no other.
         var liveOverseerRelations: Set<AgentSidebarOverseerRelation> = []
         /// Live running/waiting tabs; non-empty only while the Active tab is selected.
         var liveActiveTabIDs: Set<UUID> = []
+        /// Live run states keyed by tab ID; populated only when Attention sort mode is active.
+        var liveAttentionRunStates: [UUID: AgentSessionRunState] = [:]
+        /// Live unsent foreground draft tabs (opened via New Session before first send).
+        var unsentForegroundDraftTabIDs: Set<UUID> = []
+    }
+
+    struct SidebarListProjectionCacheEntry {
+        let key: SidebarListProjectionCacheKey
+        let currentTabID: UUID?
+        /// True when the cached projection depends on `currentTabID` (either a collapsed thread/overseer
+        /// branch was held open for it, or a collapsed section header's active indicator reflects it).
+        let currentTabIDAffectsCollapsedPresentation: Bool
+        /// Tab IDs whose selection would expand a collapsed thread/overseer branch or flip a collapsed
+        /// section header's active indicator.
+        let collapsedSensitiveTabIDs: Set<UUID>
+        let projection: SidebarListProjection
     }
 
     struct SidebarListProjection {
         let workspaceID: UUID?
+        var foreignWriters: [UUID: AgentSessionRuntimeStore.WriterRunState] = [:]
         /// An actual switch/queued adoption is unresolved: no outgoing rows and no target headings (§5.3).
         let isOwnerPending: Bool
         let filteredSessions: [SidebarSession]
-        let pagedSessions: [SidebarSession]
-        let effectiveVisibleSessionCount: Int
+        /// Prebuilt rendered active rows (collapsible sections or overseer groups), keyed by row/occurrence id.
+        let renderedActiveRows: [AgentSidebarRenderedActiveRow]
+        var sectionSummaries: [AgentSidebarSectionID: AgentSidebarSectionSummary] = [:]
+        var rootTabIDsBySection: [AgentSidebarSectionID: [UUID]] = [:]
+        var availableSectionIDs: [AgentSidebarSectionID] = []
+        var availableGroupNames: [String] = []
+        var hasManualOrder: Bool = false
+        var isRestoringBaseline: Bool = false
         let archivedSessionTabsForHeader: [StashedTab]
-        let pagedArchivedSessionTabsForRows: [StashedTab]
+        let archivedSessionTabsForRows: [StashedTab]
+        let renderedArchivedRows: [AgentSidebarRenderedArchivedRow]
         let archivedDateInfoByStashedTabID: [UUID: SidebarSessionDateInfo]
         let archivedSessionIDByStashedTabID: [UUID: UUID]
         let defaultCollapseSeedKeys: [AgentSidebarThreadKey]
         let existingSelectionIdentities: Set<AgentSidebarSelectionIdentity>
         let renderedSelectionOrder: [AgentSidebarSelectionIdentity]
         /// Overseers tab only: prebuilt occurrences (a session may appear under several overseers).
-        /// Nil for every other tab, which renders through the ordinary group/date sections.
+        /// Nil for every other tab, which renders through the ordinary collapsible sections.
         var overseerRenderedRows: [AgentSidebarRenderedActiveRow]?
-
-        var hasMoreSessions: Bool {
-            filteredSessions.count > effectiveVisibleSessionCount
-        }
-
-        var remainingSessionCount: Int {
-            max(0, filteredSessions.count - effectiveVisibleSessionCount)
-        }
-
-        var hasMoreArchivedSessions: Bool {
-            archivedSessionTabsForHeader.count > pagedArchivedSessionTabsForRows.count
-        }
-
-        var remainingArchivedSessionCount: Int {
-            max(0, archivedSessionTabsForHeader.count - pagedArchivedSessionTabsForRows.count)
-        }
     }
 
     struct SidebarBulkMutationTargets: Equatable {
@@ -288,6 +367,7 @@ extension AgentModeViewModel {
     /// from `ComposeTabState` values passed by the sidebar view.
     struct AgentSessionSidebarTabMetadataSignature: Equatable {
         let tabID: UUID
+        var foreignWriter: AgentSessionRuntimeStore.WriterRunState?
         let order: Int
         let normalizedName: String
         let activeAgentSessionID: UUID?
@@ -295,6 +375,8 @@ extension AgentModeViewModel {
         let pinnedOrder: Int?
         let sidebarGroup: String?
         let sidebarGroupOrder: Int?
+        var sidebarGroupItemOrder: Int?
+        let color: String?
         let lastModified: Date
     }
 
@@ -325,6 +407,7 @@ extension AgentModeViewModel {
         /// live change must refresh rows even when no index entry exists to carry it.
         var worktreeBindingSummaries: [AgentSessionWorktreeBindingSummary] = []
         var worktreeMergeAttention: AgentWorktreeMergeAttention?
+        var isUnsentForegroundDraft: Bool = false
     }
 
     /// Fingerprint of every VM-level input that affects the rendered session sidebar.
@@ -339,13 +422,18 @@ extension AgentModeViewModel {
         let sessionListCacheReady: Bool
         let tabsWithActiveAgentRun: Set<UUID>
         let mcpControlledTabIDs: Set<UUID>
-        let tabMetadataSignatures: [AgentSessionSidebarTabMetadataSignature]
-        let sessionSignatures: [AgentSessionSidebarTabSignature]
-        let sessionIndex: [UUID: AgentSessionIndexEntry]
-        let sessionListSortDates: [UUID: Date]
+        let tabMetadataSignaturesBox: SidebarSignatureBox<AgentSessionSidebarTabMetadataSignature>
+        let sessionSignatures: [UUID: AgentSessionSidebarTabSignature]
+        let revisionScope: UUID?
+        let sessionIndexRevision: UInt64
+        let sessionListSortDatesRevision: UInt64
         /// Baseline revision (nil once released) and owner-pending state; a baseline-only change must
         /// invalidate consumers even when index and transcript inputs are unchanged.
         let sidebarRestorePresentation: SidebarRestorePresentationKey
+
+        var tabMetadataSignatures: [AgentSessionSidebarTabMetadataSignature] {
+            tabMetadataSignaturesBox.elements
+        }
     }
 
     /// Positional restoration state that row caches, the list projection and fingerprints key on.
@@ -379,21 +467,10 @@ extension AgentModeViewModel {
     /// provider binding layer's top-level permission profile model.
     typealias AgentPermissionProfile = AgentProviderPermissionProfile
 
-    typealias AgentRunEpochTransitionIntent = RepoPromptApp.AgentRunEpochTransitionIntent
-    typealias AgentMCPControlContext = RepoPromptApp.AgentMCPControlContext
+    typealias AgentRunEpochTransitionIntent = RepoPromptAgentRuntime.AgentRunEpochTransitionIntent
+    typealias AgentMCPControlContext = RepoPromptAgentRuntime.AgentMCPControlContext
 
-    /// Internal for cross-file AgentModeViewModel extension access after the mechanical file split.
-    enum MCPActiveInstructionDeliverySignalTiming: Equatable {
-        /// The instruction can wake MCP waiters as soon as the local optimistic submit is accepted.
-        case afterOptimisticSubmit
-        /// The runtime has a provider-specific handoff path and wakes MCP waiters after provider send.
-        case afterProviderSend
-    }
-
-    enum ActiveProviderSteeringRoute: Equatable {
-        case acpPrompt
-        case claudeNativeInterrupt
-    }
+    typealias ActiveProviderSteeringRoute = AgentSessionInputRouting.ActiveSteeringRoute
 
     typealias MCPInstructionDispatch = AgentMCPInstructionDispatch
     typealias MCPActiveInstructionDispatchPlan = AgentMCPActiveInstructionDispatchPlan
@@ -402,7 +479,7 @@ extension AgentModeViewModel {
 
     enum MCPSessionCreationKind {
         case mcpControlled
-        case oversightLane(creatorSessionID: UUID)
+        case oversightLane(creatorSessionID: UUID, workflow: AgentWorkflowDefinition? = nil)
         case human
 
         /// User-visible top-level creation retains a published identity on partial failure.
@@ -494,21 +571,9 @@ extension AgentModeViewModel {
     /// provider-neutral domain command vocabulary directly.
     typealias AttachmentTurnDisposition = DomainAgentRunAttachmentTurnDisposition
 
-    enum AttachmentTurnState: Equatable {
-        case idle
-        case reserved(reservationID: UUID, attachments: [AgentFileAttachment])
-        case consumed(reservationID: UUID, attachments: [AgentFileAttachment])
-    }
-
-    struct CodexComputerUseActivation: Equatable {
-        let id: UUID
-        let createdAt: Date
-    }
-
     struct NativeSlashPreparedUserTurn: Equatable {
         let command: CodexAgentModeCoordinator.NativeSlashCommand
         let argumentsText: String
-        let providerText: String
         let bubbleWorkflow: AgentWorkflowDefinition?
         let shouldEnableCodexComputerUse: Bool
     }
@@ -517,109 +582,15 @@ extension AgentModeViewModel {
 
     typealias PendingHandoffState = AgentPendingHandoffState
 
-    struct CodexWatchdogState: Equatable {
-        var lastProgressAt: Date?
-        var progressGeneration: UInt64 = 0
-        var suppressUntil: Date?
-        /// Bounded, in-memory identity for the last ambiguous upstream probe.
-        /// Never logged or persisted; real provider/tool progress clears it.
-        var lastAmbiguousProbeKind: String?
-        var lastAmbiguousProbeFingerprint: String?
-        var ambiguousActiveProbeCount: Int = 0
-    }
+    typealias CodexWatchdogState = AgentCodexWatchdogState
 
-    enum CodexNativeStartupDisposition: Equatable {
-        case fresh
-        case resumed
-        case resumeFellBackToFresh
-        case resumeTimedOut
-    }
+    typealias CodexNativeStartupDisposition = AgentCodexNativeStartupDisposition
 
-    /// Exact provider reference known to exceed the resume frame budget in this session.
-    struct CodexOversizedResumeTarget: Equatable {
-        var conversationID: String?
-        var rolloutPath: String?
-    }
+    typealias CodexNativeToolLivenessState = AgentCodexNativeToolLivenessState
 
-    struct CodexResumeTimeoutState: Equatable {
-        var conversationID: String?
-        var rolloutPath: String?
-        var consecutiveTimeouts: Int = 0
-    }
+    typealias BashLiveExecutionState = AgentBashLiveExecutionState
 
-    struct CodexNativeToolLivenessState: Equatable {
-        struct Key: Hashable {
-            let invocationID: UUID?
-            let fallbackSignature: String
-        }
-
-        struct Execution: Equatable {
-            let toolName: String
-            let turnID: String?
-            let startedAt: Date
-            var lastSignalAt: Date
-            var processID: String?
-            var sawRunningUpdate: Bool = false
-        }
-
-        var inFlight: [Key: Execution] = [:]
-    }
-
-    struct BashLiveExecutionState: Equatable {
-        private static let runningStatusWords: Set<String> = ["running", "in_progress", "inprogress", "in-progress", "pending"]
-
-        let executionKey: String
-        let transcriptItemID: UUID
-        let toolName: String
-        let invocationID: UUID?
-        let fallbackSignature: String
-        var processID: String?
-        var command: String?
-        var statusWord: String?
-        var exitCode: Int?
-        var output: String?
-        var isSummaryOnly: Bool
-        var lastSignalAt: Date
-
-        var isRunning: Bool {
-            guard let statusWord = statusWord?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-                  !statusWord.isEmpty
-            else {
-                return exitCode == nil
-            }
-            return Self.runningStatusWords.contains(statusWord)
-        }
-
-        var parsedResult: BashToolResultParser.ParsedResult {
-            .init(
-                isRunning: isRunning,
-                command: command,
-                statusWord: statusWord,
-                exitCode: exitCode,
-                output: output,
-                processID: processID,
-                isSummaryOnly: isSummaryOnly
-            )
-        }
-
-        var renderedResultJSON: String {
-            BashToolResultParser.resultJSON(
-                statusWord: statusWord ?? (isRunning ? "running" : "completed"),
-                command: command,
-                processID: processID,
-                output: output,
-                exitCode: exitCode,
-                summaryOnly: isSummaryOnly
-            )
-        }
-    }
-
-    enum AgentTranscriptAutoFollowArmingState: String, Codable, Equatable {
-        case armed
-        case disarmedAfterManualDetach
-    }
-
-    typealias DerivedTranscriptSyncState = AgentDerivedTranscriptSyncState
+    typealias AgentTranscriptAutoFollowArmingState = RepoPromptAgentRuntime.AgentTranscriptAutoFollowArmingState
 
     struct ActiveTranscriptFollowBindingState: Equatable {
         var tabID: UUID?
@@ -646,6 +617,8 @@ extension AgentModeViewModel {
         let lastUserMessageAt: Date?
         let activityDate: Date
         let isPinned: Bool
+        /// User-chosen sidebar colour (`ComposeTabState.color`); nil means None.
+        let color: WorkspaceColor?
         let sessionID: UUID?
         let canStash: Bool
         let parentSessionID: UUID?
@@ -687,6 +660,7 @@ extension AgentModeViewModel {
             lastUserMessageAt: Date?,
             activityDate: Date,
             isPinned: Bool,
+            color: WorkspaceColor? = nil,
             sessionID: UUID?,
             canStash: Bool = false,
             parentSessionID: UUID?,
@@ -710,6 +684,7 @@ extension AgentModeViewModel {
             self.lastUserMessageAt = lastUserMessageAt
             self.activityDate = activityDate
             self.isPinned = isPinned
+            self.color = color
             self.sessionID = sessionID
             self.canStash = canStash
             self.parentSessionID = parentSessionID
@@ -745,6 +720,7 @@ extension AgentModeViewModel {
                 lastUserMessageAt: lastUserMessageAt,
                 activityDate: activityDate,
                 isPinned: isPinned,
+                color: color,
                 sessionID: sessionID,
                 canStash: canStash,
                 parentSessionID: parentSessionID,
@@ -785,56 +761,11 @@ extension AgentModeViewModel {
         var stashedTabIDs: Set<UUID> = []
     }
 
-    struct AgentExecutionWorktreeSelection: Equatable, Identifiable {
-        let repositoryID: String
-        let repoKey: String
-        let worktreeID: String
-        let path: String
-        let name: String?
-        let branch: String?
-        let head: String?
-        let isDetached: Bool
-        let label: String
-        let colorHex: String?
-        let isLocked: Bool
-        let lockReason: String?
-        let isPrunable: Bool
-        let prunableReason: String?
+    typealias AgentExecutionWorktreeSelection = RepoPromptAgentRuntime.AgentExecutionWorktreeSelection
 
-        var id: String {
-            presentationID
-        }
+    typealias InitialStartLocation = AgentInitialStartLocation
 
-        /// Stable SwiftUI identity for picker presentation. Selection semantics
-        /// remain repositoryID + worktreeID; this ID also includes the normalized
-        /// path so malformed duplicate Git records cannot collide in ForEach.
-        var presentationID: String {
-            let checkoutPath = CheckoutPathIdentity.canonicalPathOrOriginal(path)
-            return "\(repositoryID)::\(worktreeID)::\(checkoutPath)"
-        }
-    }
-
-    enum InitialStartLocation: Equatable {
-        case local
-        case newWorktree
-        case existingWorktree(AgentExecutionWorktreeSelection)
-
-        var label: String {
-            switch self {
-            case .local:
-                "Work locally"
-            case .newWorktree:
-                "New worktree"
-            case let .existingWorktree(selection):
-                selection.label
-            }
-        }
-    }
-
-    enum ExecutionLocationChangeConfirmation: Equatable {
-        case startedThreadRestart
-        case activeRunStop
-    }
+    typealias ExecutionLocationChangeConfirmation = AgentSessionWorktreeRuntime.Confirmation
 
     enum ExecutionLocationChangeResult: Equatable {
         case applied
@@ -852,11 +783,7 @@ extension AgentModeViewModel {
         let provider: AgentProviderKind
     }
 
-    enum WorktreeBindingTransitionIntent {
-        case initialSend
-        case userExecutionLocationChange(confirmation: ExecutionLocationChangeConfirmation?)
-        case externalManagement
-    }
+    typealias WorktreeBindingTransitionIntent = AgentSessionWorktreeRuntime.Intent
 
     /// Internal for cross-file AgentModeViewModel extension access after the mechanical file split.
     struct PendingUserTurnState: Equatable {
@@ -877,13 +804,10 @@ extension AgentModeViewModel {
     /// (e.g., steering send failed, or the user cancelled the run while messages were queued).
     typealias DraftRestorationEvent = AgentComposerDraftRestorationEvent
 
-    typealias SlashSkillToken = AgentSlashSkillToken
-    typealias ResolvedSlashSkillInvocation = AgentResolvedSlashSkillInvocation
-
     /// Internal for cross-file AgentModeViewModel extension access after the mechanical file split.
     struct ResolvedNativeSlashCommand: Equatable {
         let command: CodexAgentModeCoordinator.NativeSlashCommand
-        let token: SlashSkillToken
+        let token: AgentSlashSkillToken
         let argumentsText: String
     }
 }

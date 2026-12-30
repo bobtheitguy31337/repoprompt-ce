@@ -1,8 +1,10 @@
+import RepoPromptDesignSystem
 import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 import SwiftUI
 
 struct TelemetrySettingsView: View {
-    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
+    private let globalSettings = GlobalSettingsStore.shared
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var telemetryEnabledBinding: Binding<Bool> {

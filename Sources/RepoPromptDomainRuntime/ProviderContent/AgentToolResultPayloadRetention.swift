@@ -100,7 +100,12 @@ package enum AgentToolResultPayloadRetention {
 
     /// `completed` / `failed` for a bare `{"status":…}` terminal marker.
     package static func terminalMarkerStatus(_ payload: String?) -> String? {
-        guard let object = jsonObject(payload), object.count == 1,
+        guard let object = jsonObject(payload) else { return nil }
+        return terminalMarkerStatus(object)
+    }
+
+    private static func terminalMarkerStatus(_ object: [String: Any]) -> String? {
+        guard object.count == 1,
               let status = (object["status"] as? String)?.lowercased(),
               status == "completed" || status == "failed"
         else { return nil }

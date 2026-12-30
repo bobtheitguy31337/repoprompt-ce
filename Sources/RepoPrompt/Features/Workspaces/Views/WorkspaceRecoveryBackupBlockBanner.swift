@@ -1,5 +1,5 @@
 import AppKit
-import Combine
+import RepoPromptDesignSystem
 import SwiftUI
 
 /// A workspace whose saves are refused because RepoPrompt could not make a recovery copy of tabs it
@@ -164,26 +164,29 @@ enum WorkspaceRecoveryDraftMerge {
 struct WorkspaceRecoveryBackupBlockBanner: View {
     let workspaceManager: WorkspaceManagerViewModel
 
-    @State private var block: WorkspaceRecoveryBackupBlock?
     @State private var isRetrying = false
     @State private var retryFailed = false
 
+    /// Reads `recoveryBackupBlocks` first so switching workspaces while unblocked never tracks
+    /// `activeWorkspaceID` or triggers no-op view invalidations.
+    static func activeBlock(in workspaceManager: WorkspaceManagerViewModel) -> WorkspaceRecoveryBackupBlock? {
+        let blocks = workspaceManager.recoveryBackupBlocks
+        guard !blocks.isEmpty, let activeID = workspaceManager.activeWorkspaceID else { return nil }
+        return blocks[activeID]
+    }
+
+    private var activeBlock: WorkspaceRecoveryBackupBlock? {
+        Self.activeBlock(in: workspaceManager)
+    }
+
     var body: some View {
         Group {
-            if let block {
+            if let block = activeBlock {
                 content(block)
             }
         }
-        // Narrow subscription: the banner never observes the whole workspace manager.
-        .onReceive(
-            workspaceManager.$recoveryBackupBlocks
-                .combineLatest(workspaceManager.$activeWorkspaceID.removeDuplicates())
-                .map { blocks, activeID in activeID.flatMap { blocks[$0] } }
-        ) { current in
-            if current?.id != block?.id {
-                retryFailed = false
-            }
-            block = current
+        .onChange(of: activeBlock?.id) { _, _ in
+            retryFailed = false
         }
     }
 
@@ -210,7 +213,7 @@ struct WorkspaceRecoveryBackupBlockBanner: View {
                     }
                 } else {
                     Button(isRetrying ? "Retrying…" : "Retry") {
-                        retry(block.workspaceID)
+                        retry(block)
                     }
                     .disabled(isRetrying)
                 }
@@ -253,11 +256,13 @@ struct WorkspaceRecoveryBackupBlockBanner: View {
             + "until a save succeeds. \(reason.guidance)"
     }
 
-    private func retry(_ workspaceID: UUID) {
+    private func retry(_ block: WorkspaceRecoveryBackupBlock) {
         isRetrying = true
         Task { @MainActor in
-            let saved = await workspaceManager.retryRecoveryBackupBlockedSave(workspaceID: workspaceID)
-            isRetrying = false
+            defer { isRetrying = false }
+            guard activeBlock?.id == block.id else { return }
+            let saved = await workspaceManager.retryRecoveryBackupBlockedSave(workspaceID: block.workspaceID)
+            guard activeBlock?.id == block.id else { return }
             retryFailed = !saved
         }
     }

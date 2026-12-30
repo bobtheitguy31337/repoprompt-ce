@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// One field a reversible organize call changed: the value before, and the value the call wrote.
@@ -8,7 +9,7 @@ enum AgentSessionOrganizeFieldChange: Equatable {
     case pinned(before: Bool, beforeRank: Int?, after: Bool)
     /// Pin rank only (reorders and rank materialization).
     case pinRank(before: Int?, after: Int?)
-    case group(before: String?, beforeOrder: Int?, after: String?, afterOrder: Int?)
+    case group(before: String?, beforeOrder: Int?, beforeItemOrder: Int?, after: String?, afterOrder: Int?)
     /// Group order value only, qualified by the group whose order changed.
     case groupOrder(group: String, before: Int?, after: Int?)
 }
@@ -70,7 +71,9 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
         .adminArchive, .adminUnarchive
     ]
 
-    private let backend: any AgentSessionOrganizingBackend
+    private let backend: any AgentSessionOrganizingReadBackend
+    private let metadata: any AgentSessionOrganizingMetadataBackend
+    private let lifecycle: any AgentSessionOrganizingLifecycleBackend
     private let isLeaseCurrent: @MainActor (DomainDelegationScopeLease) -> Bool
     private let isGroupOrderLeaseCurrent: @MainActor (DomainDelegationScopeLease) -> Bool
     /// Whether the scope is still live and its whole chain holds `control`, for targets that turned
@@ -82,7 +85,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
     private var undoLedger: DomainAgentSessionAdministrationUndoLedger<AgentSessionOrganizeUndoPayload>
 
     init(
-        backend: any AgentSessionOrganizingBackend,
+        backend: any AgentSessionOrganizingReadBackend & AgentSessionOrganizingMetadataBackend & AgentSessionOrganizingLifecycleBackend,
         isLeaseCurrent: @escaping @MainActor (DomainDelegationScopeLease) -> Bool,
         holdsControl: @escaping @MainActor (DomainDelegationScopeRecord) -> Bool,
         holdsObserve: @escaping @MainActor (DomainDelegationScopeRecord) -> Bool = { _ in false },
@@ -92,6 +95,8 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
         undoLifetime: TimeInterval = 15 * 60
     ) {
         self.backend = backend
+        metadata = backend
+        lifecycle = backend
         self.isLeaseCurrent = isLeaseCurrent
         self.isGroupOrderLeaseCurrent = isGroupOrderLeaseCurrent ?? isLeaseCurrent
         self.holdsControl = holdsControl
@@ -270,6 +275,14 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
 
     // MARK: - Perform
 
+    /// Canonical rename validation shared by scoped administration and inherent self-rename.
+    static func validatedRenameName(_ args: [String: Value]) throws -> String {
+        guard let raw = try AgentSessionAdminArguments.string(args, "name"),
+              !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { throw AgentSessionAdminArguments.invalid("rename requires a non-empty name.") }
+        return AgentSession.validatedName(raw)
+    }
+
     func perform(_ batch: AgentSessionAdministrationAuthorizedBatch) async throws -> Value {
         let leases = Dictionary(batch.leases.map { ($0.targetSessionID, $0) }, uniquingKeysWith: { first, _ in first })
         let context = Context(
@@ -279,10 +292,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
         let args = batch.request.arguments
         switch batch.request.operation {
         case .adminRename:
-            guard let raw = try AgentSessionAdminArguments.string(args, "name"),
-                  !AgentSession.validatedName(raw).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            else { throw AgentSessionAdminArguments.invalid("rename requires a non-empty name.") }
-            return finish(context, payload: rename(context, name: AgentSession.validatedName(raw)))
+            return try finish(context, payload: rename(context, name: Self.validatedRenameName(args)))
         case .adminSetPin:
             guard let pinned = try AgentSessionAdminArguments.bool(args, "pinned") else {
                 throw AgentSessionAdminArguments.invalid("set_pin requires pinned (boolean).")
@@ -387,7 +397,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
 
     private func rename(_ context: Context, name: String) -> AgentSessionOrganizeUndoPayload? {
         let states = currentOnly(context, eligibleStates(context, archived: false) { $0.name == name })
-        let changed = backend.rename(states.map(\.sessionID), to: name)
+        let changed = metadata.rename(states.map(\.sessionID), to: name)
         let after = backend.states(of: Array(changed))
         record(context, attempted: states, changed: changed)
         return .fields(states.filter { changed.contains($0.sessionID) }.compactMap { state in
@@ -400,7 +410,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
 
     private func setPin(_ context: Context, pinned: Bool) -> AgentSessionOrganizeUndoPayload? {
         let states = currentOnly(context, eligibleStates(context, archived: false) { $0.isPinned == pinned })
-        let changed = states.isEmpty ? [] : backend.setPinned(pinned, sessionIDs: states.map(\.sessionID))
+        let changed = states.isEmpty ? [] : metadata.setPinned(pinned, sessionIDs: states.map(\.sessionID))
         record(context, attempted: states, changed: changed)
         return .fields(states.filter { changed.contains($0.sessionID) }.map {
             AgentSessionOrganizeFieldRestore(
@@ -432,10 +442,16 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
         guard let workspaceID, let current = backend.pinnedSessionOrder(workspaceID: workspaceID) else {
             return Self.workspaceNotLoaded(workspaceID)
         }
+        guard Set(current).count == current.count else {
+            throw AgentSessionAdminArguments.invalid("Pinned sessions contain duplicate identities.")
+        }
         // CAS on the named pins' current relative order.
-        if case let .failure(error) = DomainAgentSessionOrdering.permute(
+        let permuted: [UUID]
+        switch DomainAgentSessionOrdering.permute(
             current: current, expected: expected, desired: order, describe: \.uuidString
         ) {
+        case let .success(result): permuted = result
+        case let .failure(error):
             return Self.orderingFailure(error, operation: context.batch.request.operation.adminOperationName, arguments: args, scopeID: context.batch.scope.id)
         }
         // Only the named pins are ever written (see `DomainAgentSessionPinRanks`): they swap their own
@@ -446,12 +462,28 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
             current: current.map { ($0, rankBefore[$0] ?? nil) },
             desired: order
         )
+        let named = Set(order)
+        var tabRanks: [UUID: Int] = [:]
+        for (id, rank) in planned.ranks {
+            guard let tabID = states[id]?.tabID, tabRanks.updateValue(rank, forKey: tabID) == nil else {
+                throw AgentSessionAdminArguments.invalid("Pinned sessions must have distinct tabs.")
+            }
+        }
+        guard let projected = backend.pinnedSessionOrder(workspaceID: workspaceID, applyingTabRanks: tabRanks) else {
+            return Self.workspaceNotLoaded(workspaceID)
+        }
+        let preservesOrder = planned.keptSlots
+            ? projected == permuted
+            : projected.filter(named.contains) == order
+            && projected.filter { !named.contains($0) } == current.filter { !named.contains($0) }
+        guard preservesOrder else {
+            throw AgentSessionAdminArguments.invalid("Sidebar groups or threads prevent the requested pinned order from being displayed.")
+        }
         let writes = planned.ranks.filter { rankBefore[$0.key] ?? nil != $0.value }
         guard order.allSatisfy(context.isCurrent) else {
             return Self.scopeNoLongerCurrent(context.batch.request.operation)
         }
-        let changed = writes.isEmpty ? [] : backend.setPinnedRanks(writes.mapValues { Optional($0) })
-        let named = Set(order)
+        let changed = writes.isEmpty ? [] : metadata.setPinnedRanks(writes.mapValues { Optional($0) })
         for id in order {
             context.add(id, changed.contains(id) ? .changed : .unchanged)
         }
@@ -482,14 +514,14 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
             for id in ids {
                 writtenOrder[id] = order
             }
-            changed.formUnion(backend.setGroup(group, order: order, sessionIDs: ids))
+            changed.formUnion(metadata.setGroup(group, order: order, sessionIDs: ids))
         }
         record(context, attempted: states, changed: changed)
         return .fields(states.filter { changed.contains($0.sessionID) }.map {
             AgentSessionOrganizeFieldRestore(
                 sessionID: $0.sessionID,
                 change: .group(
-                    before: $0.sidebarGroup, beforeOrder: $0.sidebarGroupOrder,
+                    before: $0.sidebarGroup, beforeOrder: $0.sidebarGroupOrder, beforeItemOrder: $0.sidebarGroupItemOrder,
                     after: group, afterOrder: writtenOrder[$0.sessionID] ?? nil
                 )
             )
@@ -551,7 +583,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
         guard affected.allSatisfy(context.isCurrent) else {
             return Self.scopeNoLongerCurrent(context.batch.request.operation)
         }
-        let outcome = await backend.commitGroupOrderValues(
+        let outcome = await metadata.commitGroupOrderValues(
             writes, workspaceID: workspaceID,
             expected: Set(entries.map { AgentSessionGroupOrderEntry(sessionID: $0.sessionID, group: $0.group, order: $0.order) }),
             affectedSessionIDs: Set(affected), isAuthorized: context.isCurrent
@@ -610,7 +642,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
         let backend = backend
         let holdsControl = holdsControl
         let scope = context.batch.scope
-        var outcome = await backend.archive(ids, isAuthorized: { id in
+        var outcome = await lifecycle.archive(ids, isAuthorized: { id in
             guard context.isCurrent(id) else {
                 refusals.clear(id)
                 return false
@@ -638,7 +670,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
     private func unarchive(_ context: Context) async -> AgentSessionOrganizeUndoPayload? {
         let states = currentOnly(context, eligibleStates(context, archived: true) { _ in false })
         let ids = states.map(\.sessionID)
-        let outcome = await backend.unarchive(ids, isAuthorized: context.isCurrent)
+        let outcome = await lifecycle.unarchive(ids, isAuthorized: context.isCurrent)
         recordUnarchive(context, attempted: ids, outcome: outcome)
         return .archive(ids.filter(outcome.restored.contains))
     }
@@ -724,7 +756,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
             await undoFields(restores, context: context)
         case let .unarchive(ids):
             let current = ids.filter(context.isCurrent)
-            let outcome = await backend.unarchive(current, isAuthorized: context.isCurrent)
+            let outcome = await lifecycle.unarchive(current, isAuthorized: context.isCurrent)
             recordUnarchive(context, attempted: ids, outcome: outcome)
             if outcome.restored.isEmpty, !outcome.failures.values.contains(where: \.localChanges) {
                 // A refusal before any effect must not consume the original undo token.
@@ -785,7 +817,8 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
             case let .name(_, after): state.name == after
             case let .pinned(_, _, after): state.isPinned == after
             case let .pinRank(_, after): state.isPinned && state.pinnedOrder == after
-            case let .group(_, _, after, afterOrder): state.sidebarGroup == after && state.sidebarGroupOrder == afterOrder
+            case let .group(_, _, _, after, afterOrder):
+                state.sidebarGroup == after && state.sidebarGroupOrder == afterOrder && state.sidebarGroupItemOrder == nil
             case let .groupOrder(group, _, after): state.sidebarGroup == group && state.sidebarGroupOrder == after
             }
             if matches { pending.append(restore) } else { outcomes[id] = (.skipped, "changed_since") }
@@ -795,7 +828,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
         var pins: [Bool: [UUID]] = [:]
         var pinRanks: [UUID: Int?] = [:]
         var ranksAfterPin: [UUID: Int?] = [:]
-        var groups: [UUID: (name: String?, order: Int?)] = [:]
+        var groups: [UUID: (name: String?, order: Int?, itemOrder: Int?)] = [:]
         var groupOrders: [UUID: Int?] = [:]
         // No await or production mutation occurs between these checks and the writes below.
         for restore in pending {
@@ -809,7 +842,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
                 pins[before, default: []].append(id)
                 if before, let beforeRank { ranksAfterPin[id] = beforeRank }
             case let .pinRank(before, _): pinRanks.updateValue(before, forKey: id)
-            case let .group(before, beforeOrder, _, _): groups[id] = (before, beforeOrder)
+            case let .group(before, beforeOrder, beforeItemOrder, _, _): groups[id] = (before, beforeOrder, beforeItemOrder)
             case let .groupOrder(_, before, _): groupOrders.updateValue(before, forKey: id)
             }
         }
@@ -820,17 +853,17 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
             return true
         }
         let currentNames = names.filter { isCurrent($0.key) }
-        if !currentNames.isEmpty { changed.formUnion(backend.rename(currentNames)) }
+        if !currentNames.isEmpty { changed.formUnion(metadata.rename(currentNames)) }
         for pinned in [false, true] {
             let ids = (pins[pinned] ?? []).filter(isCurrent)
-            if !ids.isEmpty { changed.formUnion(backend.setPinned(pinned, sessionIDs: ids)) }
+            if !ids.isEmpty { changed.formUnion(metadata.setPinned(pinned, sessionIDs: ids)) }
         }
         let restoredRanks = ranksAfterPin.filter { changed.contains($0.key) && isCurrent($0.key) }
-        if !restoredRanks.isEmpty { _ = backend.setPinnedRanks(restoredRanks) }
+        if !restoredRanks.isEmpty { _ = metadata.setPinnedRanks(restoredRanks) }
         let currentRanks = pinRanks.filter { isCurrent($0.key) }
-        if !currentRanks.isEmpty { changed.formUnion(backend.setPinnedRanks(currentRanks)) }
+        if !currentRanks.isEmpty { changed.formUnion(metadata.setPinnedRanks(currentRanks)) }
         let currentGroups = groups.filter { isCurrent($0.key) }
-        if !currentGroups.isEmpty { changed.formUnion(backend.setGroups(currentGroups)) }
+        if !currentGroups.isEmpty { changed.formUnion(metadata.setGroups(currentGroups)) }
         let currentOrders = groupOrders.filter { isCurrent($0.key) }
         if !currentOrders.isEmpty {
             let byWorkspace = Dictionary(grouping: Array(currentOrders.keys), by: { states[$0]?.workspaceID })
@@ -855,7 +888,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
                     }
                 }
                 guard !ids.isEmpty else { continue }
-                let result = await backend.commitGroupOrderValues(
+                let result = await metadata.commitGroupOrderValues(
                     currentOrders.filter { ids.contains($0.key) }, workspaceID: workspaceID,
                     expected: Set(entries.map { AgentSessionGroupOrderEntry(sessionID: $0.sessionID, group: $0.group, order: $0.order) }),
                     affectedSessionIDs: ids, isAuthorized: context.isCurrent

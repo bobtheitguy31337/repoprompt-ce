@@ -129,7 +129,13 @@ extension FileSystemService {
             #endif
             let physicalMutationCapability = try await MCPDomainMutationCommitContext.physicalMutationCapability()
             try await MCPDomainMutationCommitContext.willCommit()
-            let physicalMutationGuard = try await MCPDomainMutationCommitContext.physicalMutationGuard()
+            let physicalMutationGuard: DomainMutationPhysicalCommitGuard?
+            do {
+                physicalMutationGuard = try await MCPDomainMutationCommitContext.physicalMutationGuard()
+            } catch where physicalMutationCapability != nil {
+                // The detached I/O task has not been created yet.
+                throw DomainMutationRefusedBeforeEffects(error)
+            }
             let executor = FileSystemMutationIOExecutor(
                 operation: operation,
                 physicalMutationGuard: physicalMutationGuard,
@@ -254,15 +260,6 @@ extension FileSystemService {
     package func awaitMutationDrain(conflictingWith relativePaths: Set<String>) async {
         await awaitMutationDrain(conflictingWith: relativePaths, didRegister: nil)
     }
-
-    #if DEBUG
-        package func awaitMutationDrainForTesting(
-            conflictingWith relativePaths: Set<String>,
-            didRegister: @escaping @Sendable () -> Void
-        ) async {
-            await awaitMutationDrain(conflictingWith: relativePaths, didRegister: didRegister)
-        }
-    #endif
 
     private func awaitMutationDrain(
         conflictingWith relativePaths: Set<String>,
@@ -615,47 +612,53 @@ extension FileSystemService {
         try Task.checkCancellation()
         let target = try mutationTarget(forRelativePath: relativePath)
         let normalizedRelativePath = target.relativePath
+        let capability = try await MCPDomainMutationCommitContext.physicalMutationCapability()
         let url = target.url
         var isDirectory = ObjCBool(false)
-        guard fm.fileExists(atPath: url.path, isDirectory: &isDirectory) else {
-            throw FileSystemError.fileNotFound
-        }
+        let exists = fm.fileExists(atPath: url.path, isDirectory: &isDirectory)
+        guard capability != nil || exists else { throw FileSystemError.fileNotFound }
         let wasDirectory = isDirectory.boolValue
 
         #if DEBUG
-            let moveItemToTrashIO = moveItemToTrashIOForTesting ?? { url in
-                _ = try Self.moveURLToTrashOffActor(url)
-            }
+            let moveItemToTrashIO = moveItemToTrashIOForTesting ?? Self.moveURLToTrashOffActor
         #else
-            let moveItemToTrashIO: @Sendable (URL) throws -> Void = { url in
-                _ = try Self.moveURLToTrashOffActor(url)
-            }
+            let moveItemToTrashIO: @Sendable (URL) throws -> URL? = Self.moveURLToTrashOffActor
         #endif
         let mutation = try await startUncancellableMutation(
             .trash,
             relativePaths: [normalizedRelativePath]
         ) { executor in
             try await executor {
-                try moveItemToTrashIO(url)
+                if let capability {
+                    let target = try capability.trashTarget(for: url.path)
+                    let destination = try withExtendedLifetime(capability) { try moveItemToTrashIO(target.url) }
+                    guard target.verifies(destination) else {
+                        throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey: "Finder Trash did not confirm the admitted item's identity."])
+                    }
+                } else {
+                    _ = try moveItemToTrashIO(url)
+                }
             }
         }
         trashMutationsAwaitingReconciliation.insert(mutation.id)
-        // On macOS, FileManager.trashItem can move the item immediately and then remain
-        // synchronously blocked for tens of seconds in post-move system work. Absence of the
-        // exact source path is the durable postcondition this operation promises, so observe it
-        // independently and settle/reconcile without waiting for that unrelated tail latency.
-        Task.detached { [weak self] in
-            for _ in 0 ..< 2400 {
-                if !FileManager.default.fileExists(atPath: url.path) {
-                    await self?.reconcileTrashedItemIfPending(
-                        mutationID: mutation.id,
-                        relativePath: normalizedRelativePath,
-                        url: url,
-                        wasDirectory: wasDirectory
-                    )
-                    return
+        if capability == nil {
+            // On macOS, FileManager.trashItem can move the item immediately and then remain
+            // synchronously blocked for tens of seconds in post-move system work. Absence of the
+            // exact source path is the durable postcondition this operation promises, so observe it
+            // independently and settle/reconcile without waiting for that unrelated tail latency.
+            Task.detached { [weak self] in
+                for _ in 0 ..< 2400 {
+                    if !FileManager.default.fileExists(atPath: url.path) {
+                        await self?.reconcileTrashedItemIfPending(
+                            mutationID: mutation.id,
+                            relativePath: normalizedRelativePath,
+                            url: url,
+                            wasDirectory: wasDirectory
+                        )
+                        return
+                    }
+                    try? await Task.sleep(nanoseconds: 25_000_000)
                 }
-                try? await Task.sleep(nanoseconds: 25_000_000)
             }
         }
         Task.detached { [weak self] in
@@ -673,6 +676,7 @@ extension FileSystemService {
                     relativePath: normalizedRelativePath,
                     url: url,
                     wasDirectory: wasDirectory,
+                    observeSourceAbsence: capability == nil,
                     error: error
                 )
             }
@@ -708,10 +712,11 @@ extension FileSystemService {
         relativePath: String,
         url: URL,
         wasDirectory: Bool,
+        observeSourceAbsence: Bool,
         error: any Error
     ) {
         guard trashMutationsAwaitingReconciliation.contains(mutationID) else { return }
-        if !FileManager.default.fileExists(atPath: url.path) {
+        if observeSourceAbsence, !FileManager.default.fileExists(atPath: url.path) {
             reconcileTrashedItemIfPending(
                 mutationID: mutationID,
                 relativePath: relativePath,
@@ -723,7 +728,7 @@ extension FileSystemService {
         trashMutationsAwaitingReconciliation.remove(mutationID)
         completeMutationWaiter(
             mutationID,
-            error: FileSystemError.failedToDeleteFile(error)
+            error: (error as? DomainMutationRefusedBeforeEffects) ?? FileSystemError.failedToDeleteFile(error)
         )
     }
 
@@ -932,11 +937,6 @@ extension FileSystemService {
             [.fileModified(publication.relativePath, publication.modificationDate)],
             source: .syntheticMutation
         )
-    }
-
-    package func checkFilePermissions(atRelativePath relativePath: String) -> Bool {
-        let fullPath = fullPath(forRelativePath: relativePath)
-        return fm.isWritableFile(atPath: fullPath)
     }
 
     package func getFileModificationDate(atRelativePath relativePath: String) async throws -> Date {

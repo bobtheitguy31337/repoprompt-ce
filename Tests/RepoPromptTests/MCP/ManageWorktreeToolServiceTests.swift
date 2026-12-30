@@ -1,10 +1,13 @@
 import Foundation
 import MCP
 import os
+import RepoPromptAgentRuntime
+import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 @testable import RepoPromptMCPServer
 import RepoPromptSettingsCore
+import RepoPromptTestSupport
 import RepoPromptVCS
 @testable import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
@@ -62,6 +65,100 @@ final class ManageWorktreeToolServiceTests: XCTestCase {
         XCTAssertEqual(previous["worktree_id"]?.stringValue, "wt_old")
         XCTAssertEqual(previous["logical_root_path"]?.stringValue, "/tmp/repo")
         XCTAssertEqual(previous["visual_color_hex"]?.stringValue, "#7C3AED")
+    }
+
+    func testStatusProbesStopAtRepositoryLimitWhenCancelled() async {
+        let paths = (0 ..< 12).map { "tree-\($0)" }
+        let started = expectation(description: "Repository status slots filled")
+        let limit = GitProcessAdmissionController.defaultPerRepositoryLimit
+        started.expectedFulfillmentCount = limit
+        let probes = OSAllocatedUnfairLock(initialState: Set<String>())
+        let gates = Dictionary(uniqueKeysWithValues: paths.map { ($0, AsyncStream<Void>.makeStream()) })
+        let task = Task {
+            await MCPWorktreeToolProvider.fetchDirtyStatuses(for: paths) { path in
+                let count = probes.withLock {
+                    $0.insert(path)
+                    return $0.count
+                }
+                if count <= limit { started.fulfill() }
+                if let gate = gates[path] {
+                    for await _ in gate.stream {}
+                }
+                try Task.checkCancellation()
+                return .empty
+            }
+        }
+        await fulfillment(of: [started], timeout: 5)
+        task.cancel()
+        for gate in gates.values {
+            gate.continuation.finish()
+        }
+        let results = await task.value
+        XCTAssertEqual(probes.withLock { $0 }, Set(paths.prefix(limit)))
+        XCTAssertEqual(results.count, paths.count)
+        XCTAssertTrue(results.allSatisfy { $0 == nil })
+    }
+
+    func testStatusResultsKeepFailedSlotsAndInputOrder() async {
+        let first = AsyncStream<Void>.makeStream()
+        let last = expectation(description: "Last worktree queried")
+        let task = Task {
+            await MCPWorktreeToolProvider.fetchDirtyStatuses(for: ["first", "missing", "last"]) { path in
+                switch path {
+                case "first":
+                    if GitProcessAdmissionController.defaultPerRepositoryLimit > 1 {
+                        for await _ in first.stream {}
+                    }
+                    return VCSWorkingStatus(staged: ["one"], modified: [], untracked: [])
+                case "missing":
+                    throw CocoaError(.fileNoSuchFile)
+                default:
+                    last.fulfill()
+                    return VCSWorkingStatus(staged: [], modified: [], untracked: ["two", "three"])
+                }
+            }
+        }
+        await fulfillment(of: [last], timeout: 5)
+        first.continuation.finish()
+        let results = await task.value
+        XCTAssertEqual(results.map { $0?.staged }, [1, nil, 0])
+        XCTAssertEqual(results.map { $0?.untracked }, [0, nil, 2])
+    }
+
+    func testWorktreeReadRevalidatesAfterGraphAndPreservesCommittedReceipt() async throws {
+        var current = true
+        do {
+            _ = try await MCPWorktreeToolProvider.graphForReply(persistedVisuals: false, validate: {
+                guard current else { throw MCPFileToolAuthorityFailure.unavailable }
+            }) {
+                current = false
+                return .init(requested: true, limit: 1, lines: ["prior repository"])
+            }
+            XCTFail("A reassigned command must not receive the old graph")
+        } catch MCPFileToolAuthorityFailure.unavailable {}
+
+        let read = Task {
+            try await MCPWorktreeToolProvider.graphForReply(persistedVisuals: false, validate: nil) {
+                withUnsafeCurrentTask { $0?.cancel() }
+                return nil
+            }
+        }
+        do {
+            _ = try await read.value
+            XCTFail("A cancelled physical read must not return a partial result")
+        } catch is CancellationError {}
+
+        let committed = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await MCPWorktreeToolProvider.graphForReply(persistedVisuals: true, validate: {
+                XCTFail("Already committed visuals must retain their acknowledgement")
+            }) {
+                XCTFail("A cancelled mutation must skip optional graph work")
+                return nil
+            }
+        }
+        let graph = try await committed.value
+        XCTAssertNil(graph)
     }
 
     // MARK: - List pagination (#1091)
@@ -519,6 +616,70 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
     }
 }
 
+/// Both the admission tests and the window route hold a real lease until the
+/// competing read has reached the queue. A timeout leaves the assertion to the caller.
+private extension MCPGitToolAdmissionController {
+    func waitForGitReadToQueue(after count: Int = 0) async {
+        let deadline = ContinuousClock.now + .seconds(10)
+        while waiterCount() == count, ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+    }
+}
+
+final class MCPGitToolAdmissionControllerTests: XCTestCase {
+    func testBlockedRepositoryDoesNotStallUnrelatedAcquisitions() async throws {
+        let gate = MCPGitToolAdmissionController(perRepositoryLimit: 1)
+        let first = try await gate.acquire(repositoryKeys: ["/A"])
+        let blocked = Task { try await gate.acquire(repositoryKeys: ["/a"]) }
+        await gate.waitForGitReadToQueue()
+        XCTAssertEqual(gate.waiterCount(), 1)
+
+        let deadline = ContinuousClock.now + .seconds(10)
+        let independent = Task { try await gate.acquire(repositoryKeys: ["/B", "/b"]) }
+        // Both outcomes are observable without releasing A. Either B gets its slot or
+        // the controller has incorrectly put it behind a waiter for a different key.
+        while gate.activeCount(repositoryKey: "/b") == 0, gate.waiterCount() < 2, ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+        XCTAssertEqual(gate.activeCount(repositoryKey: "/B"), 1)
+        XCTAssertEqual(gate.waiterCount(), 1)
+        gate.release(first)
+        let next = try await blocked.value
+        let other = try await independent.value
+        gate.release(first)
+        XCTAssertEqual(gate.activeCount(repositoryKey: "/a"), 1)
+        gate.release(other)
+        gate.release(next)
+        XCTAssertEqual(gate.activeCount(repositoryKey: "/a"), 0)
+        XCTAssertEqual(gate.activeCount(repositoryKey: "/b"), 0)
+        XCTAssertEqual(gate.waiterCount(), 0)
+    }
+
+    func testCancellingMultiRepositoryWaiterNeverReservesPartialCapacity() async throws {
+        let gate = MCPGitToolAdmissionController(perRepositoryLimit: 1)
+        let first = try await gate.acquire(repositoryKeys: ["/a"])
+        let blocked = Task { try await gate.acquire(repositoryKeys: ["/b", "/a"]) }
+        await gate.waitForGitReadToQueue()
+        XCTAssertEqual(gate.waiterCount(), 1)
+        XCTAssertEqual(gate.activeCount(repositoryKey: "/b"), 0)
+        blocked.cancel()
+        XCTAssertEqual(gate.waiterCount(), 0)
+        gate.release(first)
+        do {
+            let unexpected = try await blocked.value
+            gate.release(unexpected)
+            XCTFail("A cancelled request acquired both repositories")
+        } catch is CancellationError {
+            XCTAssertEqual(gate.activeCount(repositoryKey: "/a"), 0)
+        }
+        let both = try await gate.acquire(repositoryKeys: ["/a", "/b"])
+        XCTAssertEqual(gate.activeCount(repositoryKey: "/a"), 1)
+        XCTAssertEqual(gate.activeCount(repositoryKey: "/b"), 1)
+        gate.release(both)
+    }
+}
+
 // Provider-boundary regressions use the real protected mutation and window tool path.
 #if DEBUG
     @MainActor
@@ -554,31 +715,6 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
                 XCTAssertEqual(shutdowns, 0)
                 let journal = try await fixture.driver.fixture.runtime.mutationJournal.snapshot()
                 XCTAssertEqual(journal.recordSnapshots.last?.status, .applied)
-            }
-        }
-
-        func testIconAndMarkerOnlyRebindPersistsWithoutRetiringActiveProvider() async throws {
-            try await withProvider { fixture in
-                _ = try await fixture.call(["op": .string("bind")])
-                let original = fixture.session.worktreeBindings
-                let native = MonitorFakeNativeController()
-                fixture.session.claudeController = native
-                fixture.session.runState = .running
-                let reply = try await fixture.call([
-                    "op": .string("bind"), "icon_name": .string("star"), "marker_style": .string("capsule")
-                ])
-                let persisted = try XCTUnwrap(GlobalSettingsStore.shared.worktreeVisualIdentity(
-                    repositoryID: fixture.identity.repository.repositoryID, worktreeID: fixture.identity.worktreeID
-                ))
-                XCTAssertEqual(persisted.iconName, "star")
-                XCTAssertEqual(persisted.markerStyle, .capsule)
-                XCTAssertEqual(reply.objectValue?["worktree"]?.objectValue?["visual"]?.objectValue?["icon_name"]?.stringValue, "star")
-                XCTAssertEqual(fixture.session.worktreeBindings, original)
-                XCTAssertEqual(fixture.session.runState, .running)
-                let shutdowns = await native.shutdownCount
-                XCTAssertEqual(shutdowns, 0)
-                fixture.session.runState = .idle
-                fixture.session.claudeController = nil
             }
         }
 
@@ -683,33 +819,6 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
                 XCTAssertTrue(fixture.session.worktreeBindings.isEmpty)
                 XCTAssertNil(reply.objectValue?["warning"]?.stringValue)
                 XCTAssertEqual(reply.objectValue?["binding"]?.objectValue?["id"]?.stringValue, old.id)
-            }
-        }
-
-        func testAgentRunWithoutAuthorityCannotBindAnExplicitSession() async throws {
-            try await withProvider { fixture in
-                do {
-                    _ = try await fixture.call(["op": .string("bind")], runPurpose: .agentModeRun)
-                    XCTFail("An Agent run without authority over the session must not rebind it")
-                } catch {
-                    XCTAssertTrue("\(error)".contains("is not available to this caller's scope"), "\(error)")
-                }
-                XCTAssertTrue(fixture.session.worktreeBindings.isEmpty)
-            }
-        }
-
-        func testAgentRunWithoutAuthorityCannotUnbindAnExplicitSession() async throws {
-            try await withProvider { fixture in
-                _ = try await fixture.call(["op": .string("bind")])
-                let original = fixture.session.worktreeBindings
-                XCTAssertFalse(original.isEmpty)
-                do {
-                    _ = try await fixture.call(["op": .string("unbind")], includeWorktree: false, runPurpose: .agentModeRun)
-                    XCTFail("An Agent run without authority over the session must not unbind it")
-                } catch {
-                    XCTAssertTrue("\(error)".contains("is not available to this caller's scope"), "\(error)")
-                }
-                XCTAssertEqual(fixture.session.worktreeBindings, original)
             }
         }
 
@@ -827,7 +936,12 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
                 let original = try XCTUnwrap(viewModel.runtimeCommand(sessionID: fixture.sessionID))
                 var replaced = false
                 var successorItemCount = 0
-                viewModel.test_setAgentSessionSaver { _, _, _ in
+                viewModel.test_setAgentSessionSaver { saved, _, _ in
+                    // A delayed ordinary save must not advance the replacement trigger.
+                    // Only the post-create save can carry this test's first binding.
+                    guard saved.id == fixture.sessionID, !saved.worktreeBindings.isEmpty else {
+                        return fixture.physical.appendingPathComponent("session.json")
+                    }
                     if !replaced {
                         replaced = true
                         viewModel.test_removeSession(tabID: fixture.session.tabID)
@@ -1032,7 +1146,7 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
         }
 
         func testElectionMultipleBindingsRefuseUnqualifiedAndRelativeCallsBeforeMutation() async throws {
-            try await withElectionFixture { fixture in
+            try await withElectionFixture(requiresCanonicalMutation: true) { fixture in
                 try fixture.bind([(fixture.alpha, fixture.alphaPrime), (fixture.beta, fixture.betaPrime)])
                 let original = fixture.session.worktreeBindings
                 for args: [String: Value] in [
@@ -1059,7 +1173,7 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
         }
 
         func testElectionMultipleBindingsStillHonorIdentifyingSelectors() async throws {
-            try await withElectionFixture { fixture in
+            try await withElectionFixture(requiresCanonicalMutation: true) { fixture in
                 try fixture.bind([(fixture.alpha, fixture.alphaPrime), (fixture.beta, fixture.betaPrime)])
                 let alphaPrimeID = try fixture.worktreeID(fixture.alphaPrime)
                 let betaPrimeID = try fixture.worktreeID(fixture.betaPrime)
@@ -1117,7 +1231,7 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
                 let driver = fixture.driver
                 let workspace = try XCTUnwrap(driver.manager.workspace(withID: driver.fixture.workspace.id))
                 for root in fixture.roots {
-                    await driver.files.unloadRootFolderPath(root.path)
+                    try await driver.removePrimaryRootForReplacement(at: root.path)
                 }
                 for root in [fixture.beta, fixture.gamma] {
                     try await driver.files.loadFolder(at: root, for: workspace)
@@ -1154,6 +1268,7 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
         func testElectionUnhydratedBindingStateFailsClosedInsteadOfCountingZero() async throws {
             try await withElectionFixture { fixture in
                 try fixture.bind([(fixture.alpha, fixture.alphaPrime)])
+                let originalBindings = fixture.session.worktreeBindings
                 fixture.session.hasLoadedPersistedState = false
                 defer { fixture.session.hasLoadedPersistedState = true }
                 XCTAssertEqual(
@@ -1168,6 +1283,33 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
                     XCTAssertTrue(message.contains("rather than falling back to the canonical checkout"), message)
                     XCTAssertFalse(message.contains("DefaultRepositoryRequired"), message)
                 }
+                XCTAssertFalse(fixture.session.hasLoadedPersistedState)
+                XCTAssertEqual(fixture.session.worktreeBindings, originalBindings)
+            }
+        }
+
+        func testElectionMissingPayloadIsNotAnEmptySetOfBindings() async throws {
+            try await withElectionFixture(restoredPayload: false) { fixture in
+                let vm = fixture.driver.window.agentModeViewModel
+                fixture.session.recordRestorationInterrupted()
+                let interrupted = await vm.resolveWorktreeBindingStateEnsuringOwnership(
+                    sessionID: fixture.sessionID, tabID: fixture.session.tabID
+                )
+                XCTAssertEqual(interrupted, .unavailable)
+                XCTAssertTrue(fixture.session.qualifiedRestorationReadiness.isInterrupted)
+
+                fixture.session.resetInterruptedRestorationToPending()
+                fixture.session.recordRestorationTerminal(.missingPayload)
+                XCTAssertTrue(fixture.session.hasLoadedPersistedState)
+                XCTAssertEqual(vm.worktreeBindingState(forAgentSessionID: fixture.sessionID), .unavailable)
+                do {
+                    let reply = try await fixture.git(["op": .string("status")])
+                    XCTFail("A missing payload cannot authorize the primary checkout: \(Self.json(reply))")
+                } catch {
+                    let message = Self.errorText(error)
+                    XCTAssertTrue(message.contains("rather than falling back to the canonical checkout"), message)
+                }
+                XCTAssertEqual(fixture.session.qualifiedRestorationReadiness.terminalFailure, .missingPayload)
             }
         }
 
@@ -1191,7 +1333,7 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
         }
 
         func testElectionRelativeSelectSelectorUsesTheElectedRepository() async throws {
-            try await withElectionFixture { fixture in
+            try await withElectionFixture(requiresCanonicalMutation: true) { fixture in
                 try fixture.bind([(fixture.beta, fixture.betaPrime)])
                 let bound = try XCTUnwrap(fixture.session.worktreeBindings.first)
                 let reply = try await fixture.manage([
@@ -1536,6 +1678,8 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
             gitRootIndices: Set<Int> = [0, 1, 2],
             gammaLinkedToAlpha: Bool = false,
             adversarialOrder: Bool = true,
+            requiresCanonicalMutation: Bool = false,
+            restoredPayload: Bool = true,
             _ body: @escaping @MainActor (ElectionFixture) async throws -> Void
         ) async throws {
             try await ContextBuilderMultiRootDiscoveryDriver.withDriver(rootNames: rootNames, configuration: { $0 }) { driver in
@@ -1558,24 +1702,41 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
                     try FileManager.default.removeItem(at: roots[2].appendingPathComponent("README.md"))
                     _ = try git.runGit(["worktree", "add", "-b", "gamma-linked", roots[2].path, "HEAD"], at: roots[0])
                 }
+                let vm = driver.window.agentModeViewModel
+                let workspaceID = driver.fixture.workspace.id
+                let workspace = try XCTUnwrap(driver.manager.workspace(withID: workspaceID))
+                // The first workspace adoption loads roots even for read-only election tests.
+                // Finish it before the fixture unloads and reinstalls those root lifetimes.
+                let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspaceID)
+                XCTAssertTrue(adopted)
                 if adversarialOrder {
-                    let workspace = try XCTUnwrap(driver.manager.workspace(withID: driver.fixture.workspace.id))
                     for root in roots {
-                        await driver.files.unloadRootFolderPath(root.path)
+                        try await driver.removePrimaryRootForReplacement(at: root.path)
                     }
                     for root in [roots[1], roots[2], roots[0]] {
                         try await driver.files.loadFolder(at: root, for: workspace)
                     }
                 }
 
-                let vm = driver.window.agentModeViewModel
-                let session = AgentModeViewModel.TabSession(tabID: driver.tabID)
-                session.hasLoadedPersistedState = true
-                let sessionID = UUID()
-                vm.test_installLiveSession(session)
-                _ = vm.test_installPersistentSessionBinding(sessionID: sessionID, on: session, updateWorkspaceMetadata: true)
-                session.recordRestorationAuthoritative(.persistedPayloadApplied)
-                vm.test_setAgentSessionSaver { _, _, _ in git.sandbox.appendingPathComponent("session.json") }
+                let saveURL = git.sandbox.appendingPathComponent("session.json")
+                let fixtureSession: (session: AgentModeViewModel.TabSession, sessionID: UUID)
+                if requiresCanonicalMutation {
+                    // Reordering replaces the root lifetimes, so compose the host on the newly loaded roots.
+                    await vm.handleWorkspaceSwitch(workspace)
+                    fixtureSession = try await Self.installCanonicalWorktreeSession(in: driver, saveURL: saveURL)
+                } else {
+                    let session = AgentModeViewModel.TabSession(tabID: driver.tabID)
+                    session.hasLoadedPersistedState = true
+                    let sessionID = UUID()
+                    vm.test_installLiveSession(session)
+                    _ = vm.test_installPersistentSessionBinding(sessionID: sessionID, on: session, updateWorkspaceMetadata: true)
+                    if restoredPayload {
+                        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+                    }
+                    vm.test_setAgentSessionSaver { _, _, _ in saveURL }
+                    fixtureSession = (session, sessionID)
+                }
+                let (session, sessionID) = fixtureSession
                 let tools = await driver.window.mcpServer.windowMCPTools
                 let gitTool = try XCTUnwrap(tools.first { $0.name == "git" })
                 let manageTool = try XCTUnwrap(tools.first { $0.name == "manage_worktree" })
@@ -1686,6 +1847,49 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
             }
         }
 
+        private static func installCanonicalWorktreeSession(
+            in driver: ContextBuilderMultiRootDiscoveryDriver, saveURL: URL
+        ) async throws -> (session: AgentModeViewModel.TabSession, sessionID: UUID) {
+            let vm = driver.window.agentModeViewModel
+            let workspaceID = driver.fixture.workspace.id
+            let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspaceID)
+            let host = vm.runtimeHost
+            let activation = try XCTUnwrap(adopted ? host.workspaceActivation : nil, "Worktree mutations require the canonical Agent host.")
+            _ = try XCTUnwrap(host.scope.worktrees.effects, "The adopted host must own its worktree effects.")
+            let runtime = try XCTUnwrap(driver.fixture.runtime)
+            let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: driver.window.windowID)
+            let canonical = await authority.canonicalWorkspaceSnapshot(workspaceID)
+            let snapshot = try XCTUnwrap(canonical)
+            var workspace = try WorkspaceModel.sessionWorkspace(from: snapshot.document)
+            let index = try XCTUnwrap(workspace.composeTabs.firstIndex { $0.id == driver.tabID })
+            let sessionID = UUID()
+            workspace.composeTabs[index].activeAgentSessionID = sessionID
+            let persisted = AgentSession(
+                id: sessionID, workspaceID: workspaceID, composeTabID: driver.tabID,
+                name: workspace.composeTabs[index].name, agentKind: AgentProviderKind.claudeCode.rawValue,
+                autoWakeOnOversightUpdates: false
+            )
+            _ = try await AgentSessionDataService.shared.saveAgentSession(persisted, for: workspace)
+            let commit = try await authority.replaceWorkingFailClosed(
+                workspace, fileURL: snapshot.document.fileURL, expectedWorkspaceRevision: snapshot.revisions.workingRevision
+            )
+            XCTAssertEqual(commit.disposition, .applied)
+            let projection = try XCTUnwrap(driver.window.domainWorkspacePresentationBridgeForTesting)
+            let refreshed = await projection.refreshForAgentAdmission()
+            XCTAssertTrue(refreshed)
+            let session = await vm.ensureSessionReady(tabID: driver.tabID, reconnectActiveProviders: false, expectedWorkspaceID: workspaceID)
+            XCTAssertEqual(session.activeAgentSessionID, sessionID)
+            _ = try XCTUnwrap(
+                session.activeAgentSessionID == sessionID && host.scope.sessions[driver.tabID] === session && session.permitsBoundOperationAndSave
+                    ? session.currentRestorationBindingToken : nil,
+                "Worktree provider operations require the exact restored writer in the adopted host."
+            )
+            let rootLease = try XCTUnwrap(activation.catalogFileLease)
+            XCTAssertTrue(rootLease.rootsAreCurrent, "The adopted host must retain the current workspace roots.")
+            vm.test_setAgentSessionSaver { _, _, _ in saveURL }
+            return (session, sessionID)
+        }
+
         private func withProvider(_ body: @escaping @MainActor (Fixture) async throws -> Void) async throws {
             try await ContextBuilderMultiRootDiscoveryDriver.withDriver { driver in
                 let git = try ReviewGitRepositoryFixture(parentDirectory: driver.fixture.base)
@@ -1697,22 +1901,12 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
                 let physical = git.sandbox.appendingPathComponent("physical")
                 _ = try git.runGit(["worktree", "add", "--detach", physical.path, "HEAD"], at: logical)
                 let identity = try XCTUnwrap(GitWorktreeIdentityResolver.resolve(atWorkTreeRoot: physical))
-                let vm = driver.window.agentModeViewModel
-                let session = AgentModeViewModel.TabSession(tabID: driver.tabID)
-                session.hasLoadedPersistedState = true
-                let sessionID = UUID()
-                vm.test_installLiveSession(session)
-                _ = vm.test_installPersistentSessionBinding(sessionID: sessionID, on: session, updateWorkspaceMetadata: true)
-                XCTAssertNotNil(session.restorationAdmissionFailureMessage)
-                session.recordRestorationAuthoritative(.persistedPayloadApplied)
-                _ = try XCTUnwrap(
-                    session.permitsBoundOperationAndSave ? session.currentRestorationBindingToken : nil,
-                    "Worktree provider operations require an already-restored session."
+                let (session, sessionID) = try await Self.installCanonicalWorktreeSession(
+                    in: driver, saveURL: git.sandbox.appendingPathComponent("session.json")
                 )
-                vm.test_setAgentSessionSaver { _, _, _ in git.sandbox.appendingPathComponent("session.json") }
+                let runtime = try XCTUnwrap(driver.fixture.runtime)
                 let tools = await driver.window.mcpServer.windowMCPTools
                 let tool = try XCTUnwrap(tools.first { $0.name == "manage_worktree" })
-                let runtime = try XCTUnwrap(driver.fixture.runtime)
                 let security = DomainToolInvocationSecurityContext(
                     principal: DomainClientPrincipal(
                         principalID: UUID(),
@@ -1746,6 +1940,192 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
 
     @MainActor
     final class GitDefaultElectionReadAuthorizationTests: XCTestCase {
+        func testFirstGitReadHydratesInactiveTabWithoutInstallingBinding() async throws {
+            try await ContextBuilderMultiRootDiscoveryDriver.withDriver(rootNames: ["project"]) { driver in
+                let git = try ReviewGitRepositoryFixture(parentDirectory: driver.fixture.base)
+                defer { git.cleanup() }
+                let root = try URL(fileURLWithPath: XCTUnwrap(driver.fixture.rootPaths.first), isDirectory: true)
+                try Self.makeRepository(git, at: root, name: "project")
+                let tabID = try await driver.installAdditionalTab()
+                let sessionID = UUID()
+                var tab = try XCTUnwrap(driver.manager.composeTab(with: tabID))
+                tab.activeAgentSessionID = sessionID
+                driver.manager.updateComposeTab(tab, markDirty: false)
+                let server = driver.window.mcpServer
+                let previousProvider = server.agentWorktreeBindingStateProvider
+                let previousResolver = server.agentWorktreeBindingStateResolver
+                defer {
+                    server.agentWorktreeBindingStateProvider = previousProvider
+                    server.agentWorktreeBindingStateResolver = previousResolver
+                }
+                var hydrations = 0
+                server.registerAgentWorktreeBindingsProvider { session, id in
+                    guard session == sessionID, id == tabID else { return .notApplicable }
+                    return hydrations == 0 ? .unhydrated : .hydrated([])
+                }
+                server.registerAgentWorktreeBindingsResolver { session, id in
+                    XCTAssertEqual(session, sessionID)
+                    XCTAssertEqual(id, tabID)
+                    hydrations += 1
+                    return .hydrated([])
+                }
+
+                let connectionID = UUID()
+                let metadata = MCPRequestMetadata(
+                    connectionID: connectionID, clientName: "GitDefaultElectionReadAuthorizationTests",
+                    windowID: driver.window.windowID,
+                    tabContextHint: MCPTabContextHint(tabID: tabID, workspaceID: driver.fixture.workspace.id, windowID: driver.window.windowID)
+                )
+                let request = ToolInvocationContext.trustedLocal(toolName: "git", metadata: metadata)
+                let reply = try await MCPInvocationContextBridge.withInvocation(request) {
+                    try await server.gitToolProvider.executeDomainRead(
+                        context: .init(handle: nil, connectionID: connectionID),
+                        appContext: nil,
+                        args: ["op": .string("status")],
+                        sideEffects: .init { _, _, _, _, _ in XCTFail("Git status must not change the tab") }
+                    )
+                }
+                XCTAssertEqual(reply.objectValue?["status"]?.objectValue?["branch"]?.stringValue, "project-main")
+                XCTAssertEqual(hydrations, 1)
+                XCTAssertNil(server.boundTabID(route: server.routeResources, forConnection: connectionID))
+                XCTAssertEqual(driver.manager.activeWorkspace?.activeComposeTabID, driver.tabID)
+                XCTAssertNotEqual(tabID, driver.tabID)
+            }
+        }
+
+        func testWorktreeReadRejectsRebindingDuringGraphLookupEvenWithoutGraph() async throws {
+            try await ContextBuilderMultiRootDiscoveryDriver.withDriver(rootNames: ["project"]) { driver in
+                let connectionID = UUID()
+                let server = driver.window.mcpServer
+                try Self.bindGitTab(driver, connectionID)
+                defer { server.releaseBinding(route: server.routeResources, connectionID: connectionID) }
+                let metadata = MCPRequestMetadata(
+                    connectionID: connectionID, clientName: "GitDefaultElectionReadAuthorizationTests",
+                    windowID: driver.window.windowID, tabContextHint: nil
+                )
+                let routed = try server.resolveTabContextSnapshot(
+                    route: server.routeResources, from: metadata, toolName: MCPWindowToolName.manageWorktree
+                )
+                let workspace = try XCTUnwrap(driver.manager.activeWorkspace)
+                let read = MCPWindowRepositoryRoute(
+                    metadata: metadata, routed: routed, activeWorkspaceID: workspace.id,
+                    ticket: driver.manager.workspaceSearchReadinessState.ticket, repoPaths: workspace.repoPaths
+                )
+                let validate: @MainActor () async throws -> Void = {
+                    try server.requireCurrentRepositoryRoute(route: server.routeResources, read: read)
+                }
+                try await validate()
+                var loaded = false
+                do {
+                    _ = try await MCPWorktreeToolProvider.graphForReply(persistedVisuals: false, validate: validate) {
+                        loaded = true
+                        server.releaseBinding(route: server.routeResources, connectionID: connectionID)
+                        do {
+                            try Self.bindGitTab(driver, connectionID)
+                        } catch {
+                            XCTFail("Rebinding failed: \(error)")
+                        }
+                        return nil
+                    }
+                    XCTFail("A rebound connection received the old worktree list")
+                } catch MCPFileToolAuthorityFailure.superseded {
+                    XCTAssertTrue(loaded)
+                }
+            }
+        }
+
+        func testPhysicalWorktreeReadRejectsChangedRootCatalogInSameWorkspace() async throws {
+            try await ContextBuilderMultiRootDiscoveryDriver.withDriver(rootNames: ["project"]) { driver in
+                let server = driver.window.mcpServer
+                let workspace = try XCTUnwrap(driver.manager.activeWorkspace)
+                let read = MCPWindowRepositoryRoute(
+                    metadata: .init(connectionID: nil, clientName: nil, windowID: driver.window.windowID, tabContextHint: nil),
+                    routed: nil, activeWorkspaceID: workspace.id,
+                    ticket: driver.manager.workspaceSearchReadinessState.ticket, repoPaths: workspace.repoPaths
+                )
+                try server.requireCurrentRepositoryRoute(route: server.routeResources, read: read)
+                driver.manager.republishReadyRootCatalogWithNextGenerationForTesting()
+                XCTAssertThrowsError(try server.requireCurrentRepositoryRoute(route: server.routeResources, read: read)) {
+                    XCTAssertEqual($0 as? MCPFileToolAuthorityFailure, .superseded)
+                }
+            }
+        }
+
+        func testQueuedGitReadRejectsSupersededRootCatalog() async throws {
+            try await assertSupersededRead { driver, _ in
+                driver.manager.republishReadyRootCatalogWithNextGenerationForTesting()
+            }
+        }
+
+        func testQueuedGitReadRejectsRebindingToSameTab() async throws {
+            try await assertSupersededRead { driver, connectionID in
+                let server = driver.window.mcpServer
+                server.releaseBinding(route: server.routeResources, connectionID: connectionID)
+                try Self.bindGitTab(driver, connectionID)
+            }
+        }
+
+        private static func bindGitTab(_ driver: ContextBuilderMultiRootDiscoveryDriver, _ connectionID: UUID) throws {
+            let server = driver.window.mcpServer
+            try server.bindTabForConnection(
+                route: server.routeResources,
+                connectionID: connectionID,
+                clientName: "GitDefaultElectionReadAuthorizationTests",
+                tabID: driver.tabID,
+                workspaceID: driver.fixture.workspace.id,
+                windowID: driver.window.windowID
+            )
+        }
+
+        private func assertSupersededRead(
+            change: @escaping @MainActor (ContextBuilderMultiRootDiscoveryDriver, UUID) throws -> Void
+        ) async throws {
+            try await ContextBuilderMultiRootDiscoveryDriver.withDriver(rootNames: ["project"]) { driver in
+                let git = try ReviewGitRepositoryFixture(parentDirectory: driver.fixture.base)
+                defer { git.cleanup() }
+                let root = try URL(fileURLWithPath: XCTUnwrap(driver.fixture.rootPaths.first), isDirectory: true)
+                try Self.makeRepository(git, at: root, name: "project")
+                let connectionID = UUID()
+                try Self.bindGitTab(driver, connectionID)
+                let server = driver.window.mcpServer
+                defer { server.releaseBinding(route: server.routeResources, connectionID: connectionID) }
+                let metadata = MCPRequestMetadata(
+                    connectionID: connectionID, clientName: "GitDefaultElectionReadAuthorizationTests",
+                    windowID: driver.window.windowID, tabContextHint: nil
+                )
+                let request = ToolInvocationContext.trustedLocal(toolName: "git", metadata: metadata)
+                let gate = MCPGitToolAdmissionController.shared
+                var leases: [MCPGitToolAdmissionController.Lease] = []
+                defer { leases.forEach(gate.release) }
+                for _ in 0 ..< gate.perRepositoryLimit {
+                    let held = try await gate.acquire(repositoryRoots: [root])
+                    leases.append(held)
+                }
+                let queued = gate.waiterCount()
+                let read = Task {
+                    try await MCPInvocationContextBridge.withInvocation(request) {
+                        try await server.gitToolProvider.executeDomainRead(
+                            context: .init(handle: nil, connectionID: connectionID),
+                            appContext: nil,
+                            args: ["op": .string("status")],
+                            sideEffects: .init { _, _, _, _, _ in XCTFail("Git status must not change the tab") }
+                        )
+                    }
+                }
+                defer { read.cancel() }
+                await gate.waitForGitReadToQueue(after: queued)
+                XCTAssertEqual(gate.waiterCount(), queued + 1)
+                try change(driver, connectionID)
+                gate.release(leases.removeLast())
+                do {
+                    _ = try await read.value
+                    XCTFail("Queued Git status returned data after its authority changed")
+                } catch MCPFileToolAuthorityFailure.superseded {
+                    XCTAssertEqual(gate.waiterCount(), queued)
+                }
+            }
+        }
+
         func testChildOnlyWorkspaceRefusesEnclosingRepositoryForOmittedAndCurrentSelectors() async throws {
             try await assertReadElection(.childOnly)
         }

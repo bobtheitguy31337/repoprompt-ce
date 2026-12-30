@@ -236,7 +236,7 @@ package struct DomainAgentSessionContextLoad: Hashable, Sendable {
 }
 
 /// Derived target state for passive oversight. Blocker names are internal and opaque on the wire;
-/// only an empty versus non-empty list is contractual. Counts come from the target view model's child census.
+/// only an empty versus non-empty list is contractual. Counts come from the workspace child census.
 package struct DomainAgentSessionLaneBoard: Hashable, Sendable {
     package enum RunOutcome: String, Hashable, Sendable {
         case none
@@ -262,6 +262,25 @@ package struct DomainAgentSessionLaneBoard: Hashable, Sendable {
     package let runOutcome: RunOutcome
     package let failureReason: FailureReason?
     package let sendBlockers: [String]
+    /// Cached poll detail. Only aggregate counts participate in published state.
+    package struct Child: Hashable, Sendable {
+        package static let limit = 50
+        package let sessionID: UUID
+        package let name: String?
+        package let running: Bool
+        package let lastActivityAt: Date
+
+        package init(sessionID: UUID, name: String?, running: Bool, lastActivityAt: Date) {
+            self.sessionID = sessionID
+            self.name = DomainAgentSessionLinkTextBudget.normalized(
+                name, maxBytes: DomainAgentSessionLinkTextBudget.displayNameMaxBytes
+            )
+            self.running = running
+            self.lastActivityAt = lastActivityAt
+        }
+    }
+
+    package let children: [Child]
     package let subagentRunning: Int
     package let subagentFinished: Int
     /// Process-local availability of the cached census; unknown must not look like zero.
@@ -278,7 +297,8 @@ package struct DomainAgentSessionLaneBoard: Hashable, Sendable {
         sendBlockers: [String],
         subagentRunning: Int,
         subagentFinished: Int,
-        subagentCountsKnown: Bool = false
+        subagentCountsKnown: Bool = false,
+        children: [Child] = []
     ) {
         self.runOutcome = runOutcome
         self.failureReason = failureReason
@@ -286,6 +306,7 @@ package struct DomainAgentSessionLaneBoard: Hashable, Sendable {
         self.subagentRunning = subagentRunning
         self.subagentFinished = subagentFinished
         self.subagentCountsKnown = subagentCountsKnown
+        self.children = Array(children.prefix(Child.limit))
     }
 
     /// Publication equivalence excludes only private census availability. Full value equality
@@ -316,6 +337,7 @@ package struct DomainAgentSessionObservationSnapshot: Hashable, Sendable {
     package let idleSince: Date?
     package let waitingOn: DomainAgentSessionWaitingOn?
     package let pendingInteractionKind: DomainAgentSessionLinkPendingInteractionKind?
+    package let pendingApprovalID: UUID?
     package let latestVisibleAssistantPreview: String?
     package let visibleRowCount: Int
     package let lastActivityAt: Date
@@ -334,6 +356,7 @@ package struct DomainAgentSessionObservationSnapshot: Hashable, Sendable {
             && board.hasSamePublishedState(as: other.board) && idleForSend == other.idleForSend
             && idleSince == other.idleSince && waitingOn == other.waitingOn
             && pendingInteractionKind == other.pendingInteractionKind
+            && pendingApprovalID == other.pendingApprovalID
             && latestVisibleAssistantPreview == other.latestVisibleAssistantPreview
             && visibleRowCount == other.visibleRowCount && lastActivityAt == other.lastActivityAt
             && context == other.context
@@ -351,6 +374,7 @@ package struct DomainAgentSessionObservationSnapshot: Hashable, Sendable {
         idleSince: Date? = nil,
         waitingOn: DomainAgentSessionWaitingOn? = nil,
         pendingInteractionKind: DomainAgentSessionLinkPendingInteractionKind?,
+        pendingApprovalID: UUID? = nil,
         latestVisibleAssistantPreview: String?,
         visibleRowCount: Int,
         lastActivityAt: Date,
@@ -372,6 +396,7 @@ package struct DomainAgentSessionObservationSnapshot: Hashable, Sendable {
         self.idleSince = status == .idle && pendingInteractionKind == nil ? idleSince : nil
         self.waitingOn = waitingOn
         self.pendingInteractionKind = pendingInteractionKind
+        self.pendingApprovalID = pendingApprovalID
         self.latestVisibleAssistantPreview = DomainAgentSessionLinkTextBudget.normalized(
             latestVisibleAssistantPreview,
             maxBytes: DomainAgentSessionLinkTextBudget.assistantPreviewMaxBytes
@@ -396,6 +421,7 @@ package struct DomainAgentSessionManagedObservationRequirement: Hashable, Sendab
 
 /// One authorized target row: sanitized snapshot plus the successor wait cursor.
 package struct DomainAgentSessionLinkTargetState: Hashable, Sendable {
+    package let targetWorkspaceID: UUID?
     package let sessionID: UUID
     package let linkID: UUID
     package let linkGeneration: UInt64
@@ -409,8 +435,10 @@ package struct DomainAgentSessionLinkTargetState: Hashable, Sendable {
         linkGeneration: UInt64,
         snapshot: DomainAgentSessionObservationSnapshot,
         changeSequence: UInt64,
-        waitCursor: String
+        waitCursor: String,
+        targetWorkspaceID: UUID? = nil
     ) {
+        self.targetWorkspaceID = targetWorkspaceID
         self.sessionID = sessionID
         self.linkID = linkID
         self.linkGeneration = linkGeneration
@@ -423,6 +451,7 @@ package struct DomainAgentSessionLinkTargetState: Hashable, Sendable {
 // MARK: - Inventory
 
 package struct DomainAgentSessionLinkInventoryItem: Hashable, Sendable {
+    package let targetWorkspaceID: UUID?
     package let sourceScopeID: UUID?
     package let linkID: UUID
     package let generation: UInt64
@@ -442,8 +471,10 @@ package struct DomainAgentSessionLinkInventoryItem: Hashable, Sendable {
         displayName: String?,
         capabilities: Set<DomainAgentSessionLinkCapability>,
         createdAt: Date,
-        sourceScopeID: UUID? = nil
+        sourceScopeID: UUID? = nil,
+        targetWorkspaceID: UUID? = nil
     ) {
+        self.targetWorkspaceID = targetWorkspaceID
         self.sourceScopeID = sourceScopeID
         self.linkID = linkID
         self.generation = generation
@@ -994,6 +1025,8 @@ package enum DomainAgentSessionLinkDeliveryState: String, CaseIterable, Hashable
     case runStartFailed = "run_start_failed"
     /// A managed `steer` the provider confirmed it accepted into the target's active turn.
     case steered
+    /// The ACP prompt was written to the provider transport. Its turn outcome is still pending.
+    case providerPromptWritten = "provider_prompt_written"
     /// A managed `steer` accepted into the target's interrupt-steering queue. The provider receives
     /// it at the next safe interruption point of the active turn.
     case queuedInterrupt = "queued_interrupt"
@@ -1068,30 +1101,6 @@ package enum DomainAgentSessionLinkSendReservationDisposition: Equatable, Sendab
     /// released when a link generation is revoked (`releaseSendLedger`) or the runtime restarts, so
     /// waiting does not clear it and retrying only re-rejects.
     case retainedOutcomeLimitReached
-    case rejected(DomainAgentSessionLinkError)
-}
-
-/// Non-mutating view of what the send ledger already holds for one exact
-/// `(link generation, idempotency key)` pair.
-///
-/// It exists for queued admission, which has to consult the ledger *before* it resolves a workflow:
-/// an already-settled duplicate must replay its stored outcome even when the workflow it originally
-/// named has since been renamed or deleted. `beginSend` cannot answer that question without also
-/// reserving, and a reservation held for a message that will not be delivered until the target next
-/// becomes sendable would occupy the in-flight ceiling for that entire time.
-///
-/// Nothing here is a promise about a *future* call: `unused` only means the ledger held no outcome
-/// at the instant it was read, and admission is still decided by `beginSend` at delivery time.
-package enum DomainAgentSessionLinkSendLedgerProbe: Equatable, Sendable {
-    case unused
-    /// Same key, same digest, already settled with a receipt.
-    case duplicate(DomainAgentSessionLinkSendReceipt)
-    /// Same key, same digest, still settling.
-    case inProgress
-    /// Same key, same digest, settled with an undetermined durable outcome.
-    case indeterminate
-    /// Same key, different digest.
-    case conflict
     case rejected(DomainAgentSessionLinkError)
 }
 
@@ -1188,28 +1197,12 @@ package struct DomainAgentSessionLinkAuthoritySnapshot: Equatable, Sendable {
     }
 }
 
-/// Process-local cumulative proof. Unknown is represented by nil, never saturated fresh facts.
-package struct AgentRunQuietFacts: Equatable, Hashable, Sendable {
-    package let settledThrough: UInt64
-    package let ordinaryThrough: UInt64
-    /// Supplemental live-wait evidence; nil is unknown, never a quiet-counter proof.
-    package let supplementalNeedsUser: Bool?
-
-    package init?(settledThrough: UInt64, ordinaryThrough: UInt64, supplementalNeedsUser: Bool? = nil) {
-        guard ordinaryThrough <= settledThrough else { return nil }
-        self.settledThrough = settledThrough
-        self.ordinaryThrough = ordinaryThrough
-        self.supplementalNeedsUser = supplementalNeedsUser
-    }
-
-    package static let zero = AgentRunQuietFacts(settledThrough: 0, ordinaryThrough: 0)!
-}
-
-/// Private, process-local accepted publication. Authority transports facts without interpreting them.
+/// Private, process-local accepted publication.
 /// Canonicalization (including idleSince) and source acceptance are one actor transaction.
 package struct DomainAgentSessionLinkObservationEnvelope: Sendable {
     package let endpoint: DomainAgentSessionLinkEndpointIdentity
     package let sourcePublicationSequence: UInt64
     package let snapshot: DomainAgentSessionObservationSnapshot
-    package let runFacts: AgentRunQuietFacts?
+    /// Supplemental live-wait evidence (e.g. Codex hook review or instruction wait).
+    package let supplementalNeedsUser: Bool?
 }

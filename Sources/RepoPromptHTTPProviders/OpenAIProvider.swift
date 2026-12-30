@@ -22,7 +22,6 @@ package class OpenAIProvider: AIProvider {
     private let cachedApiKey: String?
     private let cachedBaseURL: URL?
     private let httpCredentialConsentEndpoint: String?
-    private var failedSetup: Bool = false
     private let configuredMaxTokens: Int? // Add property to store configured max tokens
     private let overrideVersion: String? // Add property for API version override
     private let includeUsageInStream: Bool // Whether to include usage in streamed responses
@@ -101,6 +100,7 @@ package class OpenAIProvider: AIProvider {
         case .gpt5, .gpt5Low, .gpt5High, .gpt5XHigh,
              .gpt54, .gpt54Low, .gpt54High, .gpt54XHigh,
              .gpt54Mini, .gpt54MiniLow, .gpt54MiniHigh, .gpt54MiniXHigh, .gpt54Nano,
+             .gpt63Astra, .gpt63AstraLow, .gpt63AstraHigh, .gpt63AstraXHigh, .gpt63AstraMax,
              .gpt62Sol, .gpt62SolLow, .gpt62SolHigh, .gpt62SolXHigh, .gpt62SolMax,
              .gpt62Astra, .gpt62AstraLow, .gpt62AstraHigh, .gpt62AstraXHigh, .gpt62AstraMax,
              .gpt61Sol, .gpt61SolLow, .gpt61SolHigh, .gpt61SolXHigh, .gpt61SolMax,
@@ -147,6 +147,7 @@ package class OpenAIProvider: AIProvider {
              .gpt5, .gpt5Low, .gpt5High, .gpt5XHigh,
              .gpt54, .gpt54Low, .gpt54High, .gpt54XHigh,
              .gpt54Mini, .gpt54MiniLow, .gpt54MiniHigh, .gpt54MiniXHigh, .gpt54Nano,
+             .gpt63Astra, .gpt63AstraLow, .gpt63AstraHigh, .gpt63AstraXHigh, .gpt63AstraMax,
              .gpt62Sol, .gpt62SolLow, .gpt62SolHigh, .gpt62SolXHigh, .gpt62SolMax,
              .gpt62Astra, .gpt62AstraLow, .gpt62AstraHigh, .gpt62AstraXHigh, .gpt62AstraMax,
              .gpt61Sol, .gpt61SolLow, .gpt61SolHigh, .gpt61SolXHigh, .gpt61SolMax,
@@ -161,19 +162,26 @@ package class OpenAIProvider: AIProvider {
         }
     }
 
-    // The createMessages method has been removed in favor of using RepoPromptDomainRuntime.AIMessage.openAIChatMessages
-
-    // MARK: Helper – build the `input` array for the Responses API
-
-    private func createResponseInput(for aiMessage: RepoPromptDomainRuntime.AIMessage) throws -> SwiftOpenAI.InputType {
-        // Forward to the centralised builder defined on RepoPromptDomainRuntime.AIMessage
-        try aiMessage.openAIResponsesInput()
-    }
-
-    // MARK: - Helper to decide whether to route via Responses-API
-
     private func shouldUseResponsesAPI(for model: AIModel) -> Bool {
         host.usesResponsesAPI(for: model)
+    }
+
+    private func responseParameters(
+        for message: RepoPromptDomainRuntime.AIMessage,
+        baseModel: AIModel
+    ) throws -> ModelResponseParameter {
+        let payload = try message.openAIResponsesPayload(includeCacheKey: isOpenAIHostedEndpoint)
+        var parameters = ModelResponseParameter(input: payload.input, model: host.providerModel(for: baseModel))
+        if !message.systemPrompt.isEmpty {
+            parameters.instructions = message.systemPrompt
+        }
+        parameters.promptCacheKey = payload.cacheKey
+        return parameters
+    }
+
+    private var isOpenAIHostedEndpoint: Bool {
+        guard let cachedBaseURL else { return true }
+        return cachedBaseURL.scheme?.lowercased() == "https" && cachedBaseURL.host?.lowercased() == "api.openai.com"
     }
 
     func buildForegroundResponseParameters(
@@ -184,14 +192,7 @@ package class OpenAIProvider: AIProvider {
     ) throws -> ModelResponseParameter {
         let (baseModel, reasoningEffort) = resolveBaseModelAndEffort(for: model)
 
-        var parameters = try ModelResponseParameter(
-            input: createResponseInput(for: aiMessage),
-            model: host.providerModel(for: baseModel)
-        )
-
-        if !aiMessage.systemPrompt.isEmpty {
-            parameters.instructions = aiMessage.systemPrompt
-        }
+        var parameters = try responseParameters(for: aiMessage, baseModel: baseModel)
 
         if !shouldOmitMaxOutputTokens(for: model) {
             parameters.maxOutputTokens = maxTokens
@@ -240,44 +241,6 @@ package class OpenAIProvider: AIProvider {
         return try await service.fetch(debugEnabled: false, type: ResponseModel.self, with: request)
     }
 
-    static func isTransportActivityChunk(
-        hasChoice: Bool,
-        hasDelta: Bool,
-        content: String?,
-        reasoning: String?,
-        role: String?,
-        hasToolCalls: Bool,
-        hasFunctionCall: Bool,
-        refusal: String?,
-        hasFinishReason: Bool,
-        hasUsage: Bool
-    ) -> Bool {
-        let hasSemanticDelta = !(content?.isEmpty ?? true)
-            || !(reasoning?.isEmpty ?? true)
-            || role != nil
-            || hasToolCalls
-            || hasFunctionCall
-            || !(refusal?.isEmpty ?? true)
-        return hasChoice && hasDelta && !hasSemanticDelta && !hasFinishReason && !hasUsage
-    }
-
-    static func isTransportActivityChunk(_ result: ChatCompletionChunkObject) -> Bool {
-        let choice = result.choices?.first
-        let delta = choice?.delta
-        return isTransportActivityChunk(
-            hasChoice: choice != nil,
-            hasDelta: delta != nil,
-            content: delta?.content,
-            reasoning: delta?.reasoningContent,
-            role: delta?.role,
-            hasToolCalls: delta?.toolCalls != nil,
-            hasFunctionCall: delta?.functionCall != nil,
-            refusal: delta?.refusal,
-            hasFinishReason: choice?.finishReason != nil,
-            hasUsage: result.usage != nil
-        )
-    }
-
     package func streamMessage(
         _ aiMessage: RepoPromptDomainRuntime.AIMessage,
         model: AIModel,
@@ -318,9 +281,9 @@ package class OpenAIProvider: AIProvider {
                 continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "content", text: result.text, reasoning: nil, promptTokens: nil, completionTokens: result.completionTokens))
                 switch result.completionOutcome {
                 case .completed:
-                    continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "message_stop", text: nil, reasoning: nil, promptTokens: result.promptTokens, completionTokens: result.completionTokens))
+                    continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "message_stop", text: nil, reasoning: nil, promptTokens: result.promptTokens, completionTokens: result.completionTokens, cacheReadTokens: result.cacheReadTokens))
                 case let .incomplete(reason):
-                    continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: RepoPromptDomainRuntime.AIStreamResult.incompleteType, text: nil, promptTokens: result.promptTokens, completionTokens: result.completionTokens, stopReason: reason))
+                    continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: RepoPromptDomainRuntime.AIStreamResult.incompleteType, text: nil, promptTokens: result.promptTokens, completionTokens: result.completionTokens, cacheReadTokens: result.cacheReadTokens, stopReason: reason))
                 }
                 continuation.finish()
             }
@@ -370,62 +333,21 @@ package class OpenAIProvider: AIProvider {
         }
 
         let service = try getService()
-        let stream = try await service.startStreamedChat(parameters: parameters)
+        let request = try buildChatStreamRequest(parameters)
+        return try await OpenAIChatTransport.stream(service: service, request: request)
+    }
 
-        return AsyncThrowingStream { continuation in
-            let bridgeTask = Task {
-                do {
-                    var promptTokens: Int? = nil
-                    var completionTokens: Int? = nil
-                    var observedCompletionOutcome: RepoPromptDomainRuntime.AIProviderCompletionOutcome?
-
-                    for try await result in stream {
-                        // Check cancellation to exit promptly when consumer stops reading
-                        if Task.isCancelled { break }
-
-                        if Self.isTransportActivityChunk(result) {
-                            continuation.yield(
-                                RepoPromptDomainRuntime.AIStreamResult(type: RepoPromptDomainRuntime.AIStreamResult.transportActivityType, text: nil)
-                            )
-                            continue
-                        }
-
-                        let choice = result.choices?.first
-                        let content = choice?.delta?.content ?? ""
-                        let reasoning = choice?.delta?.reasoningContent ?? ""
-                        let finishReason = choice?.finishReason
-
-                        // Extract token usage from the final response chunk if available
-                        if let usage = result.usage {
-                            promptTokens = usage.promptTokens
-                            completionTokens = usage.completionTokens
-                        }
-
-                        if !content.isEmpty || !reasoning.isEmpty {
-                            continuation.yield(
-                                RepoPromptDomainRuntime.AIStreamResult(type: "content", text: content, reasoning: reasoning, promptTokens: promptTokens, completionTokens: completionTokens)
-                            )
-                        }
-                        if let completionOutcome = openAIChatCompletionOutcome(finishReason) {
-                            observedCompletionOutcome = completionOutcome
-                        }
-                    }
-                    switch observedCompletionOutcome {
-                    case .completed:
-                        continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "message_stop", text: nil, reasoning: nil, promptTokens: promptTokens, completionTokens: completionTokens))
-                    case let .incomplete(reason):
-                        continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: RepoPromptDomainRuntime.AIStreamResult.incompleteType, text: nil, promptTokens: promptTokens, completionTokens: completionTokens, stopReason: reason))
-                    case nil:
-                        break
-                    }
-                    continuation.finish()
-                } catch {
-                    continuation.finish(throwing: error)
-                }
-            }
-            // Propagate cancellation when consumer stops reading the stream
-            continuation.onTermination = { _ in bridgeTask.cancel() }
-        }
+    /// The streaming chat request SwiftOpenAI would build for the service `getService()`
+    /// configures. The no-base-URL branch uses the factory defaults (`v1`, usage included).
+    func buildChatStreamRequest(_ parameters: ChatCompletionParameters) throws -> URLRequest {
+        let usesCustomBaseURL = cachedBaseURL != nil
+        return try OpenAIChatStreamRequest.make(
+            parameters: parameters,
+            apiKey: cachedApiKey ?? "",
+            baseURL: cachedBaseURL?.absoluteString ?? "https://api.openai.com",
+            version: (usesCustomBaseURL ? overrideVersion : nil) ?? "v1",
+            includeUsage: usesCustomBaseURL ? includeUsageInStream : true
+        )
     }
 
     /// Method to handle o1pro using the Responses API
@@ -465,16 +387,19 @@ package class OpenAIProvider: AIProvider {
 
             var promptTokens: Int? = nil
             var completionTokens: Int? = nil
+            var cacheReadTokens: Int? = nil
 
             if let usage = response.usage {
                 promptTokens = usage.inputTokens
                 completionTokens = usage.outputTokens
+                cacheReadTokens = usage.inputTokensDetails?.cachedTokens
             }
 
             return RepoPromptDomainRuntime.AICompletionResult(
                 text: responseText,
                 promptTokens: promptTokens,
                 completionTokens: completionTokens,
+                cacheReadTokens: cacheReadTokens,
                 completionOutcome: completionOutcome
             )
 
@@ -579,6 +504,7 @@ package class OpenAIProvider: AIProvider {
         // Extract token usage if available
         let promptTokens = response.usage?.promptTokens
         let completionTokens = response.usage?.completionTokens
+        let cacheReadTokens = response.usage?.promptTokensDetails?.cachedTokens
 
         let choice = response.choices?.first
         let content = choice?.message?.content ?? ""
@@ -590,6 +516,7 @@ package class OpenAIProvider: AIProvider {
             text: content,
             promptTokens: promptTokens,
             completionTokens: completionTokens,
+            cacheReadTokens: cacheReadTokens,
             completionOutcome: completionOutcome
         )
     }
@@ -630,6 +557,7 @@ package class OpenAIProvider: AIProvider {
                 do {
                     var promptTokens: Int?
                     var completionTokens: Int?
+                    var cacheReadTokens: Int?
                     var observedCompletionOutcome: RepoPromptDomainRuntime.AIProviderCompletionOutcome?
                     var activityThrottle = ProviderTransportActivityThrottle()
 
@@ -667,11 +595,17 @@ package class OpenAIProvider: AIProvider {
                             if let usage = completed.response.usage {
                                 promptTokens = usage.inputTokens
                                 completionTokens = usage.outputTokens
+                                cacheReadTokens = usage.inputTokensDetails?.cachedTokens
                             }
                         case let .responseFailed(failed):
                             let message = failed.response.error?.message ?? "Responses API returned a failure."
                             throw AIProviderError.invalidResponse(detail: message)
                         case let .responseIncomplete(incomplete):
+                            if let usage = incomplete.response.usage {
+                                promptTokens = usage.inputTokens
+                                completionTokens = usage.outputTokens
+                                cacheReadTokens = usage.inputTokensDetails?.cachedTokens
+                            }
                             let reason = incomplete.response.incompleteDetails?.reason ?? "unknown"
                             observedCompletionOutcome = .incomplete(reason: reason)
                         case let .error(errorEvent):
@@ -694,6 +628,7 @@ package class OpenAIProvider: AIProvider {
                                 reasoning: nil,
                                 promptTokens: promptTokens,
                                 completionTokens: completionTokens,
+                                cacheReadTokens: cacheReadTokens,
                                 cost: nil
                             )
                         )
@@ -704,6 +639,7 @@ package class OpenAIProvider: AIProvider {
                                 text: nil,
                                 promptTokens: promptTokens,
                                 completionTokens: completionTokens,
+                                cacheReadTokens: cacheReadTokens,
                                 stopReason: reason
                             )
                         )
@@ -726,16 +662,8 @@ package class OpenAIProvider: AIProvider {
         maxTokens: Int?
     ) throws -> ModelResponseParameter {
         let (baseModel, reasoningEffort) = resolveBaseModelAndEffort(for: model)
-        var parameters = try ModelResponseParameter(
-            input: aiMessage.openAIResponsesInput(),
-            model: host.providerModel(for: baseModel)
-        )
+        var parameters = try responseParameters(for: aiMessage, baseModel: baseModel)
 
-        if !aiMessage.systemPrompt.isEmpty {
-            parameters.instructions = aiMessage.systemPrompt
-        }
-
-        // Don't pass max_output_tokens for Pro models — the API rejects it.
         if !shouldOmitMaxOutputTokens(for: model) {
             parameters.maxOutputTokens = maxTokens
         }
@@ -816,6 +744,8 @@ package class OpenAIProvider: AIProvider {
         case .gpt54Low: return (.gpt54, "low")
         case .gpt54: return (.gpt54, "medium")
         // ── GPT-6 family (no none/minimal on 6.1 Sol or Astra) ──
+        case .gpt63Astra, .gpt63AstraLow, .gpt63AstraHigh, .gpt63AstraXHigh, .gpt63AstraMax:
+            return (.gpt63Astra, host.defaultReasoningEffort(for: model))
         case .gpt62Sol, .gpt62SolLow, .gpt62SolHigh, .gpt62SolXHigh, .gpt62SolMax:
             return (.gpt62Sol, host.defaultReasoningEffort(for: model))
         case .gpt62Astra, .gpt62AstraLow, .gpt62AstraHigh, .gpt62AstraXHigh, .gpt62AstraMax:
@@ -998,6 +928,7 @@ extension OpenAIProvider: ResponsesJobProvider {
                                     reasoning: nil,
                                     promptTokens: response.usage?.inputTokens,
                                     completionTokens: response.usage?.outputTokens,
+                                    cacheReadTokens: response.usage?.inputTokensDetails?.cachedTokens,
                                     cost: nil,
                                     stopReason: didComplete ? nil : response.incompleteDetails?.reason ?? "unknown"
                                 )

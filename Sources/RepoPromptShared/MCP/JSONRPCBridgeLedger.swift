@@ -291,10 +291,10 @@ public enum MCPResponseDeliveryTracer {
     public static var successTracingEnabled: Bool {
         #if DEBUG
             ProcessInfo.processInfo.environment["REPOPROMPT_MCP_RESPONSE_TRACE"] == "1"
-                || UserDefaults.standard.bool(forKey: "enableMCPResponseDeliveryTrace")
-                || UserDefaults.standard.bool(forKey: "enableAgentModePerfDiagnostics")
+                || RuntimeDiagnosticFlag.responseDelivery.isEnabled
+                || RuntimeDiagnosticFlag.agentPerformance.isEnabled
         #else
-            UserDefaults.standard.bool(forKey: "enableMCPResponseDeliveryTrace")
+            RuntimeDiagnosticFlag.responseDelivery.isEnabled
         #endif
     }
 
@@ -499,13 +499,6 @@ public struct JSONRPCBridgeLedgerSnapshot: Equatable, Sendable {
     public let unreplayableActiveRequestCount: Int
     public let hasForwardedProtocolFrame: Bool
     public let terminalReason: String?
-
-    public var canReconnect: Bool {
-        unreplayableActiveRequestCount == 0
-            && responseInDeliveryCount == 0
-            && pendingTransactionCount == 0
-            && terminalReason == nil
-    }
 
     public func canFinishSocketDrain(partialByteCount: Int) -> Bool {
         terminalReason == nil

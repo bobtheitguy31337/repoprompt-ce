@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import RepoPromptAIContracts
 import RepoPromptSettingsCore
@@ -85,12 +86,6 @@ extension AgentModeViewModel {
         repromptModelResolution(session: session).model
     }
 
-    /// One fresh menu projection; actions still resolve availability independently.
-    func repromptMenuModels() -> (configured: [AIModel], resolved: AIModel?) {
-        let configured = configuredRepromptModels()
-        return (configured, repromptModelResolution(configured: configured).model)
-    }
-
     /// Automatic defaults are pinned only once Re-prompt is enabled or a preparation begins, so
     /// rendering the pill while availability is still loading never freezes a worse billing route.
     func repromptModelResolution(session: TabSession? = nil, pinningDefault: Bool = false) -> AgentRepromptModelResolution {
@@ -141,7 +136,7 @@ extension AgentModeViewModel {
         updateRepromptPreferences { $0.agentRepromptIncludesRecentChat = enabled ? nil : false }
     }
 
-    private func repromptAutomaticRecipient(for model: AIModel) -> String {
+    func repromptAutomaticRecipient(for model: AIModel) -> String {
         let route = ClaudeCodeAIModelCatalog.compatibleBackendDescriptor(for: model).map { String(describing: $0.backendID) }
             ?? String(describing: model.providerType)
         return route + (repromptIncludesRecentChat ? ".recent-chat" : ".no-chat")
@@ -154,9 +149,11 @@ extension AgentModeViewModel {
     }
 
     func repromptPillProps() -> AgentRepromptPillProps {
-        let resolution = repromptModelResolution()
+        let configured = configuredRepromptModels()
+        let resolution = repromptModelResolution(configured: configured)
         let model = resolution.model
         return .init(
+            enabledIntent: repromptEnabled,
             isOn: repromptEnabled && (model.map { repromptCanRewriteOnSend(model: $0) } ?? true),
             isAvailable: model != nil, isPreparing: repromptOperation?.phase.isStreaming == true,
             modelDisplayName: model?.displayName ?? "Choose a model", unavailableReason: resolution.unavailableReason,
@@ -165,8 +162,22 @@ extension AgentModeViewModel {
                     modelName: model.displayName, routeName: repromptRouteName(for: model),
                     includesRecentChat: repromptIncludesRecentChat
                 )
-            } ?? []
+            } ?? [],
+            configuredModels: configured, resolvedModel: model, modelSelectionRaw: repromptModelSelectionRaw()
         )
+    }
+
+    /// A click authorizes the recipient and payload shown at render time, not a new default.
+    func validateRepromptPillDisclosure(_ shown: AgentRepromptPillProps) -> Bool {
+        let snapshot = makeStatusPillsSnapshot()
+        let current = snapshot.reprompt
+        guard current.resolvedModel != nil, current.resolvedModel == shown.resolvedModel,
+              current.dataDisclosure == shown.dataDisclosure
+        else {
+            ui.statusPills.update(snapshot)
+            return false
+        }
+        return true
     }
 
     func setRepromptEnabled(_ enabled: Bool) {
@@ -220,5 +231,34 @@ extension AgentModeViewModel {
         kept.draftAtInvalidation = recovery.text
         repromptUIStore.recoveries[tabID] = kept
         return true
+    }
+}
+
+extension AgentModeViewModel {
+    /// Keep availability current even while the optional button is hidden.
+    func observeRepromptModelCatalog() {
+        availableModelChanges
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in
+                guard let self else { return }
+                // A provider can disconnect without changing the model list.
+                for operation in repromptOperations.values {
+                    operation.scheduleValidation()
+                }
+                ui.statusPills.update(makeStatusPillsSnapshot())
+            }
+            .store(in: &cancellables)
+    }
+
+    private var availableModelChanges: AnyPublisher<Void, Never> {
+        guard let promptManager else { return Empty().eraseToAnyPublisher() }
+        let models = promptManager.availableModelsChanges.map { _ in () }.eraseToAnyPublisher()
+        guard let api = promptManager.apiSettingsViewModel else { return models }
+        // Key validation can fail without publishing a new model list.
+        return models.merge(
+            with: api.events.agentAvailabilityChanges.dropFirst().map { _ in () },
+            api.events.providerReadinessChanges
+        )
+        .eraseToAnyPublisher()
     }
 }

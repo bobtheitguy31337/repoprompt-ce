@@ -4,15 +4,6 @@ import RepoPromptFileSystem
 import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
 
-// MARK: - Headless Mode
-
-/// Which system prompt flavor to use for headless generation
-enum HeadlessMode {
-    case plan // Uses architect/planning system prompt
-    case chat // Uses chat system prompt
-    case review // Uses review system prompt with git diff
-}
-
 // MARK: - Headless Context Snapshot
 
 /// A frozen snapshot of tab state for headless generation.
@@ -91,7 +82,7 @@ extension PromptViewModel {
         )
         headlessConfig.gitInclusion = effectiveGitScope
         // 4. System prompt based on mode
-        let systemPrompt: String = oraclePromptConfiguration?.systemPrompt ?? {
+        let systemPrompt: String = oraclePromptConfiguration?.systemPromptForSections(order: promptSectionsOrder, disabled: disabledPromptSections) ?? {
             switch mode {
             case .plan:
                 let custom = customPlanningPrompt.trimmingCharacters(in: .whitespacesAndNewlines)

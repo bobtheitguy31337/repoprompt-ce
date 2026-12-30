@@ -141,12 +141,6 @@ package actor WorkspaceSearchService {
             rebuildIndexReportedGenerationTransformForTesting = transform
         }
 
-        func setSearchDidCaptureGenerationHandler(
-            _ handler: (@Sendable (UInt64?) async -> Void)?
-        ) {
-            searchDidCaptureGenerationHandler = handler
-        }
-
         func setCatalogChangeWillHandleHandler(
             _ handler: (@Sendable (WorkspaceSearchCatalogChangeEvent) async -> Void)?
         ) {
@@ -171,31 +165,18 @@ package actor WorkspaceSearchService {
             automaticRebuildDidCommitHandler = handler
         }
 
-        static func authoritativeGlobalResultsForTesting(
-            from snapshot: WorkspaceSearchCatalogSnapshot,
-            query: String,
-            limit: Int
-        ) -> [WorkspaceSearchCatalogEntry] {
-            let boundedLimit = max(0, limit)
-            guard boundedLimit > 0 else { return [] }
-            let orderedEntries = orderEntries(snapshot.entries)
-            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else {
-                return Array(orderedEntries.prefix(boundedLimit))
-            }
-            let index = PathSearchIndex(paths: orderedEntries.map(\.pathSearchIndexKey))
-            return index.searchSynchronously(trimmed, limit: boundedLimit).compactMap { candidate in
-                guard orderedEntries.indices.contains(candidate.index) else { return nil }
-                return orderedEntries[candidate.index]
-            }
-        }
     #endif
 
     package func startKeepingFresh(
         with store: WorkspaceFileContextStore,
         rootScope: WorkspaceLookupRootScope = .visibleWorkspace,
-        debounceNanoseconds: UInt64 = 50_000_000
+        debounceNanoseconds: UInt64 = 50_000_000,
+        scheduleInitialRebuild: Bool = true,
+        reuseActiveBinding: Bool = false
     ) async {
+        if reuseActiveBinding, isFreshnessListenerRunning, boundStore === store, boundRootScope == rootScope {
+            return
+        }
         freshnessListenerSerial &+= 1
         let listenerSerial = freshnessListenerSerial
         catalogChangeListenerTask?.cancel()
@@ -242,7 +223,8 @@ package actor WorkspaceSearchService {
               isFreshnessListenerRunning
         else { return }
         latestObservedCatalogGeneration = catalogGeneration
-        if catalogGeneration != currentIndexedGeneration,
+        if scheduleInitialRebuild,
+           catalogGeneration != currentIndexedGeneration,
            catalogGeneration != pendingRebuildGeneration,
            catalogGeneration != activeRebuildGeneration
         {

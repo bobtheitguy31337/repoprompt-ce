@@ -1,5 +1,5 @@
-import Combine
 import Foundation
+import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import RepoPromptFoundation
 import RepoPromptWorkspaceContext
@@ -8,7 +8,7 @@ import RepoPromptWorkspaceCore
 /// A folder in the file tree, with subfolders and files.
 /// Keeps a single `children` array, sorted by the last known sort method.
 /// Ensures stable ordering (folders first, then files).
-class FolderViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, Equatable, Hashable {
+class FolderViewModel: Identifiable, FileSystemItemViewModel, Equatable, Hashable {
     private(set) var id: UUID
     let name: String
     let nameSortKey: String
@@ -19,21 +19,29 @@ class FolderViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, 
     let isSystemRoot: Bool
     let fileExtension: String?
 
-    @Published private(set) var isLoading: Bool
+    private(set) var isLoading: Bool
 
     /// Whether this folder is expanded in the UI.
-    @Published var isExpanded: Bool = false
+    var isExpanded: Bool = false {
+        didSet {
+            guard isExpanded != oldValue else { return }
+            onExpandedChanged?(self, isExpanded)
+        }
+    }
+
+    /// Notifies listeners whenever this folder's expansion state changes:
+    /// (folder, isExpanded)
+    var onExpandedChanged: ((FolderViewModel, Bool) -> Void)?
 
     /// Canonical storage for subfolders, kept sorted by `storageSortedBy`.
-    @Published private(set) var subfolders: [FolderViewModel] = []
+    private(set) var subfolders: [FolderViewModel] = []
     /// Canonical storage for files, kept sorted by `storageSortedBy`.
-    @Published private(set) var files: [FileViewModel] = []
+    private(set) var files: [FileViewModel] = []
 
-    /// A single published array for UI consumption, sorted & stable (folders first).
-    @Published private(set) var children: [FileSystemItemType] = []
+    /// A single array for UI consumption, sorted & stable (folders first).
+    private(set) var children: [FileSystemItemType] = []
 
     /// Whether we need to re-apply ordering to storage/children.
-    /// Not published - UI doesn't read this; publishing causes unnecessary objectWillChange noise.
     private var sortDirty: Bool = false
 
     /// The user's last selected sort method (before any override).
@@ -46,10 +54,10 @@ class FolderViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, 
     /// regardless of the user's selected sort method.
     private let sortMethodOverride: SortMethod?
 
-    @Published private(set) var checkboxState: CheckboxState
-    @Published private(set) var wasExpandedBySearch: Bool = false
-    @Published private(set) var isValid: Bool = true
-    @Published private(set) var modificationDate: Date
+    private(set) var checkboxState: CheckboxState
+    private(set) var wasExpandedBySearch: Bool = false
+    private(set) var isValid: Bool = true
+    private(set) var modificationDate: Date
 
     private struct CheckboxMetrics {
         var checkedFiles: Int = 0
@@ -119,11 +127,6 @@ class FolderViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, 
         currentSortMethod = sortMethod
         self.sortMethodOverride = sortMethodOverride
         storageSortedBy = sortMethodOverride ?? sortMethod
-    }
-
-    /// Converts a full path to a relative path from the root.
-    private static func calculateRelativePath(fullPath: String, rootPath: String) -> String {
-        RelativePath.from(absolutePath: fullPath, rootPath: rootPath)
     }
 
     // MARK: - Public update methods (all @MainActor)
@@ -275,17 +278,10 @@ class FolderViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, 
         children.insert(.folder(folder), at: newIndex)
     }
 
-    /// Whether the folder is still valid for display (not removed, etc).
-    @MainActor
-    func setIsValid(_ newValue: Bool) {
-        isValid = newValue
-    }
-
     /// Use only through `WorkspaceFilesViewModel` so ID-keyed bookkeeping is re-keyed with the identity change.
     @MainActor
     func adoptCanonicalIDForStoreCorrelation(_ canonicalID: UUID) {
         guard id != canonicalID else { return }
-        objectWillChange.send()
         id = canonicalID
     }
 
@@ -373,11 +369,6 @@ class FolderViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, 
         updateCheckboxState()
     }
 
-    @MainActor
-    func toggleExpanded() {
-        setExpanded(!isExpanded)
-    }
-
     // MARK: - Legacy Support (used by existing code)
 
     @MainActor
@@ -414,16 +405,6 @@ class FolderViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, 
     }
 
     @MainActor
-    func removeChild(_ child: FileSystemItemType) {
-        switch child {
-        case let .folder(folderVM):
-            removeSubfolder(folderVM)
-        case let .file(fileVM):
-            removeFile(fileVM)
-        }
-    }
-
-    @MainActor
     func addChild(_ child: FileSystemItemType, at index: Int) {
         let totalItems = subfolders.count + files.count
         guard index <= totalItems else { return }
@@ -454,22 +435,6 @@ class FolderViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, 
         // Ensure sorted storage/children after legacy insertion.
         applySort(requested: currentSortMethod)
         updateCheckboxState()
-    }
-
-    @MainActor
-    private func removeChild(at index: Int) {
-        // Combine the raw arrays to find the correct target
-        let allItems = subfolders.map { FileSystemItemType.folder($0) }
-            + files.map { FileSystemItemType.file($0) }
-
-        guard allItems.indices.contains(index) else { return }
-
-        switch allItems[index] {
-        case let .folder(folderVM):
-            removeSubfolder(folderVM)
-        case let .file(fileVM):
-            removeFile(fileVM)
-        }
     }
 
     /// Batch-add multiple children at once for performance.
@@ -558,50 +523,6 @@ class FolderViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, 
     @MainActor
     func updateCheckboxStateImmediately() {
         updateCheckboxState()
-    }
-
-    @MainActor
-    func removeEmptyFoldersRecursively(
-        isRoot: Bool,
-        allowSorting: Bool = true
-    ) -> [(fullPath: String, relativePath: String)] {
-        var removedFolders: [(fullPath: String, relativePath: String)] = []
-
-        // 1. Recurse into subfolders to remove their empties first.
-        for subFolder in subfolders {
-            let subRemoved = subFolder.removeEmptyFoldersRecursively(isRoot: false, allowSorting: allowSorting)
-            removedFolders.append(contentsOf: subRemoved)
-        }
-
-        // 2. Remove any subfolder that is now empty (and clear its parent pointer).
-        subfolders.removeAll { subFolder in
-            if subFolder.subfolders.isEmpty, subFolder.files.isEmpty {
-                removedFolders.append((subFolder.fullPath, subFolder.relativePath))
-                subFolder.parent = nil
-                return true
-            }
-            return false
-        }
-
-        // 3. Rebuild (and optionally re-sort) the children array.
-        let effective = effectiveSortMethod(requested: currentSortMethod)
-        if allowSorting {
-            if sortDirty || storageSortedBy != effective {
-                applySort(requested: currentSortMethod)
-            } else {
-                rebuildChildrenFromStorage()
-            }
-        } else {
-            if sortDirty || storageSortedBy != effective {
-                sortDirty = true
-            }
-            rebuildChildrenFromStorage()
-        }
-
-        // 4. Update the folder’s checkbox state.
-        rebuildCheckboxMetricsFromChildren()
-
-        return removedFolders
     }
 
     // MARK: - Private: Rebuild & Sort
@@ -774,19 +695,6 @@ class FolderViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, 
 
     // MARK: - Recursive Checkbox & Expand/Collapse
 
-    /// Toggle this folder’s checkbox from checked→unchecked or vice versa, applying to entire subtree.
-    @MainActor
-    func toggleCheckedRecursive() {
-        let newState: CheckboxState = switch checkboxState {
-        case .unchecked:
-            .checked
-        case .checked, .mixed:
-            .unchecked
-        }
-        setCheckboxStateOnSubtree(newValue: newState)
-        bubbleCheckboxStateUp()
-    }
-
     // ------------------------------------------------------------------
     // MARK: Mention support
 
@@ -826,37 +734,6 @@ class FolderViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, 
         }
     }
 
-    /// Recursively expand this folder and all its subfolders
-    @MainActor
-    func expandRecursively(levelCount: Int = 0) {
-        if levelCount >= 5 {
-            return
-        }
-
-        // Expand this folder first (top-down)
-        setExpanded(true)
-
-        // Then expand all subfolders
-        for subfolder in subfolders {
-            subfolder.expandRecursively(levelCount: levelCount + 1)
-        }
-    }
-
-    @MainActor
-    func collapseRecursively() {
-        for subfolder in subfolders {
-            subfolder.collapseRecursively()
-        }
-        setExpanded(false)
-    }
-
-    /// Returns `true` if *this* folder isExpanded,
-    /// and *every ancestor* up the chain isExpanded.
-    func shouldExpandInOutline() -> Bool {
-        guard isExpanded else { return false }
-        return parent?.shouldExpandInOutline() ?? true
-    }
-
     @MainActor
     func setExpanded(_ expanded: Bool) {
         isExpanded = expanded
@@ -874,12 +751,6 @@ class FolderViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, 
     func hash(into hasher: inout Hasher) {
         hasher.combine(id)
     }
-}
-
-enum CheckboxState: Equatable {
-    case checked
-    case unchecked
-    case mixed
 }
 
 extension FrozenFolderRecord {

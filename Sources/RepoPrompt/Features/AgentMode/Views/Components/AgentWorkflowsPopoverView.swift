@@ -1,3 +1,5 @@
+import RepoPromptDesignSystem
+import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 import SwiftUI
 
@@ -11,19 +13,17 @@ import SwiftUI
 /// - Model: `AgentWorkflowDefinition` in `Models/Agent/AgentWorkflow.swift`
 /// - Store: `AgentWorkflowStore` in `Services/AgentMode/AgentWorkflowStore.swift`
 struct AgentWorkflowsPopoverView: View {
-    @ObservedObject var statusPillsUI: AgentStatusPillsUIStore
-    @ObservedObject var workflowStore: AgentWorkflowStore
-    @ObservedObject var settingsStore: GlobalSettingsStore = .shared
+    let statusPillsUI: AgentStatusPillsUIStore
+    let workflowStore: AgentWorkflowStore
+    var settingsStore: GlobalSettingsStore = .shared
     @Binding var isPresented: Bool
 
     @Binding var showConfigureSheet: Bool
+    let availability: (AgentWorkflowDefinition) -> AgentWorkflowAvailability
     let selectWorkflow: (AgentWorkflowDefinition?) -> Void
     @State private var showHiddenBuiltIns = false
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private enum Layout {
         // Baseline (Normal preset) sizes; scaled by `fontPreset` so the popover
@@ -234,10 +234,11 @@ struct AgentWorkflowsPopoverView: View {
     // MARK: - Workflow row
 
     private func workflowRow(_ workflow: AgentWorkflowDefinition, dimmed: Bool = false) -> some View {
+        let status = availability(workflow)
         let isSelected = selection?.id == workflow.id
         let iconColumnWidth = fontPreset.scaledClamped(16, max: 22)
         return Button {
-            if dimmed { return } // hidden rows can't be selected; unhide first
+            if !isSelected, dimmed || availability(workflow) != .available { return } // hidden rows can't be selected; unhide first
             if isSelected {
                 selectWorkflow(nil)
             } else {
@@ -261,6 +262,12 @@ struct AgentWorkflowsPopoverView: View {
                             .foregroundStyle(dimmed ? AnyShapeStyle(.quaternary) : AnyShapeStyle(.secondary))
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                    if case let .unavailable(reason) = status {
+                        Text(reason.message)
+                            .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 Spacer()
                 if isSelected {
@@ -277,6 +284,7 @@ struct AgentWorkflowsPopoverView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .opacity(status == .available ? 1 : 0.65)
         .contextMenu {
             if let builtIn = workflow.builtInWorkflow {
                 Button {

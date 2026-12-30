@@ -628,6 +628,20 @@ private extension NSLock {
             XCTAssertEqual(decoded.authority, fixture.authority)
         }
 
+        func testManifestRejectsNonAdjacentEquivalentPathsInByteOrder() async throws {
+            let paths = ["Cafe\u{301}.swift", "Cafz.swift", "Caf\u{e9}.swift"]
+            let fixture = try await makeFixture(paths: paths)
+            XCTAssertThrowsError(try CodeMapRootManifestSnapshot(
+                namespace: fixture.namespace,
+                authority: fixture.authority,
+                manifestGeneration: 1,
+                lastAccessEpochSeconds: 1,
+                records: fixture.records
+            )) { error in
+                XCTAssertEqual(error as? CodeMapRootManifestModelError, .invalidOrdering)
+            }
+        }
+
         func testChecksumValidMalformedTargetStillRequiresCanonicalDecode() async throws {
             let fixture = try await makeFixture()
             _ = try await fixture.publish()
@@ -781,6 +795,92 @@ private extension NSLock {
             XCTAssertEqual(accounting.manifestCount, 0)
         }
 
+        func testManifestStoreDoesNotContendOnSharedParentDirectoryLock() async throws {
+            let fixture = try await makeFixture(recordCount: 1)
+            let sharedParent = fixture.root.deletingLastPathComponent()
+            let parentFD = Darwin.open(sharedParent.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard parentFD >= 0 else { return XCTFail("Could not open the shared parent") }
+            defer { Darwin.close(parentFD) }
+            // Probe from inside the critical section. Taking the parent first would hang
+            // this test indefinitely if publication ever started locking it again.
+            let probed = expectation(description: "Checked shared parent during publication")
+            struct BeforePublishProbeHooks: CodeMapRootManifestStoreHooks {
+                let parentFD: Int32
+                let probed: XCTestExpectation
+
+                func beforePublish() {
+                    XCTAssertEqual(flock(parentFD, LOCK_EX | LOCK_NB), 0)
+                    _ = flock(parentFD, LOCK_UN)
+                    probed.fulfill()
+                }
+            }
+            let hooks = BeforePublishProbeHooks(parentFD: parentFD, probed: probed)
+            let isolatedStore = try CodeMapRootManifestStore(rootURL: fixture.root, hooks: hooks)
+            _ = try await fixture.publish(using: isolatedStore)
+            await fulfillment(of: [probed], timeout: 2)
+            let accounting = try await isolatedStore.accounting()
+            XCTAssertEqual(accounting.manifestCount, 1)
+        }
+
+        func testCodeMapSelectionGraphContributionMatchesNFCForASCIIAndNonASCII() async throws {
+            let fixture = try await makeFixture()
+            let pipeline = fixture.namespace.pipelineIdentity
+            let key = CodeMapArtifactKey(
+                rawSHA256: CodeMapRawSourceDigest(bytes: Data(repeating: 0xAB, count: 32)),
+                rawByteCount: 128,
+                pipelineIdentity: pipeline
+            )
+            // "e\u{0301}" (NFD) and "\u{00E9}" (NFC) must normalize and deduplicate identically.
+            let nfd = "Cafe\u{0301}"
+            let nfc = "Caf\u{00E9}"
+            let contribution = CodeMapSelectionGraphContribution(
+                artifactKey: key,
+                definitions: ["Zebra", "Alpha", nfd, nfc, "Alpha"],
+                references: ["Beta", nfd]
+            )
+            XCTAssertEqual(contribution.sortedUniqueDefinitions, ["Alpha", nfc, "Zebra"])
+            XCTAssertEqual(contribution.sortedUniqueReferences, ["Beta", nfc])
+            XCTAssertTrue(contribution.sortedUniqueReferences.last?.utf8.elementsEqual(nfc.utf8) == true)
+
+            let withPrecomputed = CodeMapSelectionGraphContribution(
+                artifactKey: key,
+                artifactKeyCanonicalBytes: key.canonicalBytes,
+                definitions: ["Alpha", nfc, "Zebra"],
+                references: ["Beta", nfc]
+            )
+            XCTAssertEqual(contribution, withPrecomputed)
+            XCTAssertEqual(contribution.contributionDigest, withPrecomputed.contributionDigest)
+        }
+
+        func testReplacedRootCannotBeModifiedUnderTheRetiredDirectoryLock() async throws {
+            let fixture = try await makeFixture(recordCount: 1)
+            let retired = fixture.root.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+            let manager = FileManager.default
+            try manager.moveItem(at: fixture.root, to: retired)
+            defer { try? manager.removeItem(at: retired) }
+            try manager.createDirectory(
+                at: fixture.root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
+            )
+            let replacement = try CodeMapRootManifestStore(rootURL: fixture.root)
+            do {
+                _ = try await fixture.publish()
+                XCTFail("A stale store must not publish into the replacement")
+            } catch let error as CodeMapRootManifestStoreError {
+                XCTAssertEqual(error, .insecureDirectory)
+            }
+            let before = try await replacement.accounting()
+            XCTAssertEqual(before.manifestCount, 0)
+            _ = try await fixture.publish(using: replacement)
+            let after = try await replacement.accounting()
+            XCTAssertEqual(after.manifestCount, 1)
+            do {
+                _ = try await fixture.store.accounting()
+                XCTFail("A stale store must not read the replacement under the original lock")
+            } catch let error as CodeMapRootManifestStoreError {
+                XCTAssertEqual(error, .insecureDirectory)
+            }
+        }
+
         private func policy(records: Int = 100_000, cacheBytes: UInt64 = 64 * 1024 * 1024) -> CodeMapRootManifestStorePolicy {
             let defaults = CodeMapRootManifestStorePolicy.default
             return CodeMapRootManifestStorePolicy(
@@ -814,7 +914,7 @@ private extension NSLock {
             }
         }
 
-        private func makeFixture(recordCount: Int = 0) async throws -> Fixture {
+        private func makeFixture(recordCount: Int = 0, paths: [String]? = nil) async throws -> Fixture {
             let base = FileManager.default.temporaryDirectory
                 .appendingPathComponent("manifest-target-cache-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(
@@ -859,9 +959,9 @@ private extension NSLock {
                 artifactKey: key, casHandle: handle
             )
             let contribution = CodeMapSelectionGraphContribution(artifactKey: key, definitions: [], references: [])
-            let records = try (0 ..< recordCount).map { index in
+            let records = try (0 ..< (paths?.count ?? recordCount)).map { index in
                 try CodeMapRootManifestRecord.verifiedClean(
-                    namespace: namespace, repositoryRelativePath: String(format: "File%06d.swift", index),
+                    namespace: namespace, repositoryRelativePath: paths?[index] ?? String(format: "File%06d.swift", index),
                     gitMode: .regular, association: association, contribution: contribution,
                     authority: authority, bindingGeneration: 1
                 )

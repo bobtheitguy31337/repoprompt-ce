@@ -43,11 +43,11 @@ the closed app's version history.
 
 ## Bundled Codex artifact
 
-Debug and release packaging include the complete official OpenAI Codex 0.170.0
+Debug and release packaging include the complete official OpenAI Codex 0.177.3
 standalone package. The authority is the repository-owned
 [`Vendor/Codex/manifest.json`](../Vendor/Codex/manifest.json), which pins the
-official [`rust-v0.170.0` release](https://github.com/openai/codex/releases/tag/rust-v0.170.0),
-the official [`codex-package_SHA256SUMS`](https://github.com/openai/codex/releases/download/rust-v0.170.0/codex-package_SHA256SUMS),
+official [`rust-v0.177.3` release](https://github.com/openai/codex/releases/tag/rust-v0.177.3),
+the official [`codex-package_SHA256SUMS`](https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-package_SHA256SUMS),
 both macOS package assets, their complete extracted layouts, file hashes,
 architectures, and primary executable signing identities. The upstream release
 publishes SHA-256 sums but does not document a public GPG, minisign, or SLSA
@@ -108,6 +108,10 @@ selections remain intact. Settings separately reports the immutable active launc
 selection and a saved next-launch selection when they differ, while all runtime consumers
 retain the process-wide active selection until relaunch. Model availability continues to
 come from runtime metadata and existing explicit model selections are not rewritten.
+[GPT-6.3 Astra with ChatGPT sign-in](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex)
+requires Codex 0.177.1 or newer and account access. Workspace Voice now follows
+the ChatGPT voice on the Mac’s Codex account. Remote presets from earlier
+phone builds are accepted and ignored.
 External version validation uses the captured launch environment, including its interpreter
 search path.
 RepoPrompt rejects custom executables older than 0.155.0, the first stable Codex minor
@@ -130,10 +134,10 @@ instead of guessing when the code-mode policy is ambiguous, uses dotted or inlin
 definitions that would redefine the owned table/keys, or uses
 `non_prefixed_mcp_tool_names`.
 
-The 0.170.0 packages add `bin/codex-exec-server`. Both architectures pin the
+The 0.170.0 release added `bin/codex-exec-server`. Both architectures pin the
 helper's OpenAI signature and assign it the empty release entitlement profile.
-The voice runtime's source inventory is refreshed for PCRE2 10.48. Future
-unreviewed layout drift still fails the guarded candidate tool.
+The 0.177.3 package's voice source inventory includes PCRE2 10.48. The guarded
+candidate tool rejects unreviewed layout changes.
 
 To diagnose acquisition independently of a build, run:
 
@@ -141,7 +145,7 @@ To diagnose acquisition independently of a build, run:
 python3 Scripts/codex_runtime_artifact.py acquire --arch all
 python3 Scripts/codex_runtime_artifact.py verify \
   --arch aarch64-apple-darwin \
-  --package .build/codex-runtime/0.170.0/aarch64-apple-darwin
+  --package .build/codex-runtime/0.177.3/aarch64-apple-darwin
 python3 Scripts/codex_runtime_artifact.py stage-bundle \
   --arch all \
   --cache-root .build/codex-runtime \
@@ -230,10 +234,10 @@ inventory/architecture, normalized-payload, and OpenAI signing-identity drift.
 The official output directory contains a proposed `candidate-manifest.json`,
 `candidate-provenance.json`, sanitized `release-metadata.json`, the upstream
 checksum file, self-checksums, and a deterministic `candidate-report.md`. The live
-0.170.0 pin remains authoritative
+0.177.3 pin remains authoritative
 until a maintainer reviews and deliberately applies a complete rotation change.
 
-The previous bundle pin for the 0.170.0 rotation is Codex 0.164.0.
+The previous bundle pin for the 0.177.3 rotation is Codex 0.173.0.
 After a reviewed rotation, roll back by reverting the complete rotation change and
 rebuilding from the restored manifest rather than mixing old and new authority files.
 
@@ -261,7 +265,9 @@ The intended process is:
 
 1. A contributor updates `version.env`, runs `make release-sync-cli-version`,
    and opens a release PR with the synchronized MCP CLI version, release notes,
-   and any relevant changelog entry.
+   and any relevant changelog entry in `AppResources/changelog.json`. Prepend
+   new entries in descending build order and use `YYYY-MM-DDTHH:MM:SSZ`
+   for UTC timestamps.
 2. CI runs ordinary validation plus the secret-free release-candidate lane.
 3. Contributors and maintainers inspect the ad-hoc release-candidate artifact
    for packaging correctness. Runnable release-mode local testing uses the
@@ -430,11 +436,16 @@ updater token is reserved for updater-repository reads and writes. The signing p
 isolated ephemeral keychain without changing the runner user's keychain search list.
 
 After P is reviewed, advance `tip-rollout.json` with its exact `identity-rollout.json` digest before
-merging T; advance it again with T and P digests before merging S. Each published role uses an
+merging T. The S declaration pins P and the minimum accepted T tag and digest. When generating an
+S feed, the release job uses the same published T or a newer authenticated live T with that exact
+P. After S is live, later S releases retain the same T and P. Each published role uses an
 immutable `tip-<shortsha>` tag and the tip-only repository's latest release. Do not mark it as a
 prerelease, because GitHub excludes prereleases from `releases/latest`.
 
-Historical replacement-preparer checkpoint (superseded by the no-new-Eric runbook above):
+Historical replacement-preparer checkpoint (superseded by the no-new-Eric runbook above; the
+`resetAuthority` mechanism is now retired and a schema-2 Tip declaration fails closed, because
+a T → replacement-P reset repeats the one-time identity transition for migrated clients; see
+[One-time transition](architecture/apple-identity-migration.md#one-time-transition)):
 Stable 1.4.0 was the official Stable epoch at build `36`. The authenticated Tip at that checkpoint
 was transition tag `tip-57b572038048`, build `35.15.39`, with rollout-manifest SHA-256
 `c8d28103b5e95370fc0de7df19c34797552e99803228794754bfbfe292e3e421`; it retains preparer

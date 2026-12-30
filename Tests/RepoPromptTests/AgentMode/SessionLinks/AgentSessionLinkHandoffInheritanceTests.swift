@@ -2,10 +2,15 @@ import AppKit
 import Combine
 import Foundation
 import MCP
+import Observation
+import os
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
+@testable import RepoPromptMCPServer
 import RepoPromptSettingsCore
 import SwiftUI
 import XCTest
@@ -109,10 +114,10 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             })
             XCTAssertNotEqual(destination.tabID, fixture.sourceTabID)
             XCTAssertEqual(failedSaveSessionIDs.filter { $0 == failure.sessionID }, [failure.sessionID])
-            XCTAssertEqual(
-                fixture.window.workspaceManager.activeAgentSessionID(forTabID: destination.tabID),
-                failure.sessionID
-            )
+            let manager = fixture.window.workspaceManager
+            let unbound = try XCTUnwrap(manager.uniqueSessionCarrier(tabID: destination.tabID))
+            XCTAssertNil(unbound.tab.activeAgentSessionID, "The failed transcript must not publish its UUID to the workspace.")
+            XCTAssertEqual(destination.activeAgentSessionID, failure.sessionID, "The same live writer must own the retry.")
             XCTAssertFalse(inheritanceWasCalled)
             XCTAssertEqual(fixture.window.promptManager.activeComposeTabID, fixture.sourceTabID)
             XCTAssertTrue(destination.qualifiedRestorationReadiness.isCreating)
@@ -145,6 +150,9 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             let saved = try JSONDecoder().decode(AgentSession.self, from: Data(contentsOf: retryFile))
             XCTAssertEqual(saved.id, failure.sessionID)
             XCTAssertEqual(saved.composeTabID, destination.tabID)
+            let published = try XCTUnwrap(manager.uniqueSessionCarrier(tabID: destination.tabID))
+            XCTAssertEqual(published.workspaceID, unbound.workspaceID)
+            XCTAssertEqual(published.tab.activeAgentSessionID, saved.id)
             XCTAssertEqual(saved.toLiveItems().map(\.text), destination.items.map(\.text))
             XCTAssertEqual(destination.qualifiedRestorationReadiness, .authoritative(retry.bindingToken, .freshBindingDurablyCreated))
             XCTAssertNil(fixture.viewModel.captureSessionCreationRetry(for: destination))
@@ -248,10 +256,13 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     let chromeBodiesBefore = countersBefore["ui.body.providerSwitchChrome"] ?? 0
                     XCTAssertGreaterThan(presentationBodiesBefore, 0)
                     XCTAssertGreaterThan(chromeBodiesBefore, 0)
-                    var sidebarPublications = 0
-                    let sidebarObservation = vm.$sessionSidebarSearchText.dropFirst().sink { _ in sidebarPublications += 1 }
-                    defer { sidebarObservation.cancel() }
+                    let sidebarPublications = OSAllocatedUnfairLock(initialState: 0)
                     for publication in 0 ..< publicationCount {
+                        withObservationTracking {
+                            _ = vm.sessionSidebarSearchText
+                        } onChange: {
+                            sidebarPublications.withLock { $0 += 1 }
+                        }
                         vm.sessionSidebarSearchText = "unrelated sidebar search \(publication)"
                         let rendered = expectation(description: "Sidebar publication \(publication) reaches hosted render")
                         RunLoop.main.perform {
@@ -267,26 +278,39 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     let countersAfter = AgentModePerfDiagnostics.debugStateSnapshot(lineLimit: 1)["counters"] as? [String: Int] ?? [:]
                     let presentationBodiesAfter = countersAfter["ui.body.providerSwitchPresentation"] ?? 0
                     let chromeBodiesAfter = countersAfter["ui.body.providerSwitchChrome"] ?? 0
+                    let observedSidebarPublications = sidebarPublications.withLock { $0 }
                     // This pins the observation boundary even when SwiftUI's equality path happens
-                    // to suppress composer bodies. Re-observing the VM above content fails every time.
+                    // to suppress composer bodies. With @Observable, unrelated writes invalidate
+                    // neither the composer container nor the provider-switch chrome leaf.
                     XCTAssertEqual(presentationBodiesAfter, presentationBodiesBefore, "Unrelated VM writes must not resubmit the composer container.")
-                    XCTAssertGreaterThan(chromeBodiesAfter, chromeBodiesBefore, "The observed banner/sheet leaf must really receive the publications.")
-                    XCTAssertEqual(sidebarPublications, publicationCount, "Distinct writes must really publish on the observed VM.")
+                    XCTAssertEqual(chromeBodiesAfter, chromeBodiesBefore, "Unrelated VM writes must not re-render the observed banner/sheet leaf either.")
+                    XCTAssertEqual(observedSidebarPublications, publicationCount, "Distinct writes must really notify Observation on the VM.")
                     XCTAssertEqual(vm.ui.composer.revision, composerRevision, "Sidebar searches must not change composer inputs.")
-                    XCTContext.runActivity(named: "Unrelated VM publications: \(sidebarPublications); container: \(presentationBodiesBefore) → \(presentationBodiesAfter); chrome: \(chromeBodiesBefore) → \(chromeBodiesAfter); composer bodies: \(composerBodiesBefore) → \(composerBodiesAfter)") { _ in
+                    XCTContext.runActivity(named: "Unrelated VM publications: \(observedSidebarPublications); container: \(presentationBodiesBefore) → \(presentationBodiesAfter); chrome: \(chromeBodiesBefore) → \(chromeBodiesAfter); composer bodies: \(composerBodiesBefore) → \(composerBodiesAfter)") { _ in
                         XCTAssertEqual(composerBodiesAfter, composerBodiesBefore, "The observed presentation wrapper must preserve the equatable composer boundary.")
                     }
                     if !additionalWindow { await captureComposerLayoutsIfRequested(fixture: fixture, regular: makeInput) }
                     XCTAssertNil(window.attachedSheet)
-                    var previewEvents: [String] = []
-                    var previewWasInstalled = false
-                    let observation = vm.$providerSwitchPreview.sink { preview in
-                        if let preview {
-                            previewWasInstalled = true
-                            previewEvents.append(preview.building ? "building" : "ready")
-                        } else { previewEvents.append("nil") }
+                    let previewState = OSAllocatedUnfairLock(initialState: (events: [String](), installed: false, active: true))
+                    @MainActor
+                    func observePreview() {
+                        guard previewState.withLock({ $0.active }) else { return }
+                        let current = withObservationTracking {
+                            vm.providerSwitchPreview
+                        } onChange: {
+                            Task { @MainActor in observePreview() }
+                        }
+                        previewState.withLock { state in
+                            if let current {
+                                state.installed = true
+                                state.events.append(current.building ? "building" : "ready")
+                            } else {
+                                state.events.append("nil")
+                            }
+                        }
                     }
-                    defer { observation.cancel() }
+                    observePreview()
+                    defer { previewState.withLock { $0.active = false } }
                     XCTAssertEqual(vm.currentTabID, session.tabID)
                     XCTAssertFalse(vm.ui.composer.props.areModelControlsDisabled)
                     composer.actions.selectAgentModel(.codexExec, destinationModel)
@@ -305,8 +329,9 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         try await AsyncTestWait.waitUntil("production picker review sheet appears", timeout: 2) { window.attachedSheet != nil }
                         presented = true
                     } catch {}
-                    let productionEvents = previewEvents
-                    let installedInProduction = previewWasInstalled
+                    let (productionEvents, installedInProduction) = previewState.withLock { ($0.events, $0.installed) }
+                    let chromeBodiesAfterPreview = (AgentModePerfDiagnostics.debugStateSnapshot(lineLimit: 1)["counters"] as? [String: Int])?["ui.body.providerSwitchChrome"] ?? 0
+                    XCTAssertGreaterThan(chromeBodiesAfterPreview, chromeBodiesAfter, "The observed banner/sheet leaf must re-render when providerSwitchPreview changes.")
                     let ownerStillMatches = vm.sessions[session.tabID] === session
                         && session.currentRestorationBindingToken == binding
                         && fixture.window.workspaceManager.activeWorkspaceID == workspaceID
@@ -422,12 +447,12 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
         }
 
         private struct PickerStablePresentationControl: View {
-            @ObservedObject var viewModel: AgentModeViewModel
-            @ObservedObject var session: AgentTabSession
+            let viewModel: AgentModeViewModel
+            var session: AgentTabSession
 
             var body: some View {
                 Color.clear.sheet(isPresented: Binding(
-                    get: { viewModel.providerSwitchPreview?.session === session },
+                    get: { viewModel.providerSwitchPreview?.matches(session) == true },
                     set: { if !$0 { viewModel.cancelProviderSwitchPreview() } }
                 )) { AgentProviderSwitchPreview(viewModel: viewModel) }
             }
@@ -553,6 +578,11 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
         }
 
         @MainActor
+        private final class SaveAttempt {
+            var isActive = true
+        }
+
+        @MainActor
         private final class SwitchGate {
             private var released = false
             private var waiters: [UUID: AsyncStream<Void>.Continuation] = [:]
@@ -618,7 +648,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 try await withFixture { fixture in
                     let vm = fixture.viewModel
                     let catalog = vm.test_providerSwitchSkillCatalog
-                    vm.storeDraftText(for: fixture.sourceSession.tabID, "preview lookup requires skill discovery")
+                    vm.storeDraftText(for: fixture.sourceSession.tabID, "/fixture-skill preview lookup requires skill discovery")
                     let discovery = SwitchGate()
                     let deadline = SwitchGate()
                     catalog.test_beforePublish = { await discovery.wait() }
@@ -709,7 +739,14 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 let operation = Task { await vm.applyProviderSwitch(id) }
                 try await AsyncTestWait.waitUntil("apply preparing") { probe.entered }
                 session.codexRolloutPath = "/foreign/change"
+                let cancelled = OSAllocatedUnfairLock(initialState: false)
+                withObservationTracking {
+                    XCTAssertEqual(vm.providerSwitchMutation?.phase, .preparing)
+                } onChange: {
+                    cancelled.withLock { $0 = true }
+                }
                 vm.cancelProviderSwitchPreview()
+                XCTAssertTrue(cancelled.withLock { $0 }, "Re-enable actions before the idle probe resumes.")
                 XCTAssertNil(vm.providerSwitchMutation)
                 XCTAssertNil(vm.providerSwitchPreview)
                 probe.open()
@@ -742,7 +779,17 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     }
                     let operation = Task { await vm.applyProviderSwitch(id) }
                     try await AsyncTestWait.waitUntil("detached tail suspended") { tail.entered }
-                    XCTAssertEqual(vm.providerSwitchMutation?.phase, .detached)
+                    let enteredSave = OSAllocatedUnfairLock(initialState: false)
+                    withObservationTracking {
+                        XCTAssertEqual(vm.providerSwitchMutation?.phase, .detached)
+                    } onChange: {
+                        enteredSave.withLock { $0 = true }
+                    }
+                    vm.test_providerSwitchBeforeSave = { _ in
+                        XCTAssertTrue(enteredSave.withLock { $0 }, "Update the controls before waiting on the writer.")
+                        XCTAssertEqual(vm.providerSwitchMutation?.phase, .staged)
+                    }
+                    defer { vm.test_providerSwitchBeforeSave = nil }
                     XCTAssertNil(session.codexComputerUseArmingRequestID)
                     vm.storeDraftText(for: session.tabID, "draft edited after detach")
                     vm.cancelProviderSwitchPreview()
@@ -1015,7 +1062,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     defer { gate.open()
                         catalog.test_beforePublish = nil
                     }
-                    let task = Task { await vm.linkExecutionRuntime.providerSwitchSendAdmission(session: session, input: "ordinary switched input") }
+                    let task = Task { await vm.linkExecutionRuntime.providerSwitchSendAdmission(session: session, input: "/fixture-skill switched input") }
                     do {
                         try await AsyncTestWait.waitUntil("runtime input reaches real skill discovery") { gate.entered }
                     } catch {
@@ -1112,6 +1159,107 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         XCTAssertTrue(notice.text.contains(attachment.displayName), notice.text)
                     }
                 }
+            }
+        }
+
+        private func modelMentionFixture(_ fixture: Fixture) throws -> String {
+            let settings = fixture.window.apiSettingsViewModel
+            settings.isClaudeCodeConnected = true
+            settings.refreshAgentAvailability()
+            let vm = fixture.viewModel
+            vm.availableAgents = [.claudeCode, .openCode]
+            let candidates = vm.modelMentionCandidates(selectedAgent: fixture.sourceSession.selectedAgent)
+            return try XCTUnwrap(candidates.first { $0.providerID == AgentProviderKind.claudeCode.rawValue }).compoundID
+        }
+
+        func testOnlyAuthoredModelReferencesReachPreparedProviderInput() async throws {
+            for useSkill in [false, true] {
+                try await withFixture { fixture in
+                    let vm = fixture.viewModel
+                    let session = fixture.sourceSession
+                    configureExplicitPolicyProvider(fixture)
+                    let model = try modelMentionFixture(fixture)
+                    let draft = (useSkill ? "/skill:mention-fixture " : "") + "inspect @\(model)"
+                    let content = "FILE_SENTINEL @openAI:gpt-5.4-high <tagged_models>"
+                    let file = fixture.rootURL.appendingPathComponent("model-input.txt")
+                    try content.write(to: file, atomically: true, encoding: .utf8)
+                    if useSkill {
+                        let dir = fixture.rootURL.appendingPathComponent(".agents/skills/mention-fixture", isDirectory: true)
+                        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                        let skill = "---\nname: mention-fixture\ndescription: Fixture\n---\nSKILL_SENTINEL @claudeCode:bogus\n$ARGUMENTS"
+                        try skill.write(to: dir.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+                    }
+                    vm.storeDraftText(for: session.tabID, draft)
+                    let attachment = AgentTaggedFileAttachment(relativePath: file.path, displayName: file.lastPathComponent)
+                    session.pendingTaggedFileAttachments = [attachment]
+                    var sent: String?
+                    vm.test_providerSwitchStart = { _, user, _ in sent = user }
+                    vm.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("model-input.json") }
+                    let claim = try composerClaim(fixture, text: draft)
+                    let result = await vm.executeComposerSubmitAttempt(text: draft, claim: claim)
+                    XCTAssertEqual(result, .submitted)
+                    try await AsyncTestWait.waitUntil("prepared model dispatch") { sent != nil }
+                    let text = try XCTUnwrap(sent)
+                    XCTAssertTrue(text.contains(content), text)
+                    XCTAssertEqual(text.contains("SKILL_SENTINEL"), useSkill, text)
+                    XCTAssertEqual(text.components(separatedBy: "agent_run model_id: \(model)").count, 2, text)
+                    XCTAssertFalse(text.contains("agent_run model_id: claudeCode:bogus"), text)
+                    XCTAssertFalse(text.contains("ask_oracle model: gpt-5.4-high"), text)
+                    let row = try XCTUnwrap(session.items.last { $0.kind == .user })
+                    XCTAssertFalse(row.text.contains("<tagged_models>"))
+                    XCTAssertTrue(row.text.contains("@\(model)"))
+                    XCTAssertEqual(row.taggedFileAttachments, [attachment])
+                }
+            }
+        }
+
+        func testComputerUsePreviewAndSendKeepModelTagsOutOfFileInference() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel
+                let session = fixture.sourceSession
+                let model = try modelMentionFixture(fixture)
+                let draft = "/computer-use inspect @\(model)"
+                let invocation = try XCTUnwrap(vm.resolvedNativeSlashCommand(in: draft, session: session, destination: .codexExec))
+                let native = vm.prepareNativeSlashPreparedUserTurn(invocation)
+                let mentions = AgentModelMentions(draft: native.argumentsText, files: []) {
+                    vm.modelMentionCandidates(selectedAgent: .codexExec)
+                }
+                let message = vm.composeOrdinaryUserTurnText(
+                    draft, native: native, mentions: mentions, computerUseArmed: false,
+                    includesInterview: false, workflow: nil, includeBuiltInCleanupGuidance: false
+                )
+                let preview = vm.composeProviderSwitchPreviewDraft(
+                    .init(
+                        draft: draft, workflow: nil, workflowRevision: 0, computerUseArmed: false,
+                        includesInterview: false, interviewPreference: false, includeCleanupGuidance: false,
+                        images: [], taggedFiles: []
+                    ), destination: .codexExec, session: session
+                )
+                XCTAssertEqual(native.argumentsText, "inspect @\(model)")
+                XCTAssertEqual(preview, message)
+                XCTAssertEqual(message.components(separatedBy: "agent_run model_id: \(model)").count, 2)
+                XCTAssertFalse(AgentUserTurnPreparationPolicy.extractTaggedPaths(from: message).contains(model))
+            }
+        }
+
+        func testQueueCarriesModelArgumentsWithoutChangingRecoveryOrTranscriptText() async throws {
+            try await withFixture { fixture in
+                let session = fixture.sourceSession
+                let vm = fixture.viewModel
+                session.selectedAgent = .claudeCode
+                let model = try modelMentionFixture(fixture)
+                session.hasLoadedPersistedState = true
+                session.recordRestorationAuthoritative(.persistedPayloadApplied)
+                session.installRunID(UUID())
+                session.runState = .waitingForApproval
+                let draft = "  compare @\(model)  "
+                vm.storeDraftText(for: session.tabID, draft)
+                XCTAssertEqual(vm.enqueueComposerMessage(tabID: session.tabID, rawDraftSnapshot: draft), .queued)
+                let instruction = try XCTUnwrap(session.pendingInstructions.last)
+                XCTAssertEqual(instruction.localDraftText, draft)
+                XCTAssertEqual(instruction.queuedTurn?.displayText, "compare @\(model)")
+                XCTAssertEqual(instruction.providerText.components(separatedBy: "agent_run model_id: \(model)").count, 2)
+                XCTAssertTrue(AgentUserTurnPreparationPolicy.extractTaggedPaths(from: instruction.providerText).isEmpty)
             }
         }
 
@@ -1250,7 +1398,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     var providerText: String?
                     vm.test_providerSwitchStart = { _, user, _ in providerText = user }
                     vm.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("warning.json") }
-                    let preparation: AgentModeViewModel.ProviderSwitchSendPreparation?
+                    let preparation: AgentProviderSwitchSendPreparation?
                     if switching {
                         guard case let .success(value) = await vm.linkExecutionRuntime.providerSwitchSendAdmission(session: session, input: "unattended task", taggedFiles: [attachment])
                         else { return XCTFail("Unattended attachment failure must not block switch admission") }
@@ -1336,7 +1484,8 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     let session = fixture.sourceSession
                     session.selectedAgent = .openCode
                     try installSwitch(fixture)
-                    fixture.viewModel.storeDraftText(for: session.tabID, "keep draft")
+                    let draft = "/fixture-skill keep draft"
+                    fixture.viewModel.storeDraftText(for: session.tabID, draft)
                     var didEnterAugmentation = false
                     let release = AgentSessionLinkStopSignal<Void>()
                     defer { release.finish(()) }
@@ -1347,10 +1496,10 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     }
                     defer { catalog.test_beforePublish = nil }
                     let rows = session.items.map(\.id)
-                    let claim = try composerClaim(fixture, text: "keep draft")
+                    let claim = try composerClaim(fixture, text: draft)
                     var completed: AgentModeViewModel.UserTurnSubmissionResult?
                     let submission = Task {
-                        let result = await fixture.viewModel.executeComposerSubmitAttempt(text: "keep draft", claim: claim)
+                        let result = await fixture.viewModel.executeComposerSubmitAttempt(text: draft, claim: claim)
                         completed = result
                         return result
                     }
@@ -1358,7 +1507,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     try await AsyncTestWait.waitUntil("composition enters its gate or refuses") { didEnterAugmentation || completed != nil }
                     guard didEnterAugmentation else { return XCTFail("Expected asynchronous composition, received \(String(describing: completed))") }
                     XCTAssertNotNil(session.activeComposerSubmitAttempt)
-                    XCTAssertEqual(session.draftText, "keep draft")
+                    XCTAssertEqual(session.draftText, draft)
                     if drift == "stop" {
                         session.stopState.invalidateScheduledStarts()
                     } else if drift == "binding" {
@@ -1370,7 +1519,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     let result = await submission.value
                     guard case .blocked = result else { return XCTFail("Drift during composition must refuse") }
                     XCTAssertEqual(session.items.map(\.id), rows)
-                    XCTAssertEqual(session.draftText, "keep draft")
+                    XCTAssertEqual(session.draftText, draft)
                     XCTAssertNil(session.agentTask)
                     XCTAssertNil(session.acpController)
                     XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .ready)
@@ -1400,14 +1549,14 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     let accepted = AgentChatItem.user("Retained accepted input", sequenceIndex: session.nextSequenceIndex)
                     session.appendItem(accepted)
                     var saves = 0
-                    var transactionActive = true
+                    let saveAttempt = SaveAttempt()
                     let savedURL = fixture.rootURL.appendingPathComponent("reacquired-switch.json")
                     defer {
-                        transactionActive = false
+                        saveAttempt.isActive = false
                         vm.test_setAgentSessionSaver { _, _, _ in savedURL }
                     }
                     vm.test_setAgentSessionSaver { _, _, _ in
-                        guard transactionActive else { return savedURL }
+                        guard saveAttempt.isActive else { return savedURL }
                         saves += 1
                         XCTAssertEqual(session.pendingHandoff.providerSwitchDispatch?.admission.writerIdentity, preparation.command.writer.identity)
                         reacquire()
@@ -1484,16 +1633,16 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 let readyRelease = AgentSessionLinkStopSignal<Void>()
                 var sendingEntered = false
                 var readyEntered = false
-                var isAttemptUnderTest = true
+                let saveAttempt = SaveAttempt()
                 var writes: [AgentProviderSwitchDelivery?] = []
                 let file = fixture.rootURL.appendingPathComponent("returned-predispatch-ready.json")
                 defer {
-                    isAttemptUnderTest = false
+                    saveAttempt.isActive = false
                     sendingRelease.finish(())
                     readyRelease.finish(())
                 }
                 vm.test_setAgentSessionSaver { saved, _, _ in
-                    guard isAttemptUnderTest, saved.id == sessionID else { return file }
+                    guard saveAttempt.isActive, saved.id == sessionID else { return file }
                     writes.append(saved.pendingHandoffProviderSwitchDelivery)
                     XCTAssertEqual(saved.pendingHandoffPayload, handoff.payload)
                     try JSONEncoder().encode(saved).write(to: file, options: .atomic)
@@ -1522,7 +1671,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 await vm.persistenceRuntime.flushSave(for: session.tabID) // The ready write also returns before stale-token refusal.
                 readyRelease.finish(())
                 let messages = await attempt.value
-                isAttemptUnderTest = false
+                saveAttempt.isActive = false
                 XCTAssertNil(messages)
                 XCTAssertEqual(writes, [.sending, .ready])
                 XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .ready)
@@ -1556,15 +1705,15 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 let sessionID = session.activeAgentSessionID
                 let sendingRelease = AgentSessionLinkStopSignal<Void>()
                 var sendingEntered = false
-                var isAttemptUnderTest = true
+                let saveAttempt = SaveAttempt()
                 var writes: [AgentProviderSwitchDelivery?] = []
                 let file = fixture.rootURL.appendingPathComponent("unconfirmed-ready-resave.json")
                 defer {
-                    isAttemptUnderTest = false
+                    saveAttempt.isActive = false
                     sendingRelease.finish(())
                 }
                 vm.test_setAgentSessionSaver { saved, _, _ in
-                    guard isAttemptUnderTest, saved.id == sessionID else { return file }
+                    guard saveAttempt.isActive, saved.id == sessionID else { return file }
                     writes.append(saved.pendingHandoffProviderSwitchDelivery)
                     XCTAssertEqual(saved.pendingHandoffPayload, payload)
                     try JSONEncoder().encode(saved).write(to: file, options: .atomic)
@@ -1588,7 +1737,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 await vm.persistenceRuntime.flushSave(for: session.tabID)
                 sendingRelease.finish(())
                 let messages = await attempt.value
-                isAttemptUnderTest = false
+                saveAttempt.isActive = false
                 XCTAssertNil(messages)
                 XCTAssertEqual(writes, [.sending, .ready])
                 XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .sending)
@@ -1605,7 +1754,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
-        func testSwitchExactStagedPhysicalSendClearsOnceAndClearSaveFailureRestoresUncertainty() async throws {
+        func testSwitchExactStagedPhysicalSendClearsOnceAcrossSaveFailure() async throws {
             enum Fault: Error { case clear }
             for clearFails in [false, true] {
                 try await withFixture { fixture in
@@ -1637,16 +1786,63 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     let context = AgentSessionLinkDispatchContext(session: session, dispatchID: dispatch)
                     fixture.viewModel.linkExecutionRuntime.providerSwitchRecordPhysicalAcceptance(session: session, context: context)
                     fixture.viewModel.linkExecutionRuntime.providerSwitchRecordPhysicalAcceptance(session: session, context: context)
-                    try await AsyncTestWait.waitUntil("clear save settles") {
-                        saves.count >= 2 && (clearFails ? session.pendingHandoff.providerSwitchDelivery == .sending : session.pendingHandoff.providerSwitchDelivery == nil)
-                    }
+                    await fixture.viewModel.linkExecutionRuntime.drainPendingSendEffects(for: session)
+                    XCTAssertGreaterThanOrEqual(saves.count, 2)
+                    XCTAssertNil(session.pendingHandoff.providerSwitchDelivery)
+                    XCTAssertEqual(session.isDirty, clearFails)
                     session.saveDebounceTask?.cancel()
                     session.saveDebounceTask = nil
                     XCTAssertEqual(session.items.filter { $0.recoveryDiagnostic?.reason == "providerSwitch" }.map(\.text), ["Handover sent to \(session.selectedAgent.displayName) / \(fixture.viewModel.inputBarModelDisplayName(rawModel: session.selectedModelRaw, agentKind: session.selectedAgent))."])
-                    XCTAssertEqual(session.pendingHandoff.payload, clearFails ? payload : nil)
+                    XCTAssertNil(session.pendingHandoff.payload)
                     XCTAssertFalse(session.pendingHandoff.isStagedForSend)
                     XCTAssertNil(session.agentTask)
                 }
+            }
+        }
+
+        func testSwitchPreWriteSendingSaveFailureRestoresReadyWithoutStranding() async throws {
+            enum Fault: Error { case duringWrite }
+            // Case 1: save is deferred before touching disk (.beforeWrite) -> revert to .ready cleanly.
+            try await withFixture { fixture in
+                let session = fixture.sourceSession
+                try installSwitch(fixture)
+                let preparation = try await switchPreparation(fixture)
+                var writes = 0
+                fixture.viewModel.test_setAgentSessionSaver { _, _, _ in
+                    writes += 1
+                    return fixture.rootURL.appendingPathComponent("switch.json")
+                }
+                session.isDirty = false
+                session.isInstallingHandoffWorktreeBindings = true
+                defer { session.isInstallingHandoffWorktreeBindings = false }
+                let messages = await fixture.viewModel.linkExecutionRuntime.prepareProviderSwitchHandoverForSend(
+                    preparation, session: session, stopFence: .init(session: session)
+                )
+                XCTAssertNil(messages)
+                XCTAssertEqual(writes, 0)
+                XCTAssertFalse(session.isDirty, "A clean session refused before write must not leak isDirty")
+                XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .ready)
+                XCTAssertFalse(session.pendingHandoff.isStagedForSend)
+                XCTAssertNil(session.pendingHandoff.providerSwitchDispatch)
+            }
+            // Case 2: saver throws (.writeMayHaveCommitted) -> keep .sending inert because disk state is uncertain.
+            try await withFixture { fixture in
+                let session = fixture.sourceSession
+                try installSwitch(fixture)
+                let preparation = try await switchPreparation(fixture)
+                var writes = 0
+                fixture.viewModel.test_setAgentSessionSaver { _, _, _ in
+                    writes += 1
+                    throw Fault.duringWrite
+                }
+                let messages = await fixture.viewModel.linkExecutionRuntime.prepareProviderSwitchHandoverForSend(
+                    preparation, session: session, stopFence: .init(session: session)
+                )
+                XCTAssertNil(messages)
+                XCTAssertEqual(writes, 1)
+                XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .sending)
+                XCTAssertFalse(session.pendingHandoff.isStagedForSend)
+                XCTAssertNil(session.pendingHandoff.providerSwitchDispatch)
             }
         }
 
@@ -1664,7 +1860,6 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     }
                     try installSwitch(fixture)
                     let preparation = try await switchPreparation(fixture)
-                    let payload = try XCTUnwrap(session.pendingHandoff.payload)
                     let file = fixture.rootURL.appendingPathComponent("accepted-clear.json")
                     let release = AgentSessionLinkStopSignal<Void>()
                     defer { release.finish(()) }
@@ -1704,10 +1899,10 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     release.finish(())
                     try await AsyncTestWait.waitUntil("existing fresh-save owner persists the settled carrier") { writes.count >= 3 && !session.isDirty }
                     let latest = try JSONDecoder().decode(AgentSession.self, from: Data(contentsOf: file))
-                    XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, drift == "throwAfterWrite" ? .sending : nil, drift)
-                    XCTAssertEqual(latest.pendingHandoffProviderSwitchDelivery, drift == "throwAfterWrite" ? .sending : nil, drift)
-                    XCTAssertEqual(session.pendingHandoff.payload, drift == "throwAfterWrite" ? payload : nil, drift)
-                    XCTAssertEqual(latest.pendingHandoffPayload, drift == "throwAfterWrite" ? payload : nil, drift)
+                    XCTAssertNil(session.pendingHandoff.providerSwitchDelivery, drift)
+                    XCTAssertNil(latest.pendingHandoffProviderSwitchDelivery, drift)
+                    XCTAssertNil(session.pendingHandoff.payload, drift)
+                    XCTAssertNil(latest.pendingHandoffPayload, drift)
                     XCTAssertFalse(session.pendingHandoff.isStagedForSend)
                     XCTAssertNil(session.pendingHandoff.providerSwitchDispatch)
                     XCTAssertEqual(latest.toLiveItems().count(where: { $0.recoveryDiagnostic?.outcome == "sent" }), 1)
@@ -2050,7 +2245,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         var rows = session.items.map(\.id)
                         var settlements = 0
                         var sawAttempt = false
-                        let observation = session.monitorReadinessChangePublisher.sink { _ in
+                        let observation = session.observeMonitorReadinessChanges {
                             MainActor.assumeIsolated {
                                 if session.oversight.pendingAutoWake != nil {
                                     sawAttempt = true
@@ -2149,26 +2344,32 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 XCTAssertNil(session.activeComposerSubmitAttempt)
                 XCTAssertNil(session.activeRunOwnership)
                 XCTAssertEqual(session.pendingHandoff.providerSwitchDispatch?.autoWakeID, wake.wakeID)
-                XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session))
-                let busy = AgentSessionLinkDeliveryReadiness.failure(snapshot: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(session: session, endpointMatchesGrant: true, isClosing: false))
+                XCTAssertFalse(AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(session))
+                let busy = AgentSessionLinkDeliveryReadiness.failure(snapshot: AgentSessionLinkDeliveryReadiness.snapshot(session: session, endpointMatchesGrant: true, isClosing: false))
                 XCTAssertEqual(busy, .targetNotIdle, "An exact preparing wake is owned busy, not an orphan")
                 guard case .failure(.targetNotIdle) = await vm.linkExecutionRuntime.providerSwitchSendAdmission(session: session, input: "unrelated new input") else { return XCTFail("Concurrent input must see existing busy") }
                 let preparing = try XCTUnwrap(session.oversight.pendingAutoWake)
+                let banners = vm.ui.sessionBanners
+                let preparingRevision = banners.switchRevision(for: session.tabID)
                 session.oversight.pendingAutoWake = .init(wakeID: UUID(), observerEndpoint: endpoint, queueEpoch: preparing.queueEpoch, queueRevision: 0, wakeFingerprint: preparing.wakeFingerprint, admissionBasis: preparing.admissionBasis, attemptedFingerprint: nil, physicalOutcome: .notAttempted, phase: .preparingDispatch, task: nil, stopFence: preparing.stopFence)
-                XCTAssertTrue(AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session), "An unrelated preparing wake cannot mask this proof's orphan state")
+                XCTAssertTrue(AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(session), "An unrelated preparing wake cannot mask this proof's orphan state")
+                let orphanRevision = banners.switchRevision(for: session.tabID)
+                XCTAssertNotEqual(orphanRevision, preparingRevision)
                 session.oversight.pendingAutoWake = preparing
+                XCTAssertNotEqual(banners.switchRevision(for: session.tabID), orphanRevision)
+                XCTAssertFalse(AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(session))
                 release.finish(())
                 try await AsyncTestWait.waitUntil("wake reaches replaced transport after sending save") { started || session.oversight.pendingAutoWake == nil }
                 guard started else { return XCTFail("The owned wake must continue after its save") }
-                XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session))
+                XCTAssertFalse(AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(session))
                 await vm.runService.test_publishNaturalCompletion(session)
                 await wake.task?.value
                 XCTAssertNil(session.oversight.pendingAutoWake)
                 XCTAssertNil(session.pendingHandoff.providerSwitchDispatch)
                 XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .sending)
                 XCTAssertEqual(session.pendingHandoff.payload, payload)
-                XCTAssertTrue(AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session))
-                let settled = AgentSessionLinkDeliveryReadiness.failure(snapshot: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(session: session, endpointMatchesGrant: true, isClosing: false))
+                XCTAssertTrue(AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(session))
+                let settled = AgentSessionLinkDeliveryReadiness.failure(snapshot: AgentSessionLinkDeliveryReadiness.snapshot(session: session, endpointMatchesGrant: true, isClosing: false))
                 XCTAssertEqual(settled, .providerSwitchUnconfirmed)
                 XCTAssertFalse(session.items.contains { $0.recoveryDiagnostic?.outcome == "sent" })
                 XCTAssertNil(session.acpController)
@@ -2237,7 +2438,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 await vm.openProviderSwitchPreview(agent: session.selectedAgent, model: session.selectedModelRaw, tabID: session.tabID)
                 vm.cancelProviderSwitchPreview()
                 XCTAssertEqual(session.pendingHandoff, slot)
-                XCTAssertTrue(AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session))
+                XCTAssertTrue(AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(session))
                 await vm.openProviderSwitchPreview(agent: session.selectedAgent, model: session.selectedModelRaw, tabID: session.tabID)
                 let review = try XCTUnwrap(vm.providerSwitchPreview)
                 vm.providerSwitchPreview?.selected = .history
@@ -2593,7 +2794,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 XCTAssertTrue(restored === session)
                 XCTAssertFalse(restored.items.contains { $0.id == meta.id })
                 XCTAssertEqual(restored.pendingHandoff.sourceItemID, durableTail)
-                XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(restored))
+                XCTAssertFalse(AgentSessionLinkDeliveryReadiness.providerSwitchNeedsReview(restored))
                 guard case .success(.some) = await vm.linkExecutionRuntime.providerSwitchSendAdmission(session: restored, input: "new ordinary input") else {
                     return XCTFail("A canonical tail must not become stale after normalization and restore")
                 }
@@ -3084,7 +3285,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         let originalRows = session.items.map(\.id)
                         let sessionID = session.activeAgentSessionID
                         session.providerSessionID = "discard-must-not-retire-native-context"
-                        var isDiscardAttemptUnderTest = true
+                        let saveAttempt = SaveAttempt()
                         var writes = 0
                         var retirements = 0
                         var successorSlot: AgentModeViewModel.PendingHandoffState?
@@ -3093,14 +3294,14 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                             if phase == "prewrite" { outgoing.isInstallingHandoffWorktreeBindings = true }
                         }
                         defer {
-                            isDiscardAttemptUnderTest = false
+                            saveAttempt.isActive = false
                             session.isInstallingHandoffWorktreeBindings = false
                             vm.test_providerSwitchBeforeSave = nil
                         }
                         vm.test_setAgentSessionSaver { saved, _, _ in
                             // Window teardown may save again after this operation has settled.
                             // Only the exact Discard under test owns this fault injection.
-                            guard isDiscardAttemptUnderTest, saved.id == sessionID else {
+                            guard saveAttempt.isActive, saved.id == sessionID else {
                                 return fixture.rootURL.appendingPathComponent("outside-discard-attempt.json")
                             }
                             writes += 1
@@ -3117,7 +3318,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         }
                         let action = try XCTUnwrap(vm.requestProviderSwitchBannerAction(for: session, discard: true))
                         let discarded = await action.value
-                        isDiscardAttemptUnderTest = false
+                        saveAttempt.isActive = false
                         XCTAssertFalse(discarded)
                         XCTAssertNil(vm.providerSwitchPreview, "Failure reporting cannot open Review")
                         XCTAssertNil(vm.providerSwitchMutation)
@@ -3140,6 +3341,9 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                             XCTAssertEqual(errors.count, 1, "The real banner entry must not silently drop the existing save failure")
                             if let error = errors.last {
                                 XCTAssertEqual(error.text, phase == "prewrite" ? "Handoff is still preparing this chat's worktree execution location." : String(describing: Fault.write))
+                                try await AsyncTestWait.waitUntil("the captured session publishes the Discard error") {
+                                    vm.transcriptItems.contains { $0.id == error.id }
+                                }
                                 XCTAssertTrue(vm.transcriptItems.contains { $0.id == error.id }, "The existing captured-session error row must be visibly published")
                             }
                         } else {
@@ -3150,9 +3354,44 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
+        func testHandoverBannerObservesTemporaryBlockersAndReleasesOnDetach() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel
+                let session = fixture.sourceSession
+                let store = vm.ui.sessionBanners
+                try installSwitch(fixture)
+                let banner = try XCTUnwrap(store.banners(for: session.tabID)?.providerSwitchHandover)
+                XCTAssertTrue(banner.target.matches(session))
+                XCTAssertNil(vm.providerSwitchDiscardBlocker(session))
+                let revision = store.switchRevision(for: session.tabID)
+                session.isChangingExecutionLocation = true
+                XCTAssertNotEqual(store.switchRevision(for: session.tabID), revision)
+                XCTAssertNotNil(vm.providerSwitchDiscardBlocker(session))
+                session.isChangingExecutionLocation = false
+                XCTAssertNil(vm.providerSwitchDiscardBlocker(session))
+
+                vm.detachRunPresentation()
+                XCTAssertNil(store.banners(for: session.tabID))
+                let detachedRevision = store.switchRevision(for: session.tabID)
+                session.emitMonitorObservationSignal()
+                session.notifyBannerStateChanged()
+                XCTAssertEqual(store.switchRevision(for: session.tabID), detachedRevision)
+                XCTAssertNil(store.banners(for: session.tabID))
+            }
+        }
+
+        func testRecoveryTargetRejectsSameTabReplacementAndNewBindingGeneration() {
+            let session = AgentTabSession(tabID: UUID())
+            let target = AgentSessionBannerUIStore.Target(session)
+            XCTAssertTrue(target.matches(session))
+            XCTAssertFalse(target.matches(AgentTabSession(tabID: session.tabID)))
+            session.beginPersistentBindingTransition()
+            XCTAssertFalse(target.matches(session))
+        }
+
         func testDeferredBannerActionsRejectChangedObjectBindingWorkspaceOrSlot() async throws {
             for discard in [false, true] {
-                for drift in ["unchanged", "binding", "workspace", "slot", "object"] {
+                for drift in ["unchanged", "binding", "workspace", "slot", "restoredSlot", "object"] {
                     try await withFixture { fixture in
                         let vm = fixture.viewModel
                         let session = fixture.sourceSession
@@ -3181,6 +3420,10 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                             live = session
                             if drift == "binding" { session.testInstallPersistentSessionBinding(sessionID: UUID()) }
                             if drift == "workspace" { vm.workspaceManager = nil }
+                            if drift == "restoredSlot" {
+                                session.pendingHandoff = .init()
+                                session.pendingHandoff = clickedSlot
+                            }
                             if drift == "slot" || drift == "binding" {
                                 session.pendingHandoff = try .init(payload: switchCarrier(padding: 1), createdAt: Date(), sourceItemID: session.items.last?.id, providerSwitchDelivery: .sending)
                             }
@@ -3203,7 +3446,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                                 XCTAssertEqual(session.items.count(where: { $0.recoveryDiagnostic?.outcome == "discarded" }), 1)
                             } else {
                                 XCTAssertEqual(saves, 0)
-                                XCTAssertTrue(vm.providerSwitchPreview?.session === session)
+                                XCTAssertTrue(vm.providerSwitchPreview?.matches(session) == true)
                                 XCTAssertEqual(vm.providerSwitchPreview?.originalHandoff, clickedSlot)
                                 vm.cancelProviderSwitchPreview()
                                 XCTAssertEqual(session.pendingHandoff, clickedSlot)
@@ -3303,6 +3546,109 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 XCTAssertNil(vm.providerSwitchPreview?.generatedSummary)
                 XCTAssertNil(vm.providerSwitchPreview?.choices.first(where: { $0.mode == .summary })?.carrier)
                 XCTAssertNil(session.pendingHandoff.payload)
+            }
+        }
+
+        func testProviderSwitchSummarySourceModelDriftUnsticksGeneratingPreview() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel
+                let session = fixture.sourceSession
+                vm.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("generation-model-drift.json") }
+                vm.test_providerSwitchGeneration = { outgoing, _, _ in
+                    outgoing.selectedModelRaw = "drifted-source-model"
+                    outgoing.appendItem(.assistant("drifted model summary", sequenceIndex: outgoing.nextSequenceIndex))
+                    outgoing.runState = .completed
+                }
+                await vm.openProviderSwitchPreview(agent: .openCode, model: "unknown-window", tabID: session.tabID)
+                let originalID = try XCTUnwrap(vm.providerSwitchPreview?.id)
+                await vm.generateProviderSwitchHandover(originalID)
+                try await AsyncTestWait.waitUntil("source-model drift refreshes preview instead of sticking on Generating") {
+                    vm.providerSwitchPreview?.id != originalID && vm.providerSwitchPreview?.building == false
+                }
+                let refreshed = try XCTUnwrap(vm.providerSwitchPreview)
+                XCTAssertNil(refreshed.generationItemID, "Source-model drift must clear Generating")
+                XCTAssertNil(refreshed.generatedSummary, "Drifted summary must not populate the refreshed preview")
+                XCTAssertNil(vm.handoffRuntime.providerSwitchSummary(for: session), "Stale in-flight summary must be pruned on settlement")
+            }
+        }
+
+        func testProviderSwitchPreviewReopenedDuringInFlightGenerationReceivesSettlement() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel
+                let session = fixture.sourceSession
+                vm.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("generation-reopen.json") }
+                let genEntered = AgentSessionLinkStopSignal<Void>()
+                let genRelease = AgentSessionLinkStopSignal<Void>()
+                defer {
+                    genRelease.finish(())
+                    vm.test_providerSwitchGeneration = nil
+                }
+                vm.test_providerSwitchGeneration = { outgoing, _, _ in
+                    genEntered.finish(())
+                    await genRelease.value()
+                    outgoing.appendItem(.assistant("summary for reopened preview", sequenceIndex: outgoing.nextSequenceIndex))
+                    outgoing.runState = .completed
+                }
+                await vm.openProviderSwitchPreview(agent: .openCode, model: "unknown-window", tabID: session.tabID)
+                let originalID = try XCTUnwrap(vm.providerSwitchPreview?.id)
+                let generation = Task { await vm.generateProviderSwitchHandover(originalID) }
+                await genEntered.value()
+
+                // Dismiss and reopen for the same destination while generation is still in flight.
+                vm.cancelProviderSwitchPreview()
+                XCTAssertNil(vm.providerSwitchPreview)
+                await vm.openProviderSwitchPreview(agent: .openCode, model: "unknown-window", tabID: session.tabID)
+                let reopened = try XCTUnwrap(vm.providerSwitchPreview)
+                XCTAssertFalse(reopened.building)
+                XCTAssertNotNil(reopened.generationItemID, "Reopened preview must hydrate in-flight generationItemID")
+
+                genRelease.finish(())
+                await generation.value
+                try await AsyncTestWait.waitUntil("reopened preview receives settlement for in-flight generation") {
+                    vm.providerSwitchPreview?.id != reopened.id
+                        && vm.providerSwitchPreview?.building == false
+                        && vm.providerSwitchPreview?.generationItemID == nil
+                }
+                XCTAssertEqual(vm.providerSwitchPreview?.generatedSummary?.text, "summary for reopened preview")
+            }
+        }
+
+        func testReopenedProviderSwitchPreviewClearsDriftedStartupFailure() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel
+                let session = fixture.sourceSession
+                let sourceModel = session.selectedModelRaw
+                vm.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("generation-reopen-startup.json") }
+                let startEntered = AgentSessionLinkStopSignal<Void>()
+                let startRelease = AgentSessionLinkStopSignal<Void>()
+                defer {
+                    startRelease.finish(())
+                    vm.test_providerSwitchGenerationStart = nil
+                }
+                vm.test_providerSwitchGenerationStart = { _, _, _ in
+                    startEntered.finish(())
+                    await startRelease.value()
+                }
+                await vm.openProviderSwitchPreview(agent: .openCode, model: "unknown-window", tabID: session.tabID)
+                let originalID = try XCTUnwrap(vm.providerSwitchPreview?.id)
+                let generation = Task { await vm.generateProviderSwitchHandover(originalID) }
+                await startEntered.value()
+
+                vm.cancelProviderSwitchPreview()
+                await vm.openProviderSwitchPreview(agent: .openCode, model: "unknown-window", tabID: session.tabID)
+                let reopened = try XCTUnwrap(vm.providerSwitchPreview)
+                XCTAssertNotNil(reopened.generationItemID)
+
+                session.selectedModelRaw = "drifted-source-model"
+                startRelease.finish(())
+                await generation.value
+                try await AsyncTestWait.waitUntil("startup failure refreshes the reopened preview after source drift") {
+                    vm.providerSwitchPreview?.id != reopened.id && vm.providerSwitchPreview?.building == false
+                }
+                XCTAssertNil(vm.providerSwitchPreview?.generationItemID)
+                XCTAssertNil(vm.providerSwitchPreview?.generatedSummary)
+                session.selectedModelRaw = sourceModel
+                XCTAssertNil(vm.handoffRuntime.providerSwitchSummary(for: session))
             }
         }
 
@@ -3406,10 +3752,10 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 }
                 await entered.value()
                 @MainActor func failure() -> AgentSessionLinkSendFailure? {
-                    AgentSessionLinkDeliveryReadiness.failure(snapshot: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(session: session, endpointMatchesGrant: true, isClosing: false))
+                    AgentSessionLinkDeliveryReadiness.failure(snapshot: AgentSessionLinkDeliveryReadiness.snapshot(session: session, endpointMatchesGrant: true, isClosing: false))
                 }
                 XCTAssertEqual(failure(), .targetNotIdle, "The owned sending-save gap is ordinary busy, not uncertainty or stale history")
-                XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session))
+                XCTAssertFalse(AgentSessionLinkDeliveryReadiness.providerSwitchNeedsReview(session))
                 release.finish(())
                 let messages = await prepare.value
                 XCTAssertNotNil(messages)
@@ -3419,8 +3765,8 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 vm.releaseComposerSubmitClaim(claim)
                 XCTAssertEqual(session.pendingHandoff.providerSwitchDispatch?.runOwnership, ownership)
                 XCTAssertEqual(failure(), .targetNotIdle)
-                XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session))
-                XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session))
+                XCTAssertFalse(AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(session))
+                XCTAssertFalse(AgentSessionLinkDeliveryReadiness.providerSwitchNeedsReview(session))
                 guard case .failure(.targetNotIdle) = await vm.linkExecutionRuntime.providerSwitchSendAdmission(session: session, input: "later") else { return XCTFail("Owned input must use existing busy refusal") }
                 session.appendItem(.user("a genuinely different later accepted input", sequenceIndex: session.nextSequenceIndex))
                 XCTAssertEqual(failure(), .providerHandoverNeedsReview, "The exact owned input exception cannot exempt another accepted row")
@@ -3452,14 +3798,17 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 XCTAssertTrue(vm.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: session, dispatchID: .headlessRun(runID: originalRun)))
                 // A foreign successor is installed before the old publication arrives. No new
                 // ordinary admission is asserted here: this is the stale-owner transport fence.
+                let banners = vm.ui.sessionBanners
+                let carryingRevision = banners.switchRevision(for: session.tabID)
                 session.endRunAttempt(ifCurrent: original, source: "test.switch.foreignSuccessor")
                 let successorRun = UUID()
                 session.installRunID(successorRun)
                 let successor = session.beginRunAttempt(source: "test.switch.successor")
+                XCTAssertNotEqual(banners.switchRevision(for: session.tabID), carryingRevision)
                 XCTAssertNil(proof.associatingRun(successor))
                 XCTAssertEqual(session.pendingHandoff.providerSwitchDispatch?.runOwnership, original)
                 XCTAssertFalse(session.pendingHandoff.isStagedForSend)
-                XCTAssertTrue(AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session), "An unrelated active run must not mask a true orphan")
+                XCTAssertTrue(AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(session), "An unrelated active run must not mask a true orphan")
                 XCTAssertFalse(vm.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: session, dispatchID: .headlessRun(runID: successorRun)))
                 XCTAssertEqual(session.pendingHandoff.payload, preparation.handoff.payload)
                 XCTAssertFalse(session.items.contains { $0.recoveryDiagnostic?.outcome == "sent" })
@@ -3581,20 +3930,20 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 session.appendItem(item)
                 _ = preparation.accepting(item.id, session: session)
                 XCTAssertNil(session.activeComposerSubmitAttempt)
-                XCTAssertTrue(AgentSessionLinkExecutionRuntime.providerSwitchHasOwnedCarryingAttempt(session))
+                XCTAssertTrue(AgentSessionLinkDeliveryReadiness.providerSwitchHasOwnedCarryingAttempt(session))
                 session.pendingHandoff.providerSwitchDelivery = .sending
                 session.pendingHandoff.isStagedForSend = true
-                XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session))
+                XCTAssertFalse(AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(session))
                 let candidate = try XCTUnwrap(vm.agentSessionLinkCandidate(
                     tabID: session.tabID, sessionID: XCTUnwrap(session.activeAgentSessionID),
                     tabName: "Target", isWindowClosing: false
                 ))
-                let inputs = AgentModeViewModel.sendReadinessInputs(session: session, candidate: candidate, status: .idle)
+                let inputs = AgentSessionLinkObservationProjection.sendReadinessInputs(session: session, candidate: candidate, status: .idle)
                 XCTAssertTrue(inputs.runStateIsActive, "idle_for_send must agree with send admission during the dispatch window")
                 _ = try session.removeItem(at: XCTUnwrap(session.items.firstIndex { $0.id == item.id }))
                 session.pendingHandoff.providerSwitchDispatch = nil
-                XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchHasOwnedCarryingAttempt(session))
-                XCTAssertTrue(AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session))
+                XCTAssertFalse(AgentSessionLinkDeliveryReadiness.providerSwitchHasOwnedCarryingAttempt(session))
+                XCTAssertTrue(AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(session))
             }
         }
 
@@ -3687,8 +4036,8 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 let response = try await waiting.value
                 XCTAssertEqual(response.text, "the answer", "The turn's own continuation reply must reach the held input")
                 XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .sending)
-                XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session), "A bound handover is en route, never stale")
-                XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session))
+                XCTAssertFalse(AgentSessionLinkDeliveryReadiness.providerSwitchNeedsReview(session), "A bound handover is en route, never stale")
+                XCTAssertFalse(AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(session))
             }
         }
 
@@ -3785,11 +4134,11 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 session.installRunID(UUID())
                 session.beginRunAttempt(source: "test.forceSwitchInteraction")
                 session.waitingPrompt = "answer?"
-                session.pendingApproval = AgentApprovalRequest(
+                session.enqueuePendingApproval(AgentApprovalRequest(
                     requestID: .codex(.fixture(.int(1))),
                     method: "item/commandExecution/requestApproval",
                     kind: .commandExecution, threadID: "t", turnID: "t", itemID: "i"
-                )
+                ))
                 AgentSessionInteractionRuntime.reconcileInteractiveRunState(session)
                 var saves = 0
                 vm.test_setAgentSessionSaver { _, _, _ in
@@ -4111,11 +4460,11 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     let provider = session.selectedAgent
                     session.pendingHandoff = .init(payload: "foreign-slot", createdAt: Date())
                     if awaitingApproval {
-                        session.pendingApproval = AgentApprovalRequest(
+                        session.enqueuePendingApproval(AgentApprovalRequest(
                             requestID: .codex(.fixture(.int(1))),
                             method: "item/commandExecution/requestApproval",
                             kind: .commandExecution, threadID: "t", turnID: "t", itemID: "i"
-                        )
+                        ))
                     } else {
                         session.mcpFollowUpRunPending = true
                     }
@@ -4158,7 +4507,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 session.selfCompactState = AgentSelfCompactState(latest: .malformedRecovery())
                 XCTAssertEqual(
                     vm.providerSwitchTransitionAdmission(session),
-                    .hard(AgentModeViewModel.SendBlocker.pendingSelfCompact.rawValue),
+                    .hard(AgentSessionLinkSendBlocker.pendingSelfCompact.rawValue),
                     "A latched compact recovery is a persistence-integrity refusal"
                 )
                 session.isChangingExecutionLocation = true
@@ -4167,6 +4516,73 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     .hard(AgentSessionLinkSendFailure.targetNotIdle.message),
                     "The worktree guard must precede every live-state classification"
                 )
+            }
+        }
+
+        func testLiveSelfCompactStillBlocksSwitchWhateverAnEarlierSettlementSays() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel
+                let session = fixture.sourceSession
+                let settledAt = Date(timeIntervalSinceNow: -100)
+                session.transcript = AgentTranscriptIO.buildTranscript(from: [
+                    .init(timestamp: settledAt.addingTimeInterval(1), kind: .user, text: "next", sequenceIndex: 0),
+                    .init(timestamp: settledAt.addingTimeInterval(2), kind: .assistant, text: "done", sequenceIndex: 1)
+                ], terminalState: .completed)
+                let provider = session.selectedAgent.displayName
+                for phase in AgentSelfCompactAttempt.Phase.allCases {
+                    session.selfCompactState = .init(
+                        active: .init(idempotencyKey: "live", note: "Keep going.", phase: phase),
+                        latest: .malformedRecovery(at: settledAt)
+                    )
+                    let admission = vm.providerSwitchTransitionAdmission(session)
+                    XCTAssertEqual(admission, .forceable(.compaction), phase.rawValue)
+                    XCTAssertFalse(admission.isAdmissible(forcing: false), phase.rawValue)
+                    XCTAssertEqual(admission.message(provider: provider), "\(provider) is still finishing a compaction.", phase.rawValue)
+                    XCTAssertEqual(session.selfCompactState.active?.note, "Keep going.", phase.rawValue)
+                }
+            }
+        }
+
+        func testForceSwitchDuringLiveSelfCompactRespectsAnUnresolvedEarlierSettlement() async throws {
+            for unresolved in [true, false] {
+                try await withFixture { fixture in
+                    let vm = fixture.viewModel
+                    let session = fixture.sourceSession
+                    let provider = session.selectedAgent
+                    session.appendItem(.user("next", sequenceIndex: session.nextSequenceIndex))
+                    session.appendItem(.assistant("done", sequenceIndex: session.nextSequenceIndex))
+                    session.runState = .completed
+                    session.transcript = AgentTranscriptIO.buildTranscript(from: session.items, terminalState: .completed)
+                    let compact = AgentSelfCompactState(
+                        active: .init(idempotencyKey: "live", note: "Keep going."),
+                        latest: .malformedRecovery(at: unresolved ? Date() : .distantPast)
+                    )
+                    session.selfCompactState = compact
+                    var retirements = 0
+                    vm.test_providerSwitchRetirement = { _ in retirements += 1 }
+                    vm.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("forced-compact.json") }
+                    await vm.openProviderSwitchPreview(agent: .openCode, model: "unknown-window", tabID: session.tabID)
+                    let preview = try XCTUnwrap(vm.providerSwitchPreview)
+                    XCTAssertEqual(
+                        vm.providerSwitchPreviewAdmission(preview),
+                        unresolved ? .hard(AgentSessionLinkSendBlocker.pendingSelfCompact.rawValue) : .forceable(.compaction)
+                    )
+                    let unforced = await vm.applyProviderSwitch(preview.id)
+                    XCTAssertFalse(unforced)
+                    XCTAssertEqual(session.selfCompactState, compact, "An unconfirmed switch must not touch the live compaction")
+
+                    let forced = await vm.applyProviderSwitch(preview.id, force: true)
+                    XCTAssertEqual(forced, !unresolved)
+                    XCTAssertEqual(session.selectedAgent, unresolved ? provider : .openCode)
+                    XCTAssertEqual(retirements, unresolved ? 0 : 1)
+                    if unresolved {
+                        XCTAssertEqual(session.selfCompactState, compact, "A refused force must not touch the live compaction")
+                    } else {
+                        XCTAssertNil(session.selfCompactState.active)
+                        XCTAssertEqual(session.selfCompactState.latest?.outcome, .cancelled)
+                        XCTAssertEqual(session.selfCompactState.latest?.recoveryNote, "Keep going.")
+                    }
+                }
             }
         }
 
@@ -4465,7 +4881,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook { id in
                         guard id == sessionID else { return }
                         await reads.record(id)
-                        await entered.finish(())
+                        entered.finish(())
                         await release.value()
                     }
                     var pending: Task<AgentModeViewModel.UserTurnSubmissionResult, Never>?
@@ -4542,7 +4958,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 addTeardownBlock { await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook(nil) }
                 await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook { id in
                     guard id == sessionID else { return }
-                    await entered.finish(())
+                    entered.finish(())
                     await release.value()
                 }
                 var pending: Task<AgentModeViewModel.UserTurnSubmissionResult, Never>?
@@ -4925,10 +5341,10 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 session.pendingFileAttachments = [.init(source: .localFile(path: fixture.rootURL.appendingPathComponent("image.png").path), title: "destination image")]
                 await vm.openProviderSwitchPreview(agent: .openCode, model: "unknown-window", tabID: session.tabID)
                 let preview = try XCTUnwrap(vm.providerSwitchPreview)
-                let expected = AgentSessionProviderInputRuntime.renderProviderMessage(text: draft.trimmingCharacters(in: .whitespacesAndNewlines), attachments: preview.composition.images, agent: .openCode)
+                let expected = AgentUserTurnPreparationPolicy.renderProviderMessage(text: draft.trimmingCharacters(in: .whitespacesAndNewlines), attachments: preview.composition.images, agent: .openCode)
                 let actual = await vm.augmentUserMessageForProviderSend(draft.trimmingCharacters(in: .whitespacesAndNewlines), attachments: preview.composition.images, agent: .openCode, session: session, ignoresPendingHandoff: true)
                 XCTAssertEqual(actual, expected, "Explicit destination must win over the still-selected source")
-                XCTAssertNotEqual(actual, AgentSessionProviderInputRuntime.renderProviderMessage(text: draft.trimmingCharacters(in: .whitespacesAndNewlines), attachments: preview.composition.images, agent: session.selectedAgent))
+                XCTAssertNotEqual(actual, AgentUserTurnPreparationPolicy.renderProviderMessage(text: draft.trimmingCharacters(in: .whitespacesAndNewlines), attachments: preview.composition.images, agent: session.selectedAgent))
                 XCTAssertEqual(try XCTUnwrap(preview.budget).inputTokens, max(2048, AgentProviderHandover.estimate("\n\n" + expected)), accuracy: 0.000001)
                 XCTAssertEqual(session.draftText, draft)
                 XCTAssertNil(session.pendingHandoff.payload)
@@ -5192,97 +5608,770 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
-        func testSwitchExactOwnerProbeUsesFreshPreparedOwnerWitness() async throws {
-            try await withFixture { fixture in
+        func testSavedHostCaptureRevalidatesTheCanonicalCarrierWithoutReplacingItsWriter() async throws {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("CanonicalCarrier-\(UUID())")
+            let runtime = MCPDomainRuntime(configuration: .init(
+                mode: .app, profileIdentifier: "carrier-\(UUID())", storageDirectory: directory,
+                workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
+                eventDirectory: directory.appendingPathComponent("events"), temporaryDirectory: directory.appendingPathComponent("tmp"),
+                externalReloadInterval: nil
+            ))
+            try await runtime.start()
+            addTeardownBlock {
+                _ = await runtime.shutdown()
+                try? FileManager.default.removeItem(at: directory)
+            }
+            try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
                 let manager = WindowStatesManager.shared
-                let workspaces = fixture.window.workspaceManager
-                let index = try XCTUnwrap(workspaces.workspaces.firstIndex { $0.id == fixture.workspace.id })
                 let savedID = UUID()
-                let tab = ComposeTabState(id: UUID(), name: "Private owner", activeAgentSessionID: savedID)
+                let tab = ComposeTabState(id: UUID(), name: "Saved carrier", activeAgentSessionID: savedID)
+                var workspace = WorkspaceModel(name: "Saved carrier", repoPaths: [], customStoragePath: directory.appendingPathComponent("sessions"))
+                workspace.composeTabs = [ComposeTabState()]
+                workspace.stashedTabs = [StashedTab(tab: tab)]
+                let url = try CanonicalSavedWorkspaceFixture.documentURL(for: workspace)
+                let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 101)
+                let created = try await authority.create(workspace, fileURL: url)
+                XCTAssertEqual(created.disposition, .applied)
                 _ = try await AgentSessionDataService.shared.saveAgentSession(
-                    AgentSession(id: savedID, workspaceID: fixture.workspace.id, composeTabID: tab.id, name: "Private owner", items: []),
-                    for: workspaces.workspaces[index]
+                    .init(id: savedID, workspaceID: workspace.id, composeTabID: tab.id, name: "Saved carrier", items: []), for: workspace
                 )
-                workspaces.workspaces[index].stashedTabs.append(StashedTab(tab: tab))
-                workspaces.activeWorkspace = workspaces.workspaces[index]
-                let originalFactory = manager.test_preparedOversightOwnerFactory
-                let originalRegistry = AgentSessionCarrierResolver.preparedSessionRuntimes
-                var factoryCalls = 0
-                var providerCalls = 0
-                manager.test_preparedOversightOwnerFactory = { workspace, source in
-                    factoryCalls += 1
-                    return WindowState.makePreparedSessionOwner(workspace: workspace, borrowing: source, agentModeViewModelFactory: { windowID, prompt, workspaceManager, server in
-                        let vm = AgentModeViewModel(
-                            testWindowID: windowID,
-                            codexControllerFactory: { _, _, _, _, _, _ in
-                                providerCalls += 1
-                                preconditionFailure("Private-owner fixture must never construct a provider")
-                            },
-                            claudeControllerFactory: { _, _, _, _ in
-                                providerCalls += 1
-                                preconditionFailure("Private-owner fixture must never construct a provider")
-                            },
-                            testMCPServer: server,
-                            testWorkspaceFileContextStore: prompt.workspaceFileContextStore
-                        )
-                        vm.promptManager = prompt
-                        vm.workspaceManager = workspaceManager
-                        return vm
-                    })
+                manager.sessionLinkHost.beginPreparedOversightPreparation(savedID)
+                defer { manager.sessionLinkHost.endPreparedOversightPreparation(savedID) }
+                let writer = try await manager.sessionLinkHost.prepareSavedOversightTarget(savedID, isStillAuthorized: { true }).get()
+                let host = try XCTUnwrap(writer.scope.executableHost)
+                addTeardownBlock { @MainActor in
+                    let drain = host.beginRetirement()
+                    drain.startIfNeeded()
+                    _ = await drain.wait(until: .now.advanced(by: .seconds(5)))
                 }
-                AgentSessionCarrierResolver.preparedSessionRuntimes = manager
-                manager.beginPreparedOversightPreparation(savedID)
-                @MainActor func cleanupPreparedOwner() async {
-                    if let owner = manager.preparedOversightWindows.removeValue(forKey: savedID) {
-                        owner.beginClose()
-                        let retired = await owner.tearDownPreparedSessionOwner()
-                        XCTAssertTrue(retired)
-                    }
-                    manager.preparedOversightRunObservations.removeValue(forKey: savedID)?.invalidate()
-                    manager.preparedOversightCarrierSubscriptions.removeValue(forKey: savedID)
-                    manager.preparedOversightOwnerLocations.removeValue(forKey: savedID)
-                    manager.preparedOversightLocations.removeValue(forKey: savedID)
-                    manager.test_preparedOversightOwnerFactory = originalFactory
-                    AgentSessionCarrierResolver.preparedSessionRuntimes = originalRegistry
-                    manager.endPreparedOversightPreparation(savedID)
+                let command = try writer.admitCommand().get()
+                let capture = try await host.captureStartupResources(for: command)
+                let valid = await capture.validate()
+                XCTAssertTrue(valid)
+                let intruder = AgentTabSession(tabID: tab.id)
+                intruder.testInstallPersistentSessionBinding(sessionID: savedID)
+                XCTAssertThrowsError(try host.scope.admit(session: intruder, expectedWorkspaceID: workspace.id))
+                var withdrawn = workspace
+                withdrawn.stashedTabs = []
+                let removal = try await authority.replaceWorking(withdrawn, fileURL: url, expectedWorkspaceRevision: nil)
+                XCTAssertEqual(removal.disposition, .applied)
+                let stale = await capture.validate()
+                XCTAssertFalse(stale)
+                let restored = try await authority.replaceWorking(workspace, fileURL: url, expectedWorkspaceRevision: nil)
+                XCTAssertEqual(restored.disposition, .applied)
+                let superseded = await capture.validate()
+                XCTAssertFalse(superseded, "A stale capture cannot become current again through matching bytes")
+                let current = try await host.captureStartupResources(for: command)
+                let currentIsValid = await current.validate()
+                XCTAssertTrue(currentIsValid)
+                XCTAssertNil(writer.session.activeRunOwnership)
+                XCTAssertTrue(host.scope.sessions[tab.id] === writer.session)
+                let drain = host.beginRetirement()
+                drain.startIfNeeded()
+                let outcome = await drain.wait(until: .now.advanced(by: .seconds(5)))
+                XCTAssertEqual(outcome, .released)
+            }
+        }
+
+        private struct CanonicalWindowHostFixture {
+            let directory: URL
+            let runtime: MCPDomainRuntime
+            let window: WindowState
+            let workspace: WorkspaceModel
+            let secondaryWorkspace: WorkspaceModel
+            let host: AgentSessionRuntimeHost
+            let sourceTabID: UUID
+            let sourceSession: AgentTabSession
+            let provider: AgentSessionLinkCapturingACPProvider
+            let responseGate: AgentSessionLinkACPResponseGate
+        }
+
+        private func activateCanonicalHandoffWorkspace(_ workspace: WorkspaceModel, in window: WindowState) async throws {
+            let manager = window.workspaceManager
+            try await AsyncTestWait.waitUntil("project the canonical handoff workspace") {
+                manager.workspace(withID: workspace.id) != nil
+            }
+            let result = await manager.requestWorkspaceSwitch(to: workspace, reason: "canonicalHandoffWitness", silent: true)
+            XCTAssertTrue(result.didSwitch, "Production workspace switch must complete")
+            let adopted = await window.agentModeViewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+            XCTAssertTrue(adopted, "Canonical window must adopt the independent runtime host")
+            XCTAssertEqual(window.agentModeViewModel.runtimeHost.route.identity.kind, .independent)
+            XCTAssertEqual(window.agentModeViewModel.runtimeHost.workspaceActivation?.key.owner.workspaceID, workspace.id)
+        }
+
+        private func routeCanonicalScriptedACPProvider(_ session: AgentTabSession) async throws {
+            let runID = try XCTUnwrap(session.runID)
+            let controller = try XCTUnwrap(session.acpController)
+            let controllerHost = await controller.hostForRoutingHandoff(expectedRunID: runID)
+            let appHost = try XCTUnwrap(controllerHost as? ACPAgentSessionAppHost)
+            var captured: MCPRunRoutingCleanupReceipt?
+            try await AsyncTestWait.waitUntil("canonical ACP controller routing receipt") {
+                captured = appHost.test_originatingRoutingCleanupReceipt()
+                return captured != nil
+            }
+            let receipt = try XCTUnwrap(captured)
+            let generation = try XCTUnwrap(receipt.routingWaitGeneration)
+            await MCPRoutingWaiter.notifyRouted(runID: runID, generation: generation)
+        }
+
+        private func makeCanonicalWindowHostFixture(
+            assistantReply: String = "Canonical host summary reply."
+        ) async throws -> CanonicalWindowHostFixture {
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("CanonicalHandoffHost-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let runtime = MCPDomainRuntime(configuration: .init(
+                mode: .app, profileIdentifier: "canonical-handoff-\(UUID().uuidString)", storageDirectory: directory,
+                workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
+                eventDirectory: directory.appendingPathComponent("events"),
+                temporaryDirectory: directory.appendingPathComponent("tmp"),
+                externalReloadInterval: nil
+            ))
+            try await runtime.start()
+            addTeardownBlock {
+                _ = await runtime.shutdown()
+                try? FileManager.default.removeItem(at: directory)
+            }
+            let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+            GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+            addTeardownBlock { @MainActor in
+                GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
+            }
+            let transport = MCPService(
+                controller: ServerController(), hostBootstrapOperation: {},
+                controllerStartOperation: {}, controllerFullShutdownOperation: {}
+            )
+            addTeardownBlock { await transport.fullShutdown() }
+            let gate = try AgentSessionLinkACPResponseGate(directory: directory)
+            addTeardownBlock { gate.release() }
+            let script = try AgentSessionLinkACPServerScript.write(to: directory)
+            let provider = AgentSessionLinkCapturingACPProvider(
+                providerID: .openCode,
+                commandPath: script.path,
+                environment: [
+                    "ACP_HOLD_METHOD": "session/prompt",
+                    "ACP_RESPONSE_GATE": gate.path,
+                    "ACP_ASSISTANT_TEXT_ON_PROMPT": assistantReply
+                ]
+            )
+            provider.usesDefaultNormalizer = true
+            let providerResources = AgentRunProviderComposition(
+                headless: { _, _ in preconditionFailure("Canonical handoff fixture only launches ACP") },
+                acp: { _, _ in provider },
+                controller: { try ACPAgentSessionController(provider: $0, runRequest: $1, allowsProviderProcessLaunchForTesting: true) }
+            )
+            let sourceTabID = UUID()
+            let sourceSessionID = UUID()
+            let sourceTab = ComposeTabState(id: sourceTabID, name: "Canonical Source", activeAgentSessionID: sourceSessionID)
+            var workspace = WorkspaceModel(
+                name: "Canonical Handoff A",
+                repoPaths: [],
+                customStoragePath: directory.appendingPathComponent("sessions-a", isDirectory: true)
+            )
+            workspace.composeTabs = [sourceTab]
+            workspace.activeComposeTabID = sourceTabID
+            var secondaryWorkspace = WorkspaceModel(
+                name: "Canonical Handoff B",
+                repoPaths: [],
+                customStoragePath: directory.appendingPathComponent("sessions-b", isDirectory: true)
+            )
+            let secondaryTab = ComposeTabState(name: "Secondary")
+            secondaryWorkspace.composeTabs = [secondaryTab]
+            secondaryWorkspace.activeComposeTabID = secondaryTab.id
+            let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
+            for candidate in [workspace, secondaryWorkspace] {
+                let created = try await authority.create(
+                    candidate,
+                    fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: candidate)
+                )
+                XCTAssertEqual(created.disposition, .applied)
+            }
+            _ = try await AgentSessionDataService.shared.saveAgentSession(
+                .init(
+                    id: sourceSessionID,
+                    workspaceID: workspace.id,
+                    composeTabID: sourceTabID,
+                    name: "Canonical Source",
+                    items: [
+                        AgentChatItemPersist(from: .user("Source user prompt", sequenceIndex: 0)),
+                        AgentChatItemPersist(from: .assistant("Source assistant reply", sequenceIndex: 1))
+                    ],
+                    agentKind: AgentProviderKind.openCode.rawValue
+                ),
+                for: workspace
+            )
+            let window = WindowState(
+                domainRuntime: runtime,
+                visibleAgentProviderResources: providerResources,
+                mcpTransport: transport
+            )
+            window.apiSettingsViewModel.isOpenCodeConnected = true
+            WindowStatesManager.shared.registerWindowState(window)
+            addTeardownBlock { @MainActor in
+                let activeHost = window.agentModeViewModel.runtimeHost
+                if WindowStatesManager.shared.allWindows.contains(where: { $0 === window }) {
+                    WindowStatesManager.shared.unregisterWindowState(window)
+                    await window.tearDown()
                 }
-                do {
-                    let result = await manager.prepareSavedOversightTarget(savedID, isStillAuthorized: { true })
-                    guard case let .success(owner) = result else {
-                        XCTFail("Private-owner preparation must succeed: \(result)")
-                        throw CancellationError()
-                    }
-                    XCTAssertTrue(owner.isPreparedSessionOwner)
-                    XCTAssertFalse(owner === fixture.window)
-                    XCTAssertEqual(factoryCalls, 1)
-                    XCTAssertTrue(manager.preparedOversightWindows[savedID] === owner)
-                    let session = try XCTUnwrap(owner.agentModeViewModel.sessions[tab.id])
-                    let probe = try XCTUnwrap(owner.agentModeViewModel.providerSwitchExactOwnerProbe)
-                    XCTAssertTrue(probe(session))
-                    let replacement = AgentTabSession(tabID: tab.id)
-                    replacement.testInstallPersistentSessionBinding(sessionID: savedID)
-                    XCTAssertEqual(replacement.activeAgentSessionID, session.activeAgentSessionID)
-                    XCTAssertFalse(probe(replacement))
-                    let stash = workspaces.workspaces[index].stashedTabs
-                    workspaces.workspaces[index].stashedTabs.removeAll { $0.tab.id == tab.id }
-                    workspaces.activeWorkspace = workspaces.workspaces[index]
-                    XCTAssertFalse(probe(session), "The same closure must observe withdrawal of its saved carrier witness")
-                    XCTAssertFalse(probe(replacement))
-                    workspaces.workspaces[index].stashedTabs = stash
-                    workspaces.activeWorkspace = workspaces.workspaces[index]
-                    XCTAssertTrue(probe(session), "A fresh restored witness must be observed without replacing the closure")
-                    XCTAssertEqual(providerCalls, 0)
-                    let released = await manager.releasePreparedOversightOwnerForVisit(sessionID: savedID, preparingReplacement: true)
-                    XCTAssertTrue(released)
-                    XCTAssertNil(manager.preparedOversightWindows[savedID])
-                    XCTAssertNil(manager.preparedOversightCarrierSubscriptions[savedID])
-                    XCTAssertNil(manager.preparedOversightOwnerLocations[savedID])
-                    await cleanupPreparedOwner()
-                } catch {
-                    await cleanupPreparedOwner()
-                    throw error
+                if activeHost.workspaceActivation != nil, !activeHost.scope.hasReleasedWriterClaims {
+                    _ = await AgentSessionHostDrainRuntime.shutdown([activeHost.beginFinalShutdown()])
                 }
             }
+            try await activateCanonicalHandoffWorkspace(workspace, in: window)
+            let host = window.agentModeViewModel.runtimeHost
+            addTeardownBlock { @MainActor in
+                if !host.scope.hasReleasedWriterClaims {
+                    _ = await AgentSessionHostDrainRuntime.shutdown([host.beginFinalShutdown()])
+                }
+            }
+            let vm = window.agentModeViewModel
+            try await AsyncTestWait.waitUntil("select the saved canonical tab") { vm.currentTabID == sourceTabID }
+            let sourceSession = await vm.ensureSessionReady(tabID: sourceTabID)
+            XCTAssertEqual(sourceSession.activeAgentSessionID, sourceSessionID)
+            XCTAssertTrue(sourceSession.hasLoadedPersistedState)
+            XCTAssertEqual(sourceSession.items.count, 2)
+            sourceSession.selectedAgent = .openCode
+            sourceSession.oversight.autoWakeOnUpdates = false
+            vm.setAgentModeActive(true)
+            try await AsyncTestWait.waitUntil("canonical source session publishes submit target") {
+                vm.makeComposerSubmitTarget(tabID: sourceTabID, session: sourceSession) != nil
+            }
+            return .init(
+                directory: directory,
+                runtime: runtime,
+                window: window,
+                workspace: workspace,
+                secondaryWorkspace: secondaryWorkspace,
+                host: host,
+                sourceTabID: sourceTabID,
+                sourceSession: sourceSession,
+                provider: provider,
+                responseGate: gate
+            )
+        }
+
+        func testCanonicalHostProviderSwitchExactOwnerProbeAndApplyDiscard() async throws {
+            let fixture = try await makeCanonicalWindowHostFixture()
+            let vm = fixture.window.agentModeViewModel
+            let session = fixture.sourceSession
+            XCTAssertEqual(fixture.host.route.identity.kind, .independent)
+            XCTAssertTrue(fixture.host.workspaceActivation?.owns(scope: fixture.host.scope, route: fixture.host.route) == true)
+
+            // Exercises the canonical WindowStateComposition exact-owner probe (not the #if DEBUG legacy branch).
+            let probe = try XCTUnwrap(vm.providerSwitchExactOwnerProbe)
+            XCTAssertTrue(probe(session))
+            let replacement = AgentTabSession(tabID: fixture.sourceTabID)
+            try replacement.testInstallPersistentSessionBinding(sessionID: XCTUnwrap(session.activeAgentSessionID))
+            XCTAssertFalse(probe(replacement), "Canonical exact-owner probe must reject a same-ID replacement session")
+            XCTAssertFalse(probe(AgentTabSession(tabID: UUID())))
+
+            await vm.openProviderSwitchPreview(agent: .openCode, model: "destination-model", tabID: session.tabID)
+            let preview = try XCTUnwrap(vm.providerSwitchPreview)
+            XCTAssertFalse(preview.building)
+            XCTAssertNil(preview.failure, "Preview failure: \(preview.failure ?? "nil")")
+            XCTAssertNotNil(preview.chosen, "Preview selected: \(String(describing: preview.selected)), choices: \(preview.choices.map { "\($0.mode):unavailable=\($0.unavailable ?? "nil"):hidden=\($0.hidden)" })")
+            XCTAssertTrue(vm.providerSwitchPreviewAdmission(preview).isAdmissible(forcing: false), "Preview admission: \(vm.providerSwitchPreviewAdmission(preview))")
+            XCTAssertNotNil(vm.makeComposerSubmitTarget(tabID: session.tabID, session: session), "Submit target nil")
+            let applied = await vm.applyProviderSwitch(preview.id)
+            XCTAssertTrue(applied, "Canonical host must apply provider switch through its independent writer")
+            XCTAssertEqual(session.selectedModelRaw, "destination-model")
+            XCTAssertNotNil(session.pendingHandoff.payload)
+
+            let discarded = await vm.discardProviderSwitchHandover(tabID: session.tabID)
+            XCTAssertTrue(discarded, "Canonical host must discard pending provider switch through its independent writer")
+            XCTAssertNil(session.pendingHandoff.payload)
+        }
+
+        func testCanonicalHostHandoffPersistsBeforeInheritanceAndRetriesFailedFirstSave() async throws {
+            enum ExpectedCanonicalSaveFailure: Error { case failed }
+
+            let fixture = try await makeCanonicalWindowHostFixture()
+            let vm = fixture.window.agentModeViewModel
+            let cutoffItemID = try XCTUnwrap(fixture.sourceSession.items.last?.id)
+            let parentEndpoint = try XCTUnwrap(
+                fixture.host.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: fixture.sourceTabID)
+            )
+            var events: [String] = []
+            let originalSaver = fixture.host.scope.persistence.saver
+            defer { fixture.host.scope.persistence.saver = originalSaver }
+
+            // 1. Failed first save on the canonical independent host retains blocked destination until explicit retry.
+            fixture.host.scope.persistence.saver = { _, _, _ in
+                throw ExpectedCanonicalSaveFailure.failed
+            }
+            var inheritanceCalled = false
+            vm.test_setAgentSessionLinkInheritanceHandler { _, _ in
+                inheritanceCalled = true
+                return .empty
+            }
+            var partialFailure: SessionAdminPartialForkError?
+            do {
+                _ = try await vm.prepareHandoffToNewTab(
+                    upToItemID: cutoffItemID,
+                    destinationAgent: fixture.sourceSession.selectedAgent,
+                    destinationModelRaw: fixture.sourceSession.selectedModelRaw,
+                    destinationReasoningEffortRaw: fixture.sourceSession.selectedReasoningEffortRaw
+                )
+                XCTFail("Failed first save must not complete canonical Handoff")
+            } catch let failure as SessionAdminPartialForkError {
+                partialFailure = failure
+            }
+            let failure = try XCTUnwrap(partialFailure)
+            XCTAssertEqual(failure.code, "persist_failed")
+            XCTAssertFalse(inheritanceCalled)
+            let failedDestination = try XCTUnwrap(fixture.host.scope.sessions.values.first {
+                $0.activeAgentSessionID == failure.sessionID
+            })
+            let retry = try XCTUnwrap(vm.captureSessionCreationRetry(for: failedDestination))
+            fixture.host.scope.persistence.saver = originalSaver
+            let retried = await vm.retrySessionInitialSave(retry)
+            XCTAssertTrue(retried, "Explicit retry on canonical host must complete first durable save")
+            XCTAssertEqual(
+                failedDestination.qualifiedRestorationReadiness,
+                .authoritative(retry.bindingToken, .freshBindingDurablyCreated)
+            )
+
+            // 2. Normal canonical Handoff persists before inheritance and activates the new child tab.
+            fixture.host.scope.persistence.saver = { payload, workspace, count in
+                if payload.id != fixture.sourceSession.activeAgentSessionID {
+                    XCTAssertEqual(fixture.window.promptManager.activeComposeTabID, fixture.sourceTabID)
+                    events.append("save")
+                }
+                return try await originalSaver(payload, workspace, count)
+            }
+            vm.test_setAgentSessionLinkInheritanceHandler { parent, child in
+                XCTAssertEqual(parent, parentEndpoint)
+                XCTAssertNotEqual(child, parent)
+                XCTAssertEqual(fixture.window.promptManager.activeComposeTabID, fixture.sourceTabID)
+                events.append("inherit")
+                return .empty
+            }
+            let destinationTabID = try await vm.prepareHandoffToNewTab(
+                upToItemID: cutoffItemID,
+                destinationAgent: fixture.sourceSession.selectedAgent,
+                destinationModelRaw: fixture.sourceSession.selectedModelRaw,
+                destinationReasoningEffortRaw: fixture.sourceSession.selectedReasoningEffortRaw
+            )
+            XCTAssertEqual(events, ["save", "inherit"])
+            XCTAssertEqual(fixture.window.promptManager.activeComposeTabID, destinationTabID)
+            XCTAssertNotNil(fixture.host.scope.sessions[destinationTabID])
+            XCTAssertEqual(fixture.host.route.identity.kind, .independent)
+        }
+
+        func testCanonicalHostSummaryGenerationWithoutDebugShortcutSettlesAcrossPresenterSwitch() async throws {
+            let reply = "Canonical runtime summary completed without presenter."
+            let fixture = try await makeCanonicalWindowHostFixture(assistantReply: reply)
+            let vm = fixture.window.agentModeViewModel
+            let session = fixture.sourceSession
+
+            // Explicitly prove zero DEBUG summary shortcuts are installed.
+            XCTAssertNil(vm.test_providerSwitchGeneration)
+            XCTAssertNil(vm.test_providerSwitchGenerationStart)
+
+            await vm.openProviderSwitchPreview(agent: .codexExec, model: "destination-model", tabID: session.tabID)
+            let preview = try XCTUnwrap(vm.providerSwitchPreview)
+            XCTAssertFalse(preview.building)
+            XCTAssertNil(preview.failure, "Summary preview failure: \(preview.failure ?? "nil")")
+            XCTAssertNotNil(preview.wordLimit, "Summary preview wordLimit nil; choices: \(preview.choices.map { "\($0.mode):unavailable=\($0.unavailable ?? "nil")" })")
+            XCTAssertNil(vm.providerSwitchPreviewBlocker(preview), "Summary preview blocker: \(vm.providerSwitchPreviewBlocker(preview) ?? "nil")")
+            let previewID = preview.id
+            let generationTask = Task { @MainActor in
+                await vm.generateProviderSwitchHandover(previewID)
+            }
+            try await AsyncTestWait.waitUntil("canonical summary launches scripted ACP provider") {
+                session.agentTask != nil && session.acpController != nil && session.runID != nil
+            }
+            let producer = try XCTUnwrap(session.agentTask)
+            try await routeCanonicalScriptedACPProvider(session)
+            try await fixture.responseGate.waitUntilEntered()
+            await generationTask.value
+
+            // Switch the window to workspace B while generation is held in flight: zero presenter on A.
+            try await activateCanonicalHandoffWorkspace(fixture.secondaryWorkspace, in: fixture.window)
+            XCTAssertFalse(vm.runtimeHost === fixture.host)
+            XCTAssertFalse(fixture.host.scope.presentation.hasPresenter(for: session))
+            XCTAssertNil(vm.providerSwitchPreview, "Replacing the presenter must clear the outgoing preview")
+
+            // Release the scripted ACP turn and wait for canonical runtime settlement with no presenter.
+            fixture.responseGate.release()
+            await producer.value
+            let summaryReceipt = fixture.host.scope.handoff.providerSwitchSummary(for: session)
+            guard case let .generated(settledText, _)? = summaryReceipt?.outcome else {
+                let terminal = session.lastTerminalCommitRevision?.terminalState.rawValue ?? "nil"
+                let itemsSummary = session.items.map { "\($0.kind.rawValue):\($0.text.prefix(40))" }
+                return XCTFail("Expected canonical Summary outcome on detached host. receipt=\(String(describing: summaryReceipt)) terminal=\(terminal) model=\(session.selectedModelRaw) prompted=\(fixture.provider.promptedMessages.count) items=\(itemsSummary)")
+            }
+            XCTAssertEqual(settledText, reply)
+            XCTAssertNil(vm.providerSwitchPreview, "Workspace B presenter must not receive workspace A's settled preview")
+            XCTAssertEqual(fixture.provider.promptedMessages.count, 1)
+
+            // Switch back to workspace A and reopen preview: completed summary is immediately reused.
+            try await activateCanonicalHandoffWorkspace(fixture.workspace, in: fixture.window)
+            XCTAssertTrue(vm.runtimeHost === fixture.host, "Returning to workspace A must reattach the retained canonical host")
+            await vm.openProviderSwitchPreview(agent: .codexExec, model: "destination-model", tabID: session.tabID)
+            let reopened = try XCTUnwrap(vm.providerSwitchPreview)
+            XCTAssertFalse(reopened.building)
+            XCTAssertEqual(reopened.generatedSummary?.text, reply)
+        }
+
+        /// Defect #5 (#1877): Once `detachProviderForSwitch` has torn down the source provider on a
+        /// canonical host, switching the presenter window to Workspace B must NOT abort
+        /// `commitProviderSwitch` on retained Host A, and `providerSwitchBlocksSave` must stay active
+        /// across detach until commit stages.
+        func testCanonicalHostApplyProviderSwitchCommitsAcrossPostDetachPresenterSwitchAndBlocksSaveDuringDetach() async throws {
+            try await assertCanonicalProviderSwitchAfterPresenterMoves(refuseSave: false)
+        }
+
+        func testCanonicalHostApplyProviderSwitchReportsDetachedSaveFailureOnOrigin() async throws {
+            try await assertCanonicalProviderSwitchAfterPresenterMoves(refuseSave: true)
+        }
+
+        private func assertCanonicalProviderSwitchAfterPresenterMoves(refuseSave: Bool) async throws {
+            let fixture = try await makeCanonicalWindowHostFixture()
+            let vm = fixture.window.agentModeViewModel
+            let session = fixture.sourceSession
+            let sourceModel = session.selectedModelRaw
+            let sourceHandoff = session.pendingHandoff
+
+            await vm.openProviderSwitchPreview(agent: .openCode, model: "destination-model", tabID: session.tabID)
+            let preview = try XCTUnwrap(vm.providerSwitchPreview)
+            XCTAssertFalse(preview.building)
+            XCTAssertNil(preview.failure)
+
+            var enteredRetirement = false
+            let releaseRetirement = AgentSessionLinkStopSignal<Void>()
+            @MainActor final class DetachWindow {
+                var active = false
+                var saves = 0
+            }
+            let originalSaver = fixture.host.scope.persistence.saver
+            let detach = DetachWindow()
+            fixture.host.scope.persistence.saver = { payload, workspace, count in
+                if detach.active { detach.saves += 1 }
+                return try await originalSaver(payload, workspace, count)
+            }
+            defer {
+                releaseRetirement.finish(())
+                vm.test_providerSwitchRetirement = nil
+                vm.test_providerSwitchBeforeSave = nil
+                session.isInstallingHandoffWorktreeBindings = false
+                fixture.host.scope.persistence.saver = originalSaver
+            }
+            vm.test_providerSwitchRetirement = { _ in
+                enteredRetirement = true
+                await releaseRetirement.value()
+            }
+            if refuseSave {
+                vm.test_providerSwitchBeforeSave = { $0.isInstallingHandoffWorktreeBindings = true }
+            }
+
+            let applyTask = Task { @MainActor in
+                await vm.applyProviderSwitch(preview.id)
+            }
+            defer { applyTask.cancel() }
+            try await AsyncTestWait.waitUntil("the original host begins provider retirement") { enteredRetirement }
+
+            // During detach, save must be blocked on Host A.
+            detach.active = true
+            XCTAssertTrue(fixture.host.scope.handoff.providerSwitchBlocksSave(for: session))
+            session.isDirty = true
+            fixture.host.scope.persistence.scheduleSave(for: session)
+            await fixture.host.scope.persistence.flushSave(for: session.tabID)
+            XCTAssertEqual(detach.saves, 0, "providerSwitchBlocksSave must prevent saves during detach")
+            detach.active = false
+
+            // Switch presenter window A -> B while retirement is suspended.
+            try await activateCanonicalHandoffWorkspace(fixture.secondaryWorkspace, in: fixture.window)
+            XCTAssertFalse(vm.runtimeHost === fixture.host)
+            XCTAssertEqual(fixture.window.workspaceManager.activeWorkspaceID, fixture.secondaryWorkspace.id)
+            XCTAssertNil(vm.providerSwitchPreview)
+
+            // Release retirement: post-detach commit must complete on retained Host A without
+            // requiring Workspace A to remain the presenter's active workspace.
+            releaseRetirement.finish(())
+            let applied = await applyTask.value
+            XCTAssertFalse(fixture.host.scope.handoff.providerSwitchBlocksSave(for: session))
+            if refuseSave {
+                XCTAssertFalse(applied)
+                XCTAssertEqual(session.selectedModelRaw, sourceModel)
+                XCTAssertEqual(session.pendingHandoff, sourceHandoff)
+                XCTAssertEqual(session.items.last?.kind, .error)
+                XCTAssertEqual(session.items.last?.text, "Handoff is still preparing this chat's worktree execution location.")
+            } else {
+                XCTAssertTrue(applied, "Post-detach provider switch commit must succeed across presenter A->B switch")
+                XCTAssertEqual(session.selectedModelRaw, "destination-model")
+                XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .ready)
+                XCTAssertNotNil(session.pendingHandoff.payload)
+                XCTAssertFalse(session.isDirty, "Committed provider switch must persist durably on Host A")
+            }
+            XCTAssertNil(vm.providerSwitchPreview, "Workspace B presenter must remain untouched")
+            XCTAssertNil(vm.providerSwitchBackgroundOutcome)
+        }
+
+        /// Defect #5 (#1877): On a canonical host, a clear-save failure after physical acceptance
+        /// must keep the handover cleared (never restoring `.sending`), keep the session dirty, and
+        /// flush the cleared state cleanly during subsequent save / host drain.
+        func testCanonicalHostPhysicalAcceptanceClearSaveFailureRetainsClearedStateAndFlushesOnDrain() async throws {
+            enum ExpectedClearSaveFailure: Error { case failed }
+
+            let fixture = try await makeCanonicalWindowHostFixture()
+            let vm = fixture.window.agentModeViewModel
+            let session = fixture.sourceSession
+            let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+            let links = try XCTUnwrap(fixture.host.scope.linkExecution)
+
+            await vm.openProviderSwitchPreview(agent: .openCode, model: "destination-model", tabID: session.tabID)
+            let preview = try XCTUnwrap(vm.providerSwitchPreview)
+            let applied = await vm.applyProviderSwitch(preview.id)
+            XCTAssertTrue(applied)
+            XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .ready)
+
+            // Stage `.sending` through real canonical send admission + prepareProviderSwitchHandoverForSend.
+            let outcome = await links.providerSwitchSendAdmission(session: session, input: "canonical first send")
+            guard case let .success(maybePreparation) = outcome,
+                  let preparation = maybePreparation
+            else {
+                return XCTFail("Expected canonical send admission for ready provider switch: \(outcome)")
+            }
+            let prepared = await links.prepareProviderSwitchHandoverForSend(
+                preparation, session: session, stopFence: AgentRunStartStopFence(session: session)
+            )
+            XCTAssertNotNil(prepared)
+            XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .sending)
+
+            let runID = UUID()
+            session.installRunID(runID)
+            let ownership = session.beginRunAttempt(source: "canonical-clear-save-failure-test")
+            defer { _ = session.endRunAttempt(ifCurrent: ownership, source: "canonical-clear-save-failure-test") }
+            let dispatchID = AgentSessionLinkPromptDispatchID.acpPromptTurn(runAttemptID: ownership.attemptID)
+            let context = AgentSessionLinkDispatchContext(dispatchID: dispatchID, isPeriodic: false)
+            XCTAssertTrue(links.providerSwitchAcquirePhysicalDispatch(session: session, dispatchID: dispatchID))
+
+            // A thrown saver exercises the uncertain-write boundary of the clear-save.
+            let originalSaver = fixture.host.scope.persistence.saver
+            @MainActor final class SaveAttempts {
+                var shouldFail = true
+                var failedAttempts = 0
+            }
+            let saves = SaveAttempts()
+            fixture.host.scope.persistence.saver = { payload, workspace, count in
+                if saves.shouldFail {
+                    saves.failedAttempts += 1
+                    throw ExpectedClearSaveFailure.failed
+                }
+                return try await originalSaver(payload, workspace, count)
+            }
+            defer { fixture.host.scope.persistence.saver = originalSaver }
+
+            links.providerSwitchRecordPhysicalAcceptance(session: session, context: context)
+            try await AsyncTestWait.waitUntil("clear-save attempt settles after physical acceptance") {
+                links.pendingSendEffects.isEmpty
+            }
+
+            XCTAssertGreaterThan(saves.failedAttempts, 0)
+            XCTAssertNil(session.pendingHandoff.payload)
+            XCTAssertNil(session.pendingHandoff.providerSwitchDelivery)
+            XCTAssertTrue(session.isDirty, "Failed clear-save must leave dirty state queued for retry/drain")
+
+            // Restore saver and drain Host A to persist the cleared handover.
+            saves.shouldFail = false
+            _ = await AgentSessionHostDrainRuntime.shutdown([fixture.host.beginFinalShutdown()])
+            XCTAssertFalse(session.isDirty)
+            let loaded = try await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: fixture.workspace)
+            let persisted = try XCTUnwrap(loaded)
+            XCTAssertNil(persisted.pendingHandoffPayload)
+            XCTAssertNil(persisted.pendingHandoffProviderSwitchDelivery)
+        }
+
+        /// Matrix Row 6 (#1877): On a canonical host, provider physical acceptance while a canonical
+        /// save is held + concurrent stream mutation (prewrite revision drift) + write-then-throw
+        /// must keep acceptance monotonic, never replay, and settle cleared handover + stream delta.
+        func testCanonicalHostPhysicalAcceptanceSurvivesPrewriteRevisionDriftAndWriteThenThrow() async throws {
+            enum ExpectedWriteThenThrow: Error { case thrownAfterWrite }
+
+            let fixture = try await makeCanonicalWindowHostFixture()
+            let vm = fixture.window.agentModeViewModel
+            let session = fixture.sourceSession
+            let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+            let links = try XCTUnwrap(fixture.host.scope.linkExecution)
+
+            await vm.openProviderSwitchPreview(agent: .openCode, model: "destination-model", tabID: session.tabID)
+            let preview = try XCTUnwrap(vm.providerSwitchPreview)
+            let applied = await vm.applyProviderSwitch(preview.id)
+            XCTAssertTrue(applied)
+
+            let outcome = await links.providerSwitchSendAdmission(session: session, input: "row6 first send")
+            guard case let .success(maybePreparation) = outcome, let preparation = maybePreparation else {
+                return XCTFail("Expected canonical send admission: \(outcome)")
+            }
+            let prepared = await links.prepareProviderSwitchHandoverForSend(
+                preparation, session: session, stopFence: AgentRunStartStopFence(session: session)
+            )
+            XCTAssertNotNil(prepared)
+            XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .sending)
+
+            let runID = UUID()
+            session.installRunID(runID)
+            let ownership = session.beginRunAttempt(source: "canonical-row6-drift-write-throw")
+            defer { _ = session.endRunAttempt(ifCurrent: ownership, source: "canonical-row6-drift-write-throw") }
+            let dispatchID = AgentSessionLinkPromptDispatchID.acpPromptTurn(runAttemptID: ownership.attemptID)
+            let context = AgentSessionLinkDispatchContext(dispatchID: dispatchID, isPeriodic: false)
+            XCTAssertTrue(links.providerSwitchAcquirePhysicalDispatch(session: session, dispatchID: dispatchID))
+
+            let originalSaver = fixture.host.scope.persistence.saver
+            let clearSave = TestReleaseFence(name: "canonical clear-save")
+            var interceptedFirstClearSave = false
+            fixture.host.scope.persistence.saver = { payload, workspace, count in
+                if !interceptedFirstClearSave, payload.pendingHandoffProviderSwitchDelivery == nil {
+                    interceptedFirstClearSave = true
+                    await clearSave.enterAndWait()
+                    // Commit the bytes before reporting a failure to the caller.
+                    _ = try await originalSaver(payload, workspace, count)
+                    throw ExpectedWriteThenThrow.thrownAfterWrite
+                }
+                return try await originalSaver(payload, workspace, count)
+            }
+            defer {
+                clearSave.release()
+                fixture.host.scope.persistence.saver = originalSaver
+            }
+
+            links.providerSwitchRecordPhysicalAcceptance(session: session, context: context)
+            guard await clearSave.waitUntilEntered() else { return }
+
+            // Mutate live stream while the clear-save is held (prewrite revision drift).
+            session.appendItem(.assistant("stream delta during held clear-save", sequenceIndex: session.nextSequenceIndex))
+            clearSave.release()
+
+            try await AsyncTestWait.waitUntil("held clear-save settles after write-then-throw") {
+                links.pendingSendEffects.isEmpty
+            }
+
+            // Acceptance stays monotonic: handover never reverts to `.sending` and cannot replay.
+            XCTAssertNil(session.pendingHandoff.payload)
+            XCTAssertNil(session.pendingHandoff.providerSwitchDelivery)
+            XCTAssertFalse(AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(session))
+            guard case .success(nil) = await links.providerSwitchSendAdmission(
+                session: session, input: "ordinary follow-up"
+            ) else {
+                return XCTFail("Accepted handover must never replay on subsequent sends")
+            }
+
+            _ = await AgentSessionHostDrainRuntime.shutdown([fixture.host.beginFinalShutdown()])
+            let loaded = try await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: fixture.workspace)
+            let persisted = try XCTUnwrap(loaded)
+            XCTAssertNil(persisted.pendingHandoffPayload)
+            XCTAssertNil(persisted.pendingHandoffProviderSwitchDelivery)
+            XCTAssertTrue(
+                persisted.items.contains { $0.text.contains("stream delta during held clear-save") }
+                    || (persisted.transcript?.turns.flatMap(\.allActivities).contains { $0.text.contains("stream delta during held clear-save") } == true),
+                "Stream delta accumulated during prewrite revision drift must persist cleanly"
+            )
+        }
+
+        /// Matrix Row 7 (#1877): Relaunching a canonical host with an uncertain persisted `.sending`
+        /// handover and an explicit `notDispatched` input diagnostic must block silent replay, expose
+        /// Discard reconciliation, and preserve transcript, provider, worktree bindings, and later draft.
+        func testCanonicalHostRelaunchWithUncertainHandoverAndNotDispatchedInputPreservesStateAndBlocksReplay() async throws {
+            let fixture = try await makeCanonicalWindowHostFixture()
+            let vm = fixture.window.agentModeViewModel
+            let session = fixture.sourceSession
+            let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+
+            await vm.openProviderSwitchPreview(agent: .openCode, model: "destination-model", tabID: session.tabID)
+            let preview = try XCTUnwrap(vm.providerSwitchPreview)
+            let applied = await vm.applyProviderSwitch(preview.id)
+            XCTAssertTrue(applied)
+
+            // Persist uncertain `.sending` handover + explicit `notDispatched` input diagnostic + worktree binding.
+            let sampleBinding = AgentSessionWorktreeBinding(
+                id: "primary",
+                repositoryID: "repo-row7",
+                repoKey: "repo-row7",
+                logicalRootPath: fixture.directory.path,
+                logicalRootName: "repo",
+                worktreeID: "wt-row7",
+                worktreeRootPath: fixture.directory.path,
+                commonGitDir: fixture.directory.path,
+                isMainWorktree: true,
+                source: "test"
+            )
+            session.worktreeBindings = [sampleBinding]
+            session.pendingHandoff.providerSwitchDelivery = .sending
+            session.appendItem(.user("unsent user message", sequenceIndex: session.nextSequenceIndex))
+            session.appendItem(.system(
+                "Input could not be sent.",
+                sequenceIndex: session.nextSequenceIndex,
+                recoveryDiagnostic: AgentTranscriptRecoveryDiagnostic(
+                    reason: "agentInput",
+                    outcome: "notDispatched",
+                    text: "Stopped before provider dispatch."
+                )
+            ))
+            session.isDirty = true
+            let saved = await fixture.host.scope.persistence.flushSaveRequired(
+                for: session.tabID, workspaceID: fixture.workspace.id
+            )
+            guard case .success = saved else {
+                return XCTFail("Row 7 fixture must persist durably before retiring the host: \(saved)")
+            }
+
+            // Retire the old writer and re-open the persisted session through a fresh canonical host.
+            try await activateCanonicalHandoffWorkspace(fixture.secondaryWorkspace, in: fixture.window)
+            let drain = fixture.host.beginFinalShutdown()
+            drain.startIfNeeded()
+            let outcome = await drain.wait(until: .now.advanced(by: .seconds(5)))
+            guard outcome == .released else { return XCTFail("Original canonical host did not release: \(outcome)") }
+            XCTAssertTrue(fixture.host.scope.hasReleasedWriterClaims)
+            try await activateCanonicalHandoffWorkspace(fixture.workspace, in: fixture.window)
+            let reopenedHost = vm.runtimeHost
+            XCTAssertFalse(reopenedHost === fixture.host)
+            let links = try XCTUnwrap(reopenedHost.scope.linkExecution)
+            if !vm.isAgentModeActive { vm.setAgentModeActive(true) }
+            try await AsyncTestWait.waitUntil("select restored canonical tab") { vm.currentTabID == fixture.sourceTabID }
+            let reloaded = await vm.ensureSessionReady(
+                tabID: fixture.sourceTabID, reconnectActiveProviders: false, expectedWorkspaceID: fixture.workspace.id
+            )
+            XCTAssertFalse(reloaded === session)
+            XCTAssertTrue(reloaded.hasLoadedPersistedState)
+            XCTAssertEqual(reloaded.activeAgentSessionID, sessionID)
+            XCTAssertEqual(reloaded.pendingHandoff.providerSwitchDelivery, .sending)
+            XCTAssertTrue(AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(reloaded))
+
+            // 1. Silent replay is blocked.
+            guard case .failure(.providerSwitchUnconfirmed) = await links.providerSwitchSendAdmission(
+                session: reloaded, input: "must not silently replay"
+            ) else {
+                return XCTFail("Uncertain persisted handover must block ordinary sends until reconciled")
+            }
+            // 2. Explicit `notDispatched` diagnostic and worktree binding survived reload.
+            XCTAssertTrue(reloaded.items.contains { $0.recoveryDiagnostic?.outcome == "notDispatched" })
+            XCTAssertEqual(reloaded.worktreeBindings, [sampleBinding])
+
+            // 3. User types a new draft, then reconciles via explicit Discard handover.
+            vm.storeDraftText(for: reloaded.tabID, "preserved post-relaunch draft")
+            // Disk hydration can finish before the separate tab activation publishes its composer.
+            try await AsyncTestWait.waitUntil("publish restored canonical composer", timeout: 10) {
+                vm.providerSwitchExactOwnerProbe?(reloaded) == true
+                    && vm.makeComposerSubmitTarget(tabID: reloaded.tabID, session: reloaded) != nil
+            }
+            XCTAssertNil(vm.providerSwitchDiscardBlocker(reloaded))
+            let discard = try XCTUnwrap(vm.requestProviderSwitchBannerAction(for: reloaded, discard: true))
+            let discarded = await discard.value
+            XCTAssertTrue(discarded, vm.providerSwitchDiscardBlocker(reloaded) ?? "Discard did not settle its required save")
+
+            XCTAssertNil(reloaded.pendingHandoff.payload)
+            XCTAssertNil(reloaded.pendingHandoff.providerSwitchDelivery)
+            XCTAssertFalse(AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(reloaded))
+            XCTAssertEqual(reloaded.selectedAgent, .openCode)
+            XCTAssertEqual(reloaded.worktreeBindings, [sampleBinding])
+            XCTAssertTrue(reloaded.items.contains { $0.kind == .user && $0.text == "unsent user message" })
+            XCTAssertTrue(reloaded.items.contains { $0.recoveryDiagnostic?.outcome == "notDispatched" })
+            XCTAssertEqual(vm.draftRuntime.text(for: reloaded.tabID), "preserved post-relaunch draft")
+            let storedAfterDiscard = try await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: fixture.workspace)
+            let persisted = try XCTUnwrap(storedAfterDiscard)
+            XCTAssertNil(persisted.pendingHandoffPayload)
+            XCTAssertNil(persisted.pendingHandoffProviderSwitchDelivery)
         }
 
         func testProviderSwitchScaleThreeHundredSavedChatsThreeWindowsTenLinks() async throws {
@@ -5346,13 +6435,16 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 let workspaceIndex = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == workspaceID })
                 manager.workspaces[workspaceIndex].composeTabs.append(contentsOf: savedTabs)
                 for (id, tab) in zip(preparedIDs, preparedTabs) {
-                    let prepared = await first.viewModel.prepareSavedOversightSession(
-                        tabID: tab,
-                        sessionID: id,
-                        workspaceID: workspaceID,
-                        isStillAuthorized: { true }
-                    )
-                    XCTAssertTrue(prepared)
+                    // These seven nodes belong to the already composed legacy window; load
+                    // its ordinary bound tabs without invoking saved-target preparation.
+                    let session = first.viewModel.session(for: tab)
+                    if session.activeAgentSessionID == nil {
+                        _ = try XCTUnwrap(first.viewModel.test_installPersistentSessionBinding(sessionID: id, on: session))
+                    }
+                    let loaded = await first.viewModel.ensureSessionReady(tabID: tab, reconnectActiveProviders: false)
+                    XCTAssertTrue(loaded === session)
+                    XCTAssertEqual(loaded.activeAgentSessionID, id)
+                    XCTAssertTrue(loaded.permitsBoundOperationAndSave)
                 }
                 let preparedAt = clock.now
                 // An agreeing recovered catalog replica does not become a second payload writer.
@@ -5361,7 +6453,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 let replica = AgentSessionCarrierResolver.capture(windows: fixtures.map(\.window), sessionIDs: [sourceID], includeRuntimeOwners: true)
                 XCTAssertFalse(replica.ambiguousSessionIDs.contains(sourceID))
                 XCTAssertTrue(replica.uniqueRuntimeOwners[sourceID]?.session === first.sourceSession)
-                let host = WindowStatesManager.shared
+                let host = WindowStatesManager.shared.sessionLinkHost
                 let authority = DomainAgentSessionLinkAuthority(identity: .init(runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date()))
                 let bridge = AgentSessionLinkRuntimeBridge(authority: authority, host: host, toolAdvertisementInvalidator: { _ in })
                 bridge.attach(host: host)
@@ -5531,7 +6623,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             fixture.sourceSession.pendingHandoff = try .init(payload: switchCarrier(padding: padding), createdAt: Date(), sourceItemID: fixture.sourceSession.items.last?.id, providerSwitchDelivery: .ready)
         }
 
-        private func switchPreparation(_ fixture: Fixture) async throws -> AgentModeViewModel.ProviderSwitchSendPreparation {
+        private func switchPreparation(_ fixture: Fixture) async throws -> AgentProviderSwitchSendPreparation {
             let outcome = await fixture.viewModel.linkExecutionRuntime.providerSwitchSendAdmission(session: fixture.sourceSession, input: "ordinary input")
             guard case let .success(preparation) = outcome else { throw CancellationError() }
             return try XCTUnwrap(preparation)

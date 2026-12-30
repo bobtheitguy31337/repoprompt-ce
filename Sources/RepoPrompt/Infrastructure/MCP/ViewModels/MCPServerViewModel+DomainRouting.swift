@@ -17,8 +17,10 @@ extension MCPServerViewModel {
     }
 
     private func requiresFrozenFileAuthority(toolName: String) -> Bool {
-        MCPAppToolGroup.files.orderedToolNames.contains(toolName)
-            && toolName != MCPWindowToolName.fileActions
+        toolName == MCPWindowToolName.git || (
+            MCPAppToolGroup.files.orderedToolNames.contains(toolName)
+                && toolName != MCPWindowToolName.fileActions
+        )
     }
 
     @MainActor
@@ -48,7 +50,7 @@ extension MCPServerViewModel {
             true
         case .context, .appPresentationWindow:
             existing != target
-        case .runScoped:
+        case .runScoped, .canonicalRunScoped, .savedRunScoped:
             false
         }
     }
@@ -62,11 +64,13 @@ extension MCPServerViewModel {
         resolvedBindingKind: DomainReadBindingKind
     ) -> Bool {
         switch (requestedRunID, resolvedBindingKind) {
-        case let (.some(requestedRunID), .runScoped(actualRunID)):
+        case let (.some(requestedRunID), .runScoped(actualRunID)),
+             let (.some(requestedRunID), .canonicalRunScoped(actualRunID)),
+             let (.some(requestedRunID), .savedRunScoped(actualRunID, _)):
             requestedRunID == actualRunID
         case (.some, _):
             false
-        case (nil, .runScoped):
+        case (nil, .runScoped), (nil, .canonicalRunScoped), (nil, .savedRunScoped):
             false
         case (nil, _):
             true
@@ -170,7 +174,9 @@ extension MCPServerViewModel {
         // File authority must be complete before coordinator registration or rebinding so a
         // retryable hydration failure cannot replace the connection's last usable domain route.
         let prevalidatedFileAuthority: FrozenFileToolAuthority? = if requiresFrozenFileAuthority(toolName: toolName) {
-            try await targetServer.requiredFileToolLookupContext(route: targetServer.routeResources, from: metadata)
+            try await targetServer.requiredFileToolLookupContext(
+                route: targetServer.routeResources, from: metadata, toolName: toolName
+            )
         } else {
             nil
         }
@@ -389,7 +395,9 @@ extension MCPServerViewModel {
         )
         let targetServer = WindowStatesManager.shared.window(withID: context.windowID)?.mcpServer ?? self
         let frozenFileToolAuthority: FrozenFileToolAuthority? = if requiresFrozenFileAuthority(toolName: toolName) {
-            try await targetServer.requiredFileToolLookupContext(route: targetServer.routeResources, from: metadata)
+            try await targetServer.requiredFileToolLookupContext(
+                route: targetServer.routeResources, from: metadata, toolName: toolName
+            )
         } else {
             nil
         }

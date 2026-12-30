@@ -1,8 +1,8 @@
 import Foundation
 import RepoPromptAIContracts
+import RepoPromptCodexProvider
 
 enum CodexAgentToolPreferences {
-    typealias AppServerRequestValueStyle = CodexAppServerRequestValueStyle
     typealias ApprovalPolicy = CodexApprovalPolicy
     typealias SandboxMode = CodexSandboxMode
     typealias ApprovalReviewer = CodexApprovalReviewer
@@ -70,13 +70,40 @@ enum CodexAgentToolPreferences {
         }
     }
 
-    struct Snapshot {
-        let bashToolEnabled: Bool
-        let searchToolEnabled: Bool
-        let approvalPolicy: ApprovalPolicy
-        let sandboxMode: SandboxMode
-        let approvalReviewer: ApprovalReviewer
-        let enabledMCPServerNames: Set<String>
+    typealias Snapshot = CodexAgentPermissionSnapshot
+    typealias RequestPermissions = CodexRequestPermissions
+
+    /// Resolves Codex launch and request decisions through the canonical secure store.
+    struct SecurePermissionReader {
+        private let secureStore: AgentPermissionSecureStore
+
+        init(secureStore: AgentPermissionSecureStore = .shared) {
+            self.secureStore = secureStore
+        }
+
+        func snapshot(for entries: [MCPIntegrationHelper.CodexServerEntry]) async -> Snapshot {
+            let document = await secureStore.readOffMain { $0.codexPermissions() }
+            return Snapshot(
+                bashToolEnabled: document.bashToolEnabled ?? false,
+                searchToolEnabled: CodexAgentToolPreferences.searchToolEnabled(),
+                approvalPolicy: document.approvalPolicy(),
+                sandboxMode: document.sandboxMode(),
+                approvalReviewer: document.approvalReviewer(),
+                enabledMCPServerNames: CodexAgentToolPreferences.enabledMCPServerNames(for: entries, document: document)
+            )
+        }
+
+        func prepareRequestPermissions() async {
+            _ = await secureStore.readOffMain { $0.codexPermissions() }
+        }
+
+        func cachedRequestPermissions() -> RequestPermissions {
+            guard let document = secureStore.cachedCodexPermissions() else {
+                // Invalidation after preparation must never broaden the in-flight turn's access.
+                return (.onRequest, .readOnly, .user)
+            }
+            return (document.approvalPolicy(), document.sandboxMode(), document.approvalReviewer())
+        }
     }
 
     private static let bashToolEnabledKey = "codexAgentTools.bash.enabled"
@@ -283,12 +310,15 @@ enum CodexAgentToolPreferences {
         defaults.set(effort.rawValue, forKey: lastUsedReasoningEffortKey)
     }
 
-    static func reasoningEffortPreferenceSlug(forModelRaw rawModel: String?) -> String {
+    static func reasoningEffortPreferenceSlug(
+        forModelRaw rawModel: String?,
+        catalogRecords: () -> [CodexDynamicModelRecord] = { CodexDynamicModelStore.load() }
+    ) -> String {
         let trimmed = rawModel?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let trimmed, !trimmed.isEmpty, trimmed.caseInsensitiveCompare(AgentModel.defaultModel.rawValue) != .orderedSame else {
             return AgentModel.defaultModel.rawValue
         }
-        let serviceTierAwareBaseID = CodexServiceTierVariantCatalog.serviceTierAwareBaseID(for: trimmed)
+        let serviceTierAwareBaseID = CodexServiceTierVariantCatalog.serviceTierAwareBaseID(for: trimmed, catalogRecords: catalogRecords)
         let normalized = serviceTierAwareBaseID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return normalized.isEmpty ? AgentModel.defaultModel.rawValue : normalized
     }
@@ -358,6 +388,10 @@ enum CodexAgentToolPreferences {
         return storedMCPServerToggles(defaults: defaults)[key] ?? false
     }
 
+    static func mcpServerEnabled(normalizedName: String, document: SecureCodexPermissionDocument) -> Bool {
+        isRepoPromptServer(normalizedName) || document.mcpServerEnabled(normalizedName: normalizedName)
+    }
+
     static func setMCPServerEnabled(
         normalizedName: String,
         isEnabled: Bool,
@@ -413,6 +447,15 @@ enum CodexAgentToolPreferences {
             }
         }
         return enabled
+    }
+
+    static func enabledMCPServerNames(
+        for entries: [MCPIntegrationHelper.CodexServerEntry],
+        document: SecureCodexPermissionDocument
+    ) -> Set<String> {
+        Set(entries.lazy.filter {
+            mcpServerEnabled(normalizedName: $0.normalizedName, document: document)
+        }.map(\.normalizedName)).union([MCPIntegrationHelper.repoPromptMCPServerName])
     }
 
     private static func storedMCPServerToggles(defaults: UserDefaults) -> [String: Bool] {

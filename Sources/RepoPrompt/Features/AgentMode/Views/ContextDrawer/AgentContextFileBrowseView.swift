@@ -1,23 +1,17 @@
+import RepoPromptDesignSystem
 import RepoPromptFileSystem
+import RepoPromptWorkspaceContext
 import SwiftUI
-
-func agentContextFileBrowseTreeRootTitle(_ root: AgentContextFileBrowseRoot) -> String {
-    root.scopeLabel
-}
 
 /// Inline workspace browser for the Context Composer Selections tab.
 /// Renders the browse-mode metarow, search field, scope chips, and tree/search rows
 /// over `AgentContextFileBrowseModel`; enabled checkboxes mutate the captured chat
 /// selection immediately through the model.
 struct AgentContextFileBrowseView: View {
-    @ObservedObject var model: AgentContextFileBrowseModel
+    let model: AgentContextFileBrowseModel
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
     @FocusState private var focus: AgentContextFileBrowseFocusTarget?
-
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
 
     private var isSearchMode: Bool {
         !model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

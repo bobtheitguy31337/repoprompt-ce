@@ -163,10 +163,12 @@ conductor-portable-selftest:
 	python3 Scripts/test_source_layout_resource_guard.py
 	python3 Scripts/test_modularization_index_graph.py
 	python3 Scripts/test_conductor_job_timings.py
+	python3 Scripts/test_benchmark_swift_build.py
 	python3 Scripts/test_conductor_job_phases.py
 	python3 Scripts/test_conductor_cache_retry.py
 	python3 Scripts/test_conductor_storage_retention.py
 	python3 Scripts/test_conductor_heavy_admission.py
+	python3 Scripts/test_build_speed_flags.py
 	python3 Scripts/test_security_inventory.py
 
 .PHONY: ci-portable-selftest
@@ -183,6 +185,8 @@ ci-macos-selftest:
 
 ci-workflow-selftest:
 	python3 Scripts/test_ci_admission.py
+	python3 Scripts/test_ci_build_cache_mtimes.py
+	python3 Scripts/test_ci_cache_prune.py
 	python3 Scripts/test_ci_recovery.py
 	python3 Scripts/test_ci_job_diagnostics.py
 	python3 Scripts/test_modularization_tooling.py
@@ -263,7 +267,7 @@ dev-codex-schema-check:
 	./conductor codex-schema-check
 
 dev-test:
-	python3 Scripts/modularization_dev_test.py$(if $(MODULE), --module '$(MODULE)')$(if $(FILTER), --filter '$(FILTER)')$(if $(TEST_PRODUCT), --test-product '$(TEST_PRODUCT)')
+	python3 Scripts/modularization_dev_test.py$(if $(MODULE), --module '$(MODULE)')$(if $(FILTER), --filter '$(FILTER)')$(if $(TEST_PRODUCT), --test-product '$(TEST_PRODUCT)')$(if $(JOBS), --jobs '$(JOBS)')
 
 dev-provider-test:
 	./conductor provider-test$(if $(TEST_PRODUCT), --test-product $(TEST_PRODUCT))$(if $(FILTER), --filter $(FILTER))

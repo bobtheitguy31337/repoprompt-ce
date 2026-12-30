@@ -1,7 +1,22 @@
 import Foundation
 import Logging
+import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
+import RepoPromptWorkspaceContext
+
+@MainActor
+protocol MCPDiscoveryRegistration: AnyObject {
+    var policyID: UUID? { get }
+    var toolSupport: MCPRouteToolSupport { get }
+    func accepts(_ connection: MCPHostRouteResources.FileReadConnection) -> Bool
+    func blocksSettlement(of owner: ObjectIdentifier) -> Bool
+    func validatedLookup() async throws -> WorkspaceLookupContext
+    func execute(name: String, args: [String: Value], invocation: ToolInvocationContext) async throws -> Value
+    func didCommit(connectionID: UUID, receipt: MCPRunRoutingCleanupReceipt)
+    func detach(connectionID: UUID, close: MCPConnectionCloseContext, delivery: MCPResponseDeliverySnapshot?) -> Bool
+}
 
 /// Concrete route resources, independent of a server/presentation VM. DomainRoutingCoordinator
 /// and the domain tool registry remain the authorities; this owner retains their exact receipts.
@@ -55,14 +70,25 @@ final class MCPHostRouteResources {
 
     let identity: MCPHostRouteIdentity
     let coordinator: DomainRoutingCoordinator?
-    private let domainRuntime: MCPDomainRuntime
+    let domainRuntime: MCPDomainRuntime
     private let logger = Logger(label: "com.repoprompt.mcp.host-route")
-    let runRouteBindings: MCPRunRouteBindings
-    let toolExecutionRuntime = MCPToolExecutionRuntime()
+    nonisolated let runRouteBindings: MCPRunRouteBindings
+    var contextBuilderRuns: [UUID: any MCPDiscoveryRegistration] = [:]
+    nonisolated let toolExecutionRuntime = MCPToolExecutionRuntime()
     var readFileAutoSelectionCoordinator: MCPReadFileAutoSelectionCoordinator?
     private var ownerLifetime: MCPRunRouteBindings.OwnerLifetime?
-    private(set) var isClosing = false
-    var descriptor: DomainWindowDescriptor?
+    private(set) var isClosing = false {
+        willSet { if newValue { runRouteBindings.withdrawStartupCatalog() } }
+    }
+
+    var descriptor: DomainWindowDescriptor? {
+        willSet {
+            if newValue?.generation != descriptor?.generation || newValue?.isClosing == true {
+                runRouteBindings.withdrawStartupCatalog()
+            }
+        }
+    }
+
     struct ModelEndpoint {
         let endpoint: DomainAgentSessionLinkEndpointIdentity
         let writer: AgentSessionRuntimeStore.WriterIdentity
@@ -77,11 +103,34 @@ final class MCPHostRouteResources {
     }
 
     private var connections: [UUID: RetainedConnection] = [:]
+
+    @discardableResult
+    private func replaceConnection(_ connectionID: UUID, with retained: RetainedConnection?) -> RetainedConnection? {
+        let previous = if let retained {
+            connections.updateValue(retained, forKey: connectionID)
+        } else {
+            connections.removeValue(forKey: connectionID)
+        }
+        if let sample = runRouteBindings.startupCatalogs.withLock({ $0[connectionID] }),
+           retained?.policyID != sample.policyID
+        {
+            runRouteBindings.withdraw(sample)
+        }
+        return previous
+    }
+
     private var registrationTask: Task<DomainWindowDescriptor?, Never>?
     private var closeTask: Task<Void, Never>?
     private var catalogTransitionTail: Task<Void, Never>?
-    private(set) var catalogHandle: MCPDomainToolRegistrationHandle?
+    private(set) var catalogHandle: MCPDomainToolRegistrationHandle? {
+        willSet { runRouteBindings.withdrawStartupCatalog() }
+    }
+
     private var catalog: MCPAppToolCatalogRegistration?
+    var usesHostCapabilities: Bool {
+        catalog?.ownsHostInteractions == true
+    }
+
     private var runRouting: RunRouting?
     private(set) var providerContextSource: ProviderContextSource?
     /// Only an entered context/mapping producer retains its original physical cleanup adapter.
@@ -96,6 +145,9 @@ final class MCPHostRouteResources {
         guard !isClosing, let current = runRouteBindings.tabContextByConnectionID[connectionID] else { return false }
         return current.windowID == original.windowID && current.workspaceID == original.workspaceID
             && current.tabID == original.tabID && current.runID == original.runID
+            && current.savedCarrierSessionID == original.savedCarrierSessionID
+            && current.runAttemptIDAtBinding == original.runAttemptIDAtBinding
+            && current.modelWriterAtBinding == original.modelWriterAtBinding
             && current.readFileAutoSelectionGeneration == original.readFileAutoSelectionGeneration
             && current.routeOwnerIdentity == original.routeOwnerIdentity
             && current.fileToolAuthoritySourceIdentity == original.fileToolAuthoritySourceIdentity
@@ -108,6 +160,27 @@ final class MCPHostRouteResources {
         fileprivate let policyID: UUID?
         fileprivate let tab: MCPTabContextSnapshot
 
+        var savedCarrierSessionID: UUID? {
+            tab.savedCarrierSessionID
+        }
+
+        var runID: UUID? {
+            tab.runID
+        }
+
+        var runAttemptIDAtBinding: UUID? {
+            tab.runAttemptIDAtBinding
+        }
+
+        var connectionID: UUID {
+            registration.connectionID
+        }
+
+        var writerAtBinding: AgentSessionRuntimeStore.WriterIdentity? {
+            if case let .captured(identity) = tab.modelWriterAtBinding { return identity }
+            return nil
+        }
+
         var lookupSource: AgentWorkspaceLookupContextSource {
             .init(activeAgentSessionID: tab.activeAgentSessionID, worktreeBindingState: tab.worktreeBindingState)
         }
@@ -115,13 +188,13 @@ final class MCPHostRouteResources {
 
     /// Capture the current connection before selection or domain reads can suspend, and use its
     /// bound tab for the entire invocation. The route's active presentation is irrelevant here.
-    func fileReadConnection(metadata: MCPRequestMetadata, workspaceID: UUID) throws -> FileReadConnection {
+    func fileReadConnection(metadata: MCPRequestMetadata, workspaceID expectedWorkspaceID: UUID? = nil) throws -> FileReadConnection {
         guard !isClosing, let connectionID = metadata.connectionID,
               let retained = connections[connectionID],
               let routed = runRouteBindings.tabContextByConnectionID[connectionID],
               metadata.windowID == identity.routeID,
               routed.windowID == identity.routeID, routed.routeOwnerIdentity == ObjectIdentifier(self),
-              routed.workspaceID == workspaceID,
+              let workspaceID = routed.workspaceID, expectedWorkspaceID.map({ $0 == workspaceID }) ?? true,
               runRouteBindings.connectionIDToRunID[connectionID].map({ $0 == routed.runID }) ?? true,
               metadata.tabContextHint.map({ $0.tabID == routed.tabID && ($0.workspaceID == nil || $0.workspaceID == workspaceID) }) ?? true
         else { throw MCPFileToolAuthorityFailure.unavailable }
@@ -129,6 +202,18 @@ final class MCPHostRouteResources {
             context: .init(workspaceID: workspaceID, contextID: routed.tabID),
             registration: retained.registration, policyID: retained.policyID, tab: routed
         )
+    }
+
+    func discoveryRun(_ metadata: MCPRequestMetadata) -> (any MCPDiscoveryRegistration)? {
+        guard !contextBuilderRuns.isEmpty, let connection = try? fileReadConnection(metadata: metadata) else { return nil }
+        return discoveryRun(connection)
+    }
+
+    func discoveryRun(_ connection: FileReadConnection) -> (any MCPDiscoveryRegistration)? {
+        guard let id = connection.runID, let registration = contextBuilderRuns[id],
+              let policyID = registration.policyID, policyID == connection.policyID,
+              fileReadConnectionIsCurrent(connection), registration.accepts(connection) else { return nil }
+        return registration
     }
 
     func fileReadConnectionIsCurrent(_ connection: FileReadConnection) -> Bool {
@@ -146,10 +231,15 @@ final class MCPHostRouteResources {
         guard fileReadConnectionIsCurrent(connection), handle.context == connection.context,
               MCPServerViewModel.domainReadBindingSatisfiesRequestedRun(requestedRunID: connection.tab.runID, resolvedBindingKind: handle.bindingKind)
         else { throw MCPFileToolAuthorityFailure.superseded }
+        if let sessionID = connection.savedCarrierSessionID, let runID = connection.runID {
+            guard handle.bindingKind == .savedRunScoped(runID: runID, sessionID: sessionID) else {
+                throw MCPFileToolAuthorityFailure.superseded
+            }
+        }
         return handle
     }
 
-    func drainFileReadSelection(for connection: FileReadConnection) async throws {
+    func drainFileReadSelection(for connection: FileReadConnection, requirement: MCPReadFileAutoSelectionCoordinator.DrainRequirement = .canonicalSelection) async throws {
         let context = connection.tab
         let connectionID = connection.registration.connectionID
         let key = MCPReadFileAutoSelectionCoordinator.ContextKey(
@@ -169,7 +259,7 @@ final class MCPHostRouteResources {
         for candidate in keys + [key] {
             guard fileReadConnectionIsCurrent(connection) else { throw MCPFileToolAuthorityFailure.superseded }
             try await MCPServerViewModel.requireReadFileAutoSelectionPrerequisite {
-                await coordinator.drain(.canonicalSelection, for: candidate)
+                await coordinator.drain(requirement, for: candidate)
             }
         }
     }
@@ -255,8 +345,12 @@ final class MCPHostRouteResources {
         if presentationRevision < .max { presentationRevision += 1 }
         let revision = presentationRevision
         let binding: DomainBinding = if let workspaceID = context.workspaceID {
-            if let runID = context.runID {
-                .runScoped(runID: runID, context: DomainContextIdentity(workspaceID: workspaceID, contextID: context.tabID))
+            if let runID = context.runID, let sessionID = context.savedCarrierSessionID {
+                .savedRunScoped(runID: runID, context: .init(workspaceID: workspaceID, contextID: context.tabID), sessionID: sessionID)
+            } else if let runID = context.runID {
+                identity.kind == .independent && isLeaseManaged
+                    ? .canonicalRunScoped(runID: runID, context: .init(workspaceID: workspaceID, contextID: context.tabID))
+                    : .runScoped(runID: runID, context: .init(workspaceID: workspaceID, contextID: context.tabID))
             } else {
                 .context(DomainContextIdentity(workspaceID: workspaceID, contextID: context.tabID), explicit: context.explicitlyBound)
             }
@@ -298,7 +392,7 @@ final class MCPHostRouteResources {
                 }?.registration
             }
             guard let registration else { return }
-            connections[connectionID] = RetainedConnection(registration: registration, policyID: ownership?.policyID)
+            replaceConnection(connectionID, with: RetainedConnection(registration: registration, policyID: ownership?.policyID))
             guard !isClosing, ownership?.isConsumed != true else { return }
             let bound = await coordinator.bind(connection: registration, binding: binding, operationID: UUID())
             if bound.disposition != .applied, bound.disposition != .unchanged {
@@ -314,7 +408,7 @@ final class MCPHostRouteResources {
             await predecessor?.value
             if let ownership {
                 guard let retained = self.connections[connectionID], retained.policyID == ownership.policyID else { return }
-                self.connections.removeValue(forKey: connectionID)
+                self.replaceConnection(connectionID, with: nil)
                 await self.releaseConnection(retained.registration)
             } else {
                 await self.releaseDisconnectedConnection(connectionID)
@@ -324,26 +418,91 @@ final class MCPHostRouteResources {
 
     #if DEBUG
         /// Suspend the actual transfer after tentative publication to exercise actor reentrancy.
+        var test_beforeDeferredTransportPublication: (@MainActor (MCPRunRoutingCleanupReceipt) async -> Void)?
+        var test_beforeConsumeRoutingCleanup: (@MainActor (MCPRunRoutingCleanupReceipt) async -> Void)?
+        var test_onDeferredCleanupJoin: (@MainActor () -> Void)?
         var test_afterProcessConnectionTransfer: (@MainActor @Sendable (MCPRunRoutingCleanupReceipt) async -> Void)?
+        /// An in-process provider fixture can supply its real socket after the exact policy is armed.
+        /// The fixture may stop its own startup, but a successful hook never substitutes for route proof.
+        // Process identity is supplied only by socket fixtures whose peer PID was admitted via
+        // the real network manager. The bootstrap still verifies the original policy and route.
+        var test_existingProcessForBootstrap: (@MainActor @Sendable (MCPBootstrapLeaseSpec) async -> MCPRunRoutingProcessRegistration?)?
+        var test_afterExpectedPIDPolicyArmed: (@MainActor @Sendable (MCPBootstrapLeaseSpec, MCPRunRoutingCleanupReceipt) async -> Bool)?
     #endif
 
     /// Join original publications before transferring the existing domain receipt and context.
     /// No new connection generation or catalog lookup is manufactured for a process refresh.
     func transferProcessConnection(_ connectionID: UUID, from origin: MCPRunRoutingCleanupReceipt, to successor: MCPRunRoutingCleanupReceipt) async -> Bool {
-        // Equal route IDs can belong to distinct epoch contexts. An explicit source requires new admission.
-        guard !origin.usesExplicitProviderContext, !successor.usesExplicitProviderContext else { return false }
         await settleRoutingPublications()
+        let renewal: ProviderContext?
+        if origin.usesExplicitProviderContext || successor.usesExplicitProviderContext {
+            guard origin.usesExplicitProviderContext, successor.usesExplicitProviderContext,
+                  let resolver = successor.providerContextResolver, let context = await resolver(),
+                  await context.validateCarrier() else { return false }
+            renewal = context
+        } else {
+            renewal = nil
+        }
         guard !isClosing, origin.routeOwner === self, successor.routeOwner === self,
-              coordinator == nil || connections[connectionID]?.policyID == origin.policyID,
-              runRouteBindings.transferProcessConnection(connectionID, from: origin, to: successor)
-        else { return false }
+              coordinator == nil || connections[connectionID]?.policyID == origin.policyID else { return false }
+        if let renewal {
+            let next = renewal.snapshot
+            guard renewal.isCurrent(), let previous = runRouteBindings.tabContextByConnectionID[connectionID],
+                  previous.routeOwnerIdentity == ObjectIdentifier(self), next.windowID == identity.routeID,
+                  previous.windowID == next.windowID, previous.runID == origin.runID, next.runID == origin.runID,
+                  previous.tabID == next.tabID, previous.workspaceID == next.workspaceID,
+                  previous.activeAgentSessionID == next.activeAgentSessionID,
+                  previous.savedCarrierSessionID == next.savedCarrierSessionID,
+                  previous.worktreeBindingState.bindings == next.worktreeBindingState.bindings,
+                  case let .captured(previousWriter) = previous.modelWriterAtBinding,
+                  case let .captured(nextWriter) = next.modelWriterAtBinding, previousWriter == nextWriter
+            else { return false }
+        }
+        guard runRouteBindings.transferProcessConnection(connectionID, from: origin, to: successor) else { return false }
+        if let renewal { renewProviderAttempt(connectionID: connectionID, attemptID: renewal.snapshot.runAttemptIDAtBinding) }
         if let retained = connections[connectionID] {
-            connections[connectionID] = RetainedConnection(registration: retained.registration, policyID: successor.policyID)
+            replaceConnection(connectionID, with: RetainedConnection(registration: retained.registration, policyID: successor.policyID))
         }
         #if DEBUG
             await test_afterProcessConnectionTransfer?(successor)
         #endif
         return true
+    }
+
+    /// A provider-initiated turn uses an existing process registration, not a policy minted
+    /// by a presenter. Only its admitted writer may renew the attempt on that connection.
+    func renewAdoptedProviderAttempt(
+        runID: UUID, tabID: UUID, writer: AgentSessionRuntimeStore.WriterIdentity,
+        attemptID: UUID, receipts: [MCPRunRoutingCleanupReceipt]
+    ) -> Bool {
+        guard identity.kind == .independent, !isClosing,
+              let connectionID = runRouteBindings.connectionID(forRunID: runID),
+              let ownership = runRouteBindings.cleanupOwnership(for: connectionID),
+              receipts.contains(where: {
+                  !$0.isConsumed && $0.routeOwner === self && $0.routeID == identity.routeID
+                      && $0.runID == runID && $0.policyID == ownership.policyID
+              }),
+              let previous = runRouteBindings.tabContextByConnectionID[connectionID],
+              previous.routeOwnerIdentity == ObjectIdentifier(self), previous.windowID == identity.routeID,
+              previous.runID == runID, previous.tabID == tabID, previous.workspaceID == writer.workspaceID,
+              previous.activeAgentSessionID == writer.sessionID,
+              case let .captured(boundWriter) = previous.modelWriterAtBinding, boundWriter == writer
+        else { return false }
+        renewProviderAttempt(connectionID: connectionID, attemptID: attemptID)
+        return true
+    }
+
+    private func renewProviderAttempt(connectionID: UUID, attemptID: UUID?) {
+        guard var context = runRouteBindings.tabContextByConnectionID[connectionID],
+              context.runAttemptIDAtBinding != attemptID else { return }
+        readFileAutoSelectionCoordinator?.invalidate(
+            context: runRouteBindings.readFileAutoSelectionContextKey(connectionID: connectionID, context: context)
+        )
+        runRouteBindings.nextReadFileAutoSelectionBindingGeneration &+= 1
+        context.readFileAutoSelectionGeneration = runRouteBindings.nextReadFileAutoSelectionBindingGeneration
+        context.runAttemptIDAtBinding = attemptID
+        runRouteBindings.tabContextByConnectionID[connectionID] = context
+        runRouteBindings.readFileAutoSelectionHandoverLineageByConnectionID.removeValue(forKey: connectionID)
     }
 
     func installProviderContextSource(_ source: @escaping ProviderContextSource) {
@@ -362,18 +521,27 @@ final class MCPHostRouteResources {
         return .canonical(resolve)
     }
 
-    func installPendingPolicy(_ receipt: MCPRunRoutingCleanupReceipt, connectionID: UUID, clientName: String?, tabID: UUID?) async -> PolicyContextInstallation? {
+    func installPendingPolicy(
+        _ receipt: MCPRunRoutingCleanupReceipt, connectionID: UUID, clientName: String?, tabID: UUID?,
+        deferredBinding: ServerNetworkManager.DeferredTransport.Binding? = nil
+    ) async -> PolicyContextInstallation? {
         guard !isClosing, !receipt.isConsumed, receipt.routeOwner === self else { return nil }
         // The receipt selects the originating adapter, even on a shared physical route.
         if let resolve = receipt.providerContextResolver {
             guard let context = await resolve() else { return nil }
+            if let deferredBinding, ServerNetworkManager.DeferredTransport.Binding(context.snapshot) != deferredBinding { return nil }
             return installProviderContext(context, receipt: receipt, connectionID: connectionID, tabID: tabID)
         }
         guard providerContextSource == nil else { return nil }
         return runRouting?.install(self, receipt, connectionID, clientName, tabID)
     }
 
-    func canCommitPendingPolicy(_ receipt: MCPRunRoutingCleanupReceipt, token: MCPRunRouteBindings.PendingPolicyToken) async -> Bool {
+    func canCommitPendingPolicy(
+        _ receipt: MCPRunRoutingCleanupReceipt, token: MCPRunRouteBindings.PendingPolicyToken,
+        deferredTransport: ServerNetworkManager.DeferredTransport? = nil,
+        startupSocket: MCPRunCatalogSocketIncarnation? = nil,
+        admissionRevision: UUID? = nil
+    ) async -> Bool {
         func isCurrent() -> Bool {
             !isClosing && receipt.routeOwner === self && !receipt.isConsumed
                 && runRouteBindings.cleanupOwnership(for: token.connectionID)?.policyID == receipt.policyID
@@ -386,6 +554,17 @@ final class MCPHostRouteResources {
                   await validate()
             else { return false }
         }
+        if let deferredTransport {
+            let expectedEndpoint = deferredTransport.route.observerEndpoint
+            guard ServerNetworkManager.DeferredTransport.Binding(runRouteBindings.tabContextByConnectionID[token.connectionID]) == deferredTransport.binding,
+                  registeredModelObserverEndpoint(
+                      registration: receipt, connectionID: token.connectionID,
+                      workspaceID: expectedEndpoint.workspaceID, tabID: expectedEndpoint.tabID
+                  ) == expectedEndpoint else { return false }
+        }
+        if let startupSocket, let admissionRevision, isCurrent() {
+            publishStartupCatalog(receipt: receipt, socket: startupSocket, admissionRevision: admissionRevision)
+        }
         return isCurrent()
     }
 
@@ -395,10 +574,16 @@ final class MCPHostRouteResources {
               let context = runRouteBindings.tabContextByConnectionID[connectionID], let workspaceID = context.workspaceID,
               let handle = try? await coordinator.resolveReadContext(connection: registration.registration),
               connections[connectionID]?.registration == registration.registration,
-              handle.context == DomainContextIdentity(workspaceID: workspaceID, contextID: context.tabID),
-              handle.bindingKind == .runScoped(runID: receipt.runID)
+              handle.context == DomainContextIdentity(workspaceID: workspaceID, contextID: context.tabID)
         else { return false }
-        return true
+        let expectedBinding: DomainReadBindingKind = if let sessionID = context.savedCarrierSessionID {
+            .savedRunScoped(runID: receipt.runID, sessionID: sessionID)
+        } else if identity.kind == .independent, isLeaseManaged {
+            .canonicalRunScoped(runID: receipt.runID)
+        } else {
+            .runScoped(runID: receipt.runID)
+        }
+        return handle.bindingKind == expectedBinding
     }
 
     func rollbackPendingPolicy(_ receipt: MCPRunRoutingCleanupReceipt, token: MCPRunRouteBindings.PendingPolicyToken, clientName: String?) -> MCPRunRouteBindings.PendingPolicyRollbackResult? {
@@ -411,6 +596,9 @@ final class MCPHostRouteResources {
 
     func consumeCleanup(_ receipt: MCPRunRoutingCleanupReceipt) async {
         guard receipt.routeOwner === self else { return }
+        #if DEBUG
+            await test_beforeConsumeRoutingCleanup?(receipt)
+        #endif
         runRouteBindings.consumeCleanup(receipt) { connectionID in
             if receipt.providerContextResolver != nil {
                 removeProviderContext(connectionID: connectionID, runID: receipt.runID)
@@ -458,9 +646,83 @@ final class MCPHostRouteResources {
         return registration.handle
     }
 
+    var catalogRouteToolSupport: MCPRouteToolSupport? {
+        catalog?.routeToolSupport
+    }
+
+    func activeRouteToolSupport(connectionID: UUID, discovery: Bool, receipt: MCPRunRoutingCleanupReceipt?) async -> MCPRouteToolSupport {
+        guard !isClosing, let handle = catalogHandle, await domainRuntime.toolRegistry.isActive(handle),
+              !isClosing, catalogHandle == handle else { return .none }
+        if discovery {
+            guard let receipt, receipt.routeOwner === self, !receipt.mappingOwnership.isConsumed,
+                  let registration = discoveryRun(.init(connectionID: connectionID, clientName: nil, windowID: identity.routeID)),
+                  registration.policyID == receipt.policyID else { return .none }
+            return registration.toolSupport
+        }
+        return catalogRouteToolSupport ?? .none
+    }
+
     func hasActiveCatalog() async -> Bool {
         guard let handle = catalogHandle else { return false }
         return await domainRuntime.toolRegistry.isActive(handle)
+    }
+
+    func hasHostTransport(_ candidate: MCPService) -> Bool {
+        catalog?.hostTransport === candidate
+    }
+
+    /// Resolve only through the installed catalog's canonical execution adapter. The caller
+    /// still checks the returned writer against the connection's immutable binding receipt.
+    func resolveHostModelEndpoint(_ metadata: MCPRequestMetadata) -> ModelEndpoint? {
+        guard catalogHandle != nil, !isClosing else { return nil }
+        return catalog?.hostModelEndpoint?(metadata)
+    }
+
+    func canonicalWorkspaceSnapshots(_ workspaceIDs: Set<UUID>) async -> [UUID: DomainWorkspaceSnapshot] {
+        await domainRuntime.workspaceStore.canonicalWorkspaceSnapshots(workspaceIDs)
+    }
+
+    var workspaceStorageDirectory: URL {
+        domainRuntime.configuration.workspaceStorageDirectory
+    }
+
+    var domainRuntimeIdentity: DomainRuntimeIdentity {
+        domainRuntime.identity
+    }
+
+    var agentRunSessionStore: DomainAgentRunSessionStore {
+        domainRuntime.agentSessionStore
+    }
+
+    var hostProviderTransport: MCPService? {
+        guard !isClosing, catalogHandle != nil else { return nil }
+        return catalog?.hostTransport
+    }
+
+    /// A child uses the same process authority and listener, but an independent execution
+    /// lease and route. This does not issue a child writer or rebind the caller's connection.
+    func makeChildExecutionRoute() -> (owner: LeaseOwner, transport: MCPService)? {
+        guard identity.kind == .independent, !isClosing, catalogHandle != nil,
+              let transport = catalog?.hostTransport else { return nil }
+        return (LeaseOwner(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: coordinator, runtime: domainRuntime), transport)
+    }
+
+    /// A provider start, not a window joining or a catalog being registered, requests the
+    /// process listener. Transport startup cannot transfer admission to a replacement catalog.
+    func ensureHostProviderTransport() async -> Bool {
+        guard identity.kind == .independent, !isClosing, !Task.isCancelled,
+              let catalog, let handle = catalogHandle, let transport = catalog.hostTransport else { return false }
+        let demand: @MainActor @Sendable () async -> Bool = { [weak self] in
+            guard let self, !isClosing, !Task.isCancelled, catalogHandle == handle, self.catalog === catalog else { return false }
+            return await domainRuntime.toolRegistry.isActive(handle) && catalogHandle == handle
+                && self.catalog === catalog && !isClosing && !Task.isCancelled
+        }
+        do {
+            try await transport.start(requiring: demand)
+        } catch {
+            return false
+        }
+        return await demand()
     }
 
     func unregisterCatalog(_ handle: MCPDomainToolRegistrationHandle) async {
@@ -498,7 +760,7 @@ final class MCPHostRouteResources {
     }
 
     func releaseContextOwnerIfUnregisteredAndDrained() {
-        guard runRouteBindings.connectionIDToRunID.isEmpty,
+        guard runRouteBindings.connectionIDToRunID.snapshot.isEmpty,
               !runRouteBindings.hasRetainedCleanupOwnership else { return }
         contextCleanupOwner = nil
         if catalogHandle == nil {
@@ -510,7 +772,7 @@ final class MCPHostRouteResources {
     /// Retain the observed registration even if close has just begun: teardown must retract an
     /// in-flight producer's exact effect. This receipt is cleanup ownership, not fresh admission.
     func retainConnection(_ registration: DomainConnectionRegistration) {
-        connections[registration.connectionID] = RetainedConnection(registration: registration, policyID: nil)
+        replaceConnection(registration.connectionID, with: RetainedConnection(registration: registration, policyID: nil))
     }
 
     /// Transport disconnect may arrive through a different legacy server than the provider that
@@ -520,7 +782,7 @@ final class MCPHostRouteResources {
         let snapshot = await coordinator.snapshot()
         guard let registration = snapshot.connections.first(where: { $0.registration.connectionID == connectionID })?.registration else { return }
         if connections[connectionID]?.registration == registration {
-            connections.removeValue(forKey: connectionID)
+            replaceConnection(connectionID, with: nil)
         }
         await releaseConnection(registration)
     }
@@ -567,7 +829,7 @@ final class MCPHostRouteResources {
             defer { AppDomainRuntimeComposition.shared.forgetRouteResources(self, in: self.domainRuntime) }
             guard let coordinator = self.coordinator else { return }
             for connectionID in Array(self.connections.keys) {
-                guard let registration = self.connections.removeValue(forKey: connectionID) else { continue }
+                guard let registration = self.replaceConnection(connectionID, with: nil) else { continue }
                 await self.releaseConnection(registration.registration)
             }
             guard let descriptor = self.descriptor else { return }

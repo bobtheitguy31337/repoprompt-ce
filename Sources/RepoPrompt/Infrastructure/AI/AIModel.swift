@@ -1,9 +1,11 @@
 import Foundation
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptHTTPProviders
+import RepoPromptSettingsCore
 import SwiftAnthropic
 import SwiftOpenAI
 #if DEBUG
@@ -41,8 +43,10 @@ extension AIModel {
 
     private static let azureVariantPrefix = "__azure_default__"
 
+    static let staticCodexModels = Array(modelGroups[ProviderIndex.codex])
+
     private static func codexModelsForPicker() -> [AIModel] {
-        CodexAIModelCatalog.modelsForPicker(staticModels: Array(modelGroups[ProviderIndex.codex]))
+        CodexAIModelCatalog.modelsForPicker(staticModels: staticCodexModels)
     }
 
     private static func azureVariantKey(for name: String) -> String {
@@ -87,6 +91,11 @@ extension AIModel {
         ModelInfo(model: .gpt54MiniXHigh, rawValue: "gpt-5.4-mini-xhigh", actualName: "gpt-5.4-mini", displayName: "GPT-5.4 Mini XHigh", provider: ProviderIndex.openAI),
         ModelInfo(model: .gpt54Nano, rawValue: "gpt-5.4-nano", actualName: nil, displayName: "GPT-5.4 Nano", provider: ProviderIndex.openAI),
 
+        ModelInfo(model: .gpt63Astra, rawValue: "gpt-6.3-astra", actualName: nil, displayName: "GPT-6.3 Astra Med", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt63AstraLow, rawValue: "gpt-6.3-astra-low", actualName: "gpt-6.3-astra", displayName: "GPT-6.3 Astra Low", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt63AstraHigh, rawValue: "gpt-6.3-astra-high", actualName: "gpt-6.3-astra", displayName: "GPT-6.3 Astra High", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt63AstraXHigh, rawValue: "gpt-6.3-astra-xhigh", actualName: "gpt-6.3-astra", displayName: "GPT-6.3 Astra XHigh", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt63AstraMax, rawValue: "gpt-6.3-astra-max", actualName: "gpt-6.3-astra", displayName: "GPT-6.3 Astra Max", provider: ProviderIndex.openAI),
         ModelInfo(model: .gpt62Sol, rawValue: "gpt-6.2-sol", actualName: nil, displayName: "GPT-6.2 Sol Med", provider: ProviderIndex.openAI),
         ModelInfo(model: .gpt62SolLow, rawValue: "gpt-6.2-sol-low", actualName: "gpt-6.2-sol", displayName: "GPT-6.2 Sol Low", provider: ProviderIndex.openAI),
         ModelInfo(model: .gpt62SolHigh, rawValue: "gpt-6.2-sol-high", actualName: "gpt-6.2-sol", displayName: "GPT-6.2 Sol High", provider: ProviderIndex.openAI),
@@ -468,7 +477,7 @@ extension AIModel {
         if case let .openaiCustom(n) = self { return "\(n)" }
         if case let .openaiCustomResponses(n) = self { return "\(n)" }
         if case let .openaiCustomReasoning(n, effort) = self { return "\(n) \(effort.displayName)" }
-        if case let .claudeCodeModel(specifier) = self { return ClaudeCodeAIModelCatalog.displayName(for: specifier) }
+        if let specifier = ClaudeCodeAIModelCatalog.runtimeSpecifierRaw(for: self) { return ClaudeCodeAIModelCatalog.displayName(for: specifier) }
         if case let .anthropicCustom(n) = self { return "\(n)" }
         if case let .geminiCustom(n) = self { return "\(n)" }
         if case let .deepseekCustom(n) = self { return "\(n)" }
@@ -488,11 +497,7 @@ extension AIModel {
         if case let .groqCustom(n) = self { return "Groq/\(n)" } // <-- Handle Groq custom model displayName
         if case let .zaiCustom(n) = self { return "Z.AI/\(n)" }
         if case let .codexCustom(n) = self {
-            if let label = CodexDynamicModelStore.displayName(forModelID: n) {
-                return "CLI·\(label)"
-            }
-            // Humanize the ID for synthesized models not in the store (e.g. fast-tier variants)
-            return "CLI·\(Self.humanizedCodexBaseModel(n))"
+            return Self.codexDisplayName(n, records: CodexDynamicModelStore.load())
         }
         if case let .openCodeCustom(n) = self {
             if let option = ACPAIModelCatalog.openCodeModelOption(for: n) {
@@ -852,8 +857,7 @@ extension AIModel {
         .ollama
     ]
 
-    // Priority lists (kept for backward compatibility)
-    static let diffPriorityModels: [AIModel] = mediumDiffPriority
+    /// Priority lists (kept for backward compatibility)
     static let wholePriorityModels: [AIModel] = mediumWholePriority
 
     // ==========================================================
@@ -863,7 +867,7 @@ extension AIModel {
     // MARK: - Responses-API flag
 
     /// Returns **true** for built-in `o3-pro` variants.
-    /// For *custom-provider* models it defers to `ModelOverridesSettings`.
+    /// For *custom-provider* models it reads the global model overrides.
     /// All other models return `false`.
     var usesResponsesAPI: Bool {
         // Delegate to base for tier variants
@@ -892,6 +896,11 @@ extension AIModel {
             .gpt54MiniHigh,
             .gpt54MiniXHigh,
             .gpt54Nano,
+            .gpt63Astra,
+            .gpt63AstraLow,
+            .gpt63AstraHigh,
+            .gpt63AstraXHigh,
+            .gpt63AstraMax,
             .gpt62Sol,
             .gpt62SolLow,
             .gpt62SolHigh,
@@ -944,7 +953,7 @@ extension AIModel {
 
         // 2. Custom provider override
         if isCustomProviderModel,
-           let override = ModelOverridesSettings.shared.responsesOverride(for: rawValue)
+           let override = GlobalSettingsStore.sharedModelOverrides.snapshot.responsesOverrides?[rawValue]
         {
             return override
         }
@@ -1045,10 +1054,6 @@ extension AIModel {
         Self.modelGroups[ProviderIndex.openRouter].contains(self) || (rawValue.hasPrefix("openrouter_custom_"))
     }
 
-    var isOllamaModel: Bool {
-        self == .ollama
-    }
-
     /// Check if a model is currently available based on its release date
     var isAvailable: Bool {
         #if DEBUG
@@ -1083,7 +1088,7 @@ extension AIModel {
         // Mode-based Pro responses use terminal-only background polling even if
         // an older saved override requests incremental streaming.
         if openAIReasoningMode != nil { return false }
-        if let override = ModelOverridesSettings.shared.streamOverride(for: rawValue) {
+        if let override = GlobalSettingsStore.sharedModelOverrides.snapshot.streamOverrides?[rawValue] {
             return override
         }
         // Explicitly disable streaming for legacy Pro variants
@@ -1107,15 +1112,15 @@ extension AIModel {
         case .gpt5Low, .gpt54Low, .gpt5CodexLow, .o3Low: return "low"
         // GPT-6 family (API)
         case .gpt61TerraNone: return "none"
-        case .gpt62SolMax, .gpt62AstraMax: return "max"
+        case .gpt63AstraMax, .gpt62SolMax, .gpt62AstraMax: return "max"
         case .gpt6AstraProMax, .gpt61TerraMax, .gpt61SolMax, .gpt6AstraMax: return "max"
-        case .gpt62SolXHigh, .gpt62AstraXHigh: return "xhigh"
+        case .gpt63AstraXHigh, .gpt62SolXHigh, .gpt62AstraXHigh: return "xhigh"
         case .gpt6AstraProXHigh, .gpt61TerraXHigh, .gpt61SolXHigh, .gpt6AstraXHigh, .gpt6LunaXHigh: return "xhigh"
-        case .gpt62SolHigh, .gpt62AstraHigh: return "high"
+        case .gpt63AstraHigh, .gpt62SolHigh, .gpt62AstraHigh: return "high"
         case .gpt6AstraProHigh, .gpt61TerraHigh, .gpt61SolHigh, .gpt6AstraHigh, .gpt6LunaHigh: return "high"
-        case .gpt62Sol, .gpt62Astra: return "medium"
+        case .gpt63Astra, .gpt62Sol, .gpt62Astra: return "medium"
         case .gpt6AstraPro, .gpt61Terra, .gpt61Sol, .gpt6Astra, .gpt6Luna, .gpt6Sol: return "medium"
-        case .gpt62SolLow, .gpt62AstraLow: return "low"
+        case .gpt63AstraLow, .gpt62SolLow, .gpt62AstraLow: return "low"
         case .gpt6AstraProLow, .gpt61TerraLow, .gpt61SolLow, .gpt6AstraLow, .gpt6LunaLow: return "low"
         // Codex CLI models
         case .codexCliGpt61SolUltra, .codexCliGpt56SolUltra, .codexCliGpt56TerraUltra: return "ultra"
@@ -1143,14 +1148,12 @@ extension AIModel {
         }
     }
 
-    /// Keep mode-bearing selections distinguishable when their execution profile
-    /// uses the shared API model ID. A different runtime model remains authoritative.
-    static func readableModelID(selectedID: String, executionID: String?) -> String {
-        guard let selected = fromModelName(selectedID),
-              selected.openAIReasoningMode != nil,
-              executionID == nil || executionID == selected.modelName
-        else { return executionID ?? selectedID }
-        return selectedID
+    static func readableOracleModelID(selectedID: String, executionID: String?) -> String {
+        readableModelID(
+            selectedID: selectedID,
+            executionID: executionID,
+            preservesServiceTierVariants: UserDefaults.standard.bool(forKey: "openAIShowServiceTierVariants")
+        )
     }
 
     /// Mode and effort are independent. Legacy Pro model IDs retain their own API behavior.
@@ -1295,7 +1298,7 @@ extension AIModel {
             let rest = String(normalizedRawValue.dropFirst("openai_custom_reasoning_".count))
             let parts = rest.components(separatedBy: "__")
             if parts.count >= 2,
-               let effort = CodexReasoningEffort.parse(parts[0])
+               let effort = CodexReasoningEffort.parse(parts[0]), effort != .persistent
             {
                 let name = parts.dropFirst().joined(separator: "__")
                 guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
@@ -1486,13 +1489,30 @@ extension AIModel {
         let groups: [ClaudeCodePickerMenuGroup]
     }
 
+    static func codexDisplayName(_ name: String, records: [CodexDynamicModelRecord]) -> String {
+        let label = CodexDynamicModelMapper.displayName(forModelID: name, records: records)
+            ?? humanizedCodexBaseModel(name, discoveredRecords: records)
+        return "CLI·\(label)"
+    }
+
     static func sortedForPicker(_ models: [AIModel]) -> [AIModel] {
+        guard models.count > 1 else { return models }
+        let records = models.allSatisfy { $0.providerType == .claudeCode } ? [] : CodexDynamicModelStore.load()
+        return sortedForPicker(models, records: records) { model in
+            if case let .codexCustom(name) = model { return codexDisplayName(name, records: records) }
+            return model.displayName
+        }
+    }
+
+    static func sortedForPicker(
+        _ models: [AIModel], records: [CodexDynamicModelRecord], label: (AIModel) -> String
+    ) -> [AIModel] {
         var metadataCache: [AIModel: ModelCatalogSemantics.Metadata] = [:]
         func metadata(for model: AIModel) -> ModelCatalogSemantics.Metadata {
             if let cached = metadataCache[model] {
                 return cached
             }
-            let metadata = semanticSortMetadata(for: model)
+            let metadata = semanticSortMetadata(for: model, label: label(model), records: records)
             metadataCache[model] = metadata
             return metadata
         }
@@ -1526,19 +1546,6 @@ extension AIModel {
             }
             return ModelCatalogSemantics.precedes(metadata(for: lhs), metadata(for: rhs))
         }
-    }
-
-    static func pickerSortComparator(_ lhs: AIModel, _ rhs: AIModel) -> Bool {
-        if lhs.providerType != rhs.providerType {
-            return ModelPickerStringOrdering.precedes(
-                AIProviderType.displayName(for: lhs.providerType),
-                AIProviderType.displayName(for: rhs.providerType)
-            )
-        }
-        if lhs.providerType == .claudeCode {
-            return ClaudeCodeAIModelCatalog.modelPrecedes(lhs, rhs)
-        }
-        return semanticModelPrecedes(lhs, rhs)
     }
 
     static func claudeCodeMenu(for models: [AIModel]) -> ClaudeCodePickerMenu {
@@ -1601,10 +1608,6 @@ extension AIModel {
         return OpenCodePickerMenu(providerGroups: providerGroups, groups: groups)
     }
 
-    static func openCodeMenuGroups(for models: [AIModel]) -> [OpenCodePickerMenuGroup] {
-        openCodeMenu(for: models).groups
-    }
-
     static func codexMenuGroups(for models: [AIModel]) -> [CodexPickerMenuGroup] {
         struct Entry {
             let model: AIModel
@@ -1613,13 +1616,16 @@ extension AIModel {
             let reasoningEffort: CodexReasoningEffort?
         }
 
+        let records = CodexDynamicModelStore.load()
         let entries = models.map { model in
-            let baseModelID = codexBaseModelID(for: model)
+            let label = model.displayName
+            let specifier = CodexModelSpecifier(raw: model.modelName, discoveredRecords: records)
+            let baseModelID = codexBaseModelID(for: model.modelName, specifier: specifier)
             return Entry(
                 model: model,
                 baseModelID: baseModelID,
-                displayName: codexBaseDisplayName(for: baseModelID, fallbackDisplayName: model.displayName),
-                reasoningEffort: codexReasoningEffort(for: model)
+                displayName: codexBaseDisplayName(for: baseModelID, fallbackDisplayName: label),
+                reasoningEffort: codexReasoningEffort(specifier, name: model.modelName, label: label, records: records)
             )
         }
 
@@ -1688,21 +1694,22 @@ extension AIModel {
     }
 
     private static func semanticModelPrecedes(_ lhs: AIModel, _ rhs: AIModel) -> Bool {
-        let leftMetadata = semanticSortMetadata(for: lhs)
-        let rightMetadata = semanticSortMetadata(for: rhs)
+        let records = CodexDynamicModelStore.load()
+        let leftMetadata = semanticSortMetadata(for: lhs, label: lhs.displayName, records: records)
+        let rightMetadata = semanticSortMetadata(for: rhs, label: rhs.displayName, records: records)
         return ModelCatalogSemantics.precedes(leftMetadata, rightMetadata)
     }
 
-    private static func semanticSortMetadata(for model: AIModel) -> ModelCatalogSemantics.Metadata {
-        let identifier = model.providerType == .codex ? codexBaseModelID(for: model) : model.modelName
-        let reasoningEffort = codexReasoningEffort(for: model)
-            ?? reasoningEffort(in: model.modelName)
-            ?? reasoningEffort(in: model.displayName)
+    private static func semanticSortMetadata(
+        for model: AIModel, label: String, records: [CodexDynamicModelRecord]
+    ) -> ModelCatalogSemantics.Metadata {
+        let name = model.modelName
+        let specifier = CodexModelSpecifier(raw: name, discoveredRecords: records)
         let metadata = ModelCatalogSemantics.metadata(
-            identifier: identifier,
-            fallbackDisplayName: model.displayName,
-            reasoningEffort: reasoningEffort,
-            catalogRecords: { CodexDynamicModelStore.load() }
+            identifier: model.providerType == .codex ? codexBaseModelID(for: name, specifier: specifier) : name,
+            fallbackDisplayName: label,
+            reasoningEffort: codexReasoningEffort(specifier, name: name, label: label, records: records),
+            catalogRecords: { records }
         )
 
         return ModelCatalogSemantics.Metadata(
@@ -1715,9 +1722,8 @@ extension AIModel {
         )
     }
 
-    private static func codexBaseModelID(for model: AIModel) -> String {
-        let specifier = CodexModelSpecifier(raw: model.modelName)
-        var candidate = specifier.baseModel ?? model.modelName
+    private static func codexBaseModelID(for name: String, specifier: CodexModelSpecifier) -> String {
+        var candidate = specifier.baseModel ?? name
         // Preserve service tier in the grouping key so fast/flex variants get their own picker group
         if let tier = specifier.serviceTier {
             candidate += "-\(tier)"
@@ -1725,16 +1731,12 @@ extension AIModel {
         return candidate.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func codexReasoningEffort(for model: AIModel) -> CodexReasoningEffort? {
-        let specifier = CodexModelSpecifier(raw: model.modelName)
-        return specifier.reasoningEffort
-            ?? reasoningEffort(in: model.modelName)
-            ?? reasoningEffort(in: model.displayName)
-    }
-
-    private static func reasoningEffort(in text: String) -> CodexReasoningEffort? {
-        let records = CodexDynamicModelStore.load()
-        return ModelCatalogSemantics.reasoningEffort(in: text, catalogRecords: { records })
+    private static func codexReasoningEffort(
+        _ specifier: CodexModelSpecifier, name: String, label: String, records: [CodexDynamicModelRecord]
+    ) -> CodexReasoningEffort? {
+        specifier.reasoningEffort
+            ?? ModelCatalogSemantics.reasoningEffort(in: name, catalogRecords: { records })
+            ?? ModelCatalogSemantics.reasoningEffort(in: label, catalogRecords: { records })
     }
 
     private static func normalizedCodexBaseLabel(_ label: String) -> String {

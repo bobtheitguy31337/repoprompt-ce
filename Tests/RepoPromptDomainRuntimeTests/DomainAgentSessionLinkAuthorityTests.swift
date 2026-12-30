@@ -98,6 +98,89 @@ final class DomainAgentSessionLinkAuthorityTests: XCTestCase {
         return activated.grant
     }
 
+    func testOutboundWakeRoleSampleCannotSurviveRevocationOrBorrowAnotherWindow() async throws {
+        let authority = makeAuthority()
+        let observer = makeEndpoint()
+        let twin = makeEndpoint(windowID: observer.windowID + 1, sessionID: observer.sessionID)
+        let target = makeEndpoint()
+        let grant = try await activateLink(authority, observer: observer, target: target)
+        let sampled = await authority.outboundGrantCommit(observerEndpoint: observer)
+        let foreign = await authority.outboundGrantCommit(observerEndpoint: twin)
+        let inbound = await authority.outboundGrantCommit(observerEndpoint: target)
+        XCTAssertEqual(sampled.withLiveGrant { true }, true)
+        XCTAssertNil(foreign.withLiveGrant { true })
+        XCTAssertNil(inbound.withLiveGrant { true })
+        _ = await authority.revoke(linkID: grant.id, generation: grant.generation, reason: .userRequested)
+        _ = try await activateLink(authority, observer: observer, target: target)
+        XCTAssertNil(sampled.withLiveGrant { XCTFail("The revoked grant must not enter the mutation") })
+        let fresh = await authority.outboundGrantCommit(observerEndpoint: observer)
+        XCTAssertEqual(fresh.withLiveGrant { true }, true)
+    }
+
+    func testOverseerMessageWithdrawalTracksOnlyTheIssuingRecord() async throws {
+        let authority = makeAuthority()
+        let observer = makeEndpoint()
+        let source = makeEndpoint(windowID: 2)
+        let grant = try await activateLink(authority, observer: observer, target: source, capabilities: [])
+        let ref = DomainAgentSessionLinkReference(linkID: grant.id, generation: grant.generation)
+        let issued = await authority.overseerMessageWithdrawal(observer: observer, reference: ref, source: source)
+        let check = try XCTUnwrap(issued)
+        let rebound = makeEndpoint(windowID: 2, sessionID: source.sessionID)
+        let otherObserver = makeEndpoint(sessionID: observer.sessionID)
+        let stale = DomainAgentSessionLinkReference(linkID: grant.id, generation: grant.generation + 1)
+        for (owner, reference, target) in [(observer, ref, rebound), (otherObserver, ref, source), (observer, stale, source)] {
+            let mismatch = await authority.overseerMessageWithdrawal(observer: owner, reference: reference, source: target)
+            XCTAssertNil(mismatch)
+            XCTAssertFalse(check.messageStillLive(reference: reference, observer: owner, source: target))
+        }
+        let sibling = try await activateLink(authority, observer: observer, target: makeEndpoint(windowID: 3))
+        _ = await authority.revoke(linkID: sibling.id, generation: sibling.generation, reason: .userRequested)
+        XCTAssertTrue(check.messageStillLive(reference: ref, observer: observer, source: source))
+        _ = await authority.revoke(linkID: grant.id, generation: grant.generation, reason: .userRequested)
+        let next = try await activateLink(authority, observer: observer, target: source, capabilities: [.poll])
+        let newRef = DomainAgentSessionLinkReference(linkID: next.id, generation: next.generation)
+        let reissued = await authority.overseerMessageWithdrawal(observer: observer, reference: newRef, source: source)
+        let fresh = try XCTUnwrap(reissued)
+        XCTAssertFalse(check.messageStillLive(reference: ref, observer: observer, source: source))
+        XCTAssertFalse(fresh.messageStillLive(reference: ref, observer: observer, source: source))
+        await authority.beginDrain()
+        let draining = await authority.overseerMessageWithdrawal(observer: observer, reference: newRef, source: source)
+        XCTAssertNil(draining)
+        XCTAssertTrue(fresh.messageStillLive(reference: newRef, observer: observer, source: source))
+        await authority.finishShutdown()
+        XCTAssertFalse(fresh.messageStillLive(reference: newRef, observer: observer, source: source))
+    }
+
+    func testOverseerMessageWithdrawalChecksLiveConsentBeforeLinkCleanup() async throws {
+        for expires in [false, true] {
+            let clock = LinkTestClock(Date(timeIntervalSince1970: 1000))
+            let authority = makeAuthority(now: { clock.now })
+            let observer = makeEndpoint()
+            let source = makeEndpoint(windowID: 2)
+            let deadline = Date(timeIntervalSince1970: 1100)
+            var scopes = DomainDelegationScopeAuthority()
+            let scope = try scopes.grant(.init(
+                granteeSessionID: observer.sessionID, kind: .session(targetSessionID: source.sessionID),
+                capabilities: [.observe, .control, .restructure], guardrails: .init(expiresAt: deadline)
+            ), scopeID: UUID(), now: clock.now).get()
+            let consent = DomainDelegationScopeLinkConsent()
+            consent.replace([scope.grant])
+            let installed = await authority.installScopeConsent(consent)
+            XCTAssertTrue(installed)
+            let grant = try await activateLink(authority, observer: observer, target: source, sourceScopeID: scope.id)
+            let ref = DomainAgentSessionLinkReference(linkID: grant.id, generation: grant.generation)
+            let issued = await authority.overseerMessageWithdrawal(observer: observer, reference: ref, source: source)
+            let check = try XCTUnwrap(issued)
+            XCTAssertTrue(check.messageStillLive(reference: ref, observer: observer, source: source))
+            if expires { clock.now = deadline } else { consent.replace([]) }
+            XCTAssertFalse(check.messageStillLive(reference: ref, observer: observer, source: source))
+            let denied = await authority.overseerMessageWithdrawal(observer: observer, reference: ref, source: source)
+            XCTAssertNil(denied)
+            let count = await authority.snapshot().activeLinkCount
+            XCTAssertEqual(count, 1)
+        }
+    }
+
     func testCommitAuthorizationRejectsRevocationAfterAsyncValidationAndRelink() async throws {
         let authority = makeAuthority()
         let observer = makeEndpoint()
@@ -145,6 +228,21 @@ final class DomainAgentSessionLinkAuthorityTests: XCTestCase {
             XCTAssertEqual(error as? DomainAgentSessionLinkError, .capabilityDenied)
         }
         XCTAssertFalse(published)
+    }
+
+    func testElevatedObserveLinkDoesNotSuppressQuestionPresentation() async throws {
+        let authority = makeAuthority()
+        let observer = makeEndpoint()
+        let target = makeEndpoint()
+        let elevation = DomainAgentSessionLinkCapabilityElevation()
+        await authority.installCapabilityElevation(elevation)
+        elevation.elevate(observer: observer.sessionID)
+        _ = try await activateLink(authority, observer: observer, target: target, capabilities: [.poll])
+        _ = try await authority.authorize(
+            operation: .monitorRespond, observerEndpoint: observer, targetSessionID: target.sessionID
+        ).get()
+        let proofs = await authority.inboundManagePresentationProofs(targetEndpoint: target)
+        XCTAssertTrue(proofs.isEmpty)
     }
 
     func testCommitAuthorizationIsInvalidatedByRuntimeShutdown() async throws {
@@ -1852,6 +1950,33 @@ final class DomainAgentSessionLinkAuthorityTests: XCTestCase {
         XCTAssertEqual(revoked.failureError, .cursorExpired)
     }
 
+    func testInboundManagePresentationProofExpiresBeforeLinkCleanup() async throws {
+        let clock = LinkTestClock(Date(timeIntervalSince1970: 1000))
+        let authority = makeAuthority(now: { clock.now })
+        let observer = makeEndpoint()
+        let target = makeEndpoint(windowID: 2)
+        var scopes = DomainDelegationScopeAuthority()
+        let scope = try scopes.grant(.init(
+            granteeSessionID: observer.sessionID, kind: .session(targetSessionID: target.sessionID),
+            capabilities: [.observe, .control, .restructure], guardrails: .init(expiresAt: Date(timeIntervalSince1970: 1100))
+        ), scopeID: UUID(), now: clock.now).get()
+        let consent = DomainDelegationScopeLinkConsent()
+        consent.replace([scope.grant])
+        let installed = await authority.installScopeConsent(consent)
+        XCTAssertTrue(installed)
+        try await activateLink(authority, observer: observer, target: target, sourceScopeID: scope.id)
+        let proofs = await authority.inboundManagePresentationProofs(targetEndpoint: target)
+        XCTAssertEqual(proofs.count, 1)
+        let proof = try XCTUnwrap(proofs.first)
+        XCTAssertTrue(try proof.withAuthorization { true })
+        clock.now = Date(timeIntervalSince1970: 1200)
+        XCTAssertThrowsError(try proof.withAuthorization { XCTFail("Expired consent must not suppress reveal") })
+        let expired = await authority.inboundManagePresentationProofs(targetEndpoint: target)
+        XCTAssertTrue(expired.isEmpty)
+        let activeCount = await authority.snapshot().activeLinkCount
+        XCTAssertEqual(activeCount, 1, "Presentation does not clean up expired links")
+    }
+
     func testWaitCursorResolutionLosesScopeConsentBeforeLinkCleanup() async throws {
         let authority = makeAuthority()
         let observer = makeEndpoint()
@@ -1867,7 +1992,10 @@ final class DomainAgentSessionLinkAuthorityTests: XCTestCase {
         XCTAssertTrue(installed)
         try await activateLink(authority, observer: observer, target: target, sourceScopeID: scope.id)
         let state = try await pollState(authority, observer: observer, target: target)
+        let wakeCommit = await authority.outboundGrantCommit(observerEndpoint: observer)
+        XCTAssertEqual(wakeCommit.withLiveGrant { true }, true)
         consent.replace([])
+        XCTAssertNil(wakeCommit.withLiveGrant { XCTFail("Lost source consent must refuse before physical cleanup") })
         let activeCount = await authority.snapshot().activeLinkCount
         XCTAssertEqual(activeCount, 1, "The source-consent fence precedes physical link cleanup")
         let expired = await authority.resolveWaitCursorTargets(
@@ -2445,18 +2573,38 @@ final class DomainAgentSessionLinkAuthorityTests: XCTestCase {
     func testTimeoutConversionSaturatesBelowUInt64MaxInsteadOfTrapping() {
         // `Double(UInt64.max)` rounds up to exactly 2^64, so clamping seconds against it and then
         // multiplying yields a Double that traps on conversion. These inputs all reach that path.
-        XCTAssertEqual(DomainAgentSessionLinkAuthority.timeoutNanoseconds(.infinity), 0)
-        XCTAssertEqual(DomainAgentSessionLinkAuthority.timeoutNanoseconds(.nan), 0)
-        XCTAssertEqual(DomainAgentSessionLinkAuthority.timeoutNanoseconds(0), 0)
-        XCTAssertEqual(DomainAgentSessionLinkAuthority.timeoutNanoseconds(-5), 0)
+        XCTAssertEqual(DomainAgentWaitTimeout.nanoseconds(.infinity), 0)
+        XCTAssertEqual(DomainAgentWaitTimeout.nanoseconds(.nan), 0)
+        XCTAssertEqual(DomainAgentWaitTimeout.nanoseconds(0), 0)
+        XCTAssertEqual(DomainAgentWaitTimeout.nanoseconds(-5), 0)
         XCTAssertEqual(
-            DomainAgentSessionLinkAuthority.timeoutNanoseconds(.greatestFiniteMagnitude),
+            DomainAgentWaitTimeout.nanoseconds(.greatestFiniteMagnitude),
             UInt64.max
         )
-        XCTAssertEqual(DomainAgentSessionLinkAuthority.timeoutNanoseconds(Double(UInt64.max)), UInt64.max)
-        XCTAssertEqual(DomainAgentSessionLinkAuthority.timeoutNanoseconds(1e300), UInt64.max)
-        XCTAssertEqual(DomainAgentSessionLinkAuthority.timeoutNanoseconds(1), 1_000_000_000)
-        XCTAssertEqual(DomainAgentSessionLinkAuthority.timeoutNanoseconds(0.0000000001), 1)
+        XCTAssertEqual(DomainAgentWaitTimeout.nanoseconds(Double(UInt64.max)), UInt64.max)
+        XCTAssertEqual(DomainAgentWaitTimeout.nanoseconds(1e300), UInt64.max)
+        XCTAssertEqual(DomainAgentWaitTimeout.nanoseconds(1), 1_000_000_000)
+        XCTAssertEqual(DomainAgentWaitTimeout.nanoseconds(0.0000000001), 1)
+    }
+
+    func testExpiredIngressDeadlinePollsWithoutReservingTheWaiter() async throws {
+        let authority = makeAuthority()
+        let observer = makeEndpoint()
+        let target = makeEndpoint(windowID: 2)
+        try await activateLink(authority, observer: observer, target: target, status: .running)
+        let lease = try await authority.authorize(
+            operation: .monitorWait,
+            observerEndpoint: observer,
+            targetSessionID: target.sessionID
+        ).get()
+
+        let result = await authority.wait(
+            requests: [DomainAgentSessionLinkWaitRequest(lease: lease, cursor: nil)],
+            timeoutSeconds: 1,
+            deadline: ContinuousClock.now.advanced(by: .seconds(-1))
+        )
+        XCTAssertEqual(result.outcome, .timedOut)
+        XCTAssertEqual(result.targets.map(\.sessionID), [target.sessionID])
     }
 
     func testWaitWithAnAbsurdTimeoutParksInsteadOfTrapping() async throws {
@@ -2640,83 +2788,15 @@ final class DomainAgentSessionLinkAuthorityTests: XCTestCase {
         XCTAssertEqual(stored.targetItemID, "item-1")
         XCTAssertEqual(stored.deliveryState, .runStarted)
 
+        let settled = await authority.snapshot()
+        XCTAssertEqual(settled.inFlightSendCount, 0, "Replaying a receipt must not reserve another slot")
+
         // A new key permits an intentional repeat of the same message.
         let repeated = await authority.beginSend(lease: lease, idempotencyKey: "k2", messageDigest: "d1")
         guard case .reserved = repeated else { return XCTFail("expected a fresh reservation") }
     }
 
-    /// Queued admission has to learn what the ledger already holds for a key *before* it resolves a
-    /// workflow, and without reserving: a reservation held for a message that will not be delivered
-    /// until the target next becomes sendable would occupy the in-flight ceiling for that whole time.
-    func testSendLedgerProbeReportsStoredOutcomesWithoutReservingASlot() async throws {
-        let authority = makeAuthority()
-        let observer = makeEndpoint()
-        let target = makeEndpoint(windowID: 2)
-        try await activateLink(authority, observer: observer, target: target)
-        let lease = try await authority.authorize(
-            operation: .monitorSend,
-            observerEndpoint: observer,
-            targetSessionID: target.sessionID
-        ).get()
-
-        let unused = await authority.probeSend(lease: lease, idempotencyKey: "k1", messageDigest: "d1")
-        XCTAssertEqual(unused, .unused)
-        let idleSnapshot = await authority.snapshot()
-        XCTAssertEqual(
-            idleSnapshot.inFlightSendCount,
-            0,
-            "probing must not reserve; a queued message can wait for hours"
-        )
-
-        guard case let .reserved(reservation) = await authority.beginSend(
-            lease: lease,
-            idempotencyKey: "k1",
-            messageDigest: "d1"
-        ) else { return XCTFail("expected reservation") }
-        let inProgress = await authority.probeSend(
-            lease: lease,
-            idempotencyKey: "k1",
-            messageDigest: "d1"
-        )
-        XCTAssertEqual(inProgress, .inProgress)
-        let conflict = await authority.probeSend(
-            lease: lease,
-            idempotencyKey: "k1",
-            messageDigest: "d2"
-        )
-        XCTAssertEqual(conflict, .conflict)
-
-        _ = await authority.commitSendAuthorization(
-            reservation: reservation,
-            linkGeneration: reservation.linkGeneration
-        )
-        let receipt = DomainAgentSessionLinkSendReceipt(
-            targetSessionID: target.sessionID,
-            targetItemID: "item-1",
-            acceptedAt: Date(timeIntervalSince1970: 42),
-            deliveryState: .runStarted,
-            resultingRunState: "running"
-        )
-        await authority.completeSend(reservation: reservation, receipt: receipt)
-
-        guard case let .duplicate(stored) = await authority.probeSend(
-            lease: lease,
-            idempotencyKey: "k1",
-            messageDigest: "d1"
-        ) else { return XCTFail("expected the stored receipt") }
-        XCTAssertTrue(stored.duplicate)
-        XCTAssertEqual(stored.targetItemID, "item-1")
-        let settledSnapshot = await authority.snapshot()
-        XCTAssertEqual(
-            settledSnapshot.inFlightSendCount,
-            0,
-            "no probe on any path may leave a slot behind"
-        )
-    }
-
-    /// An indeterminate tombstone must never read as an undelivered retry, on the probe exactly as on
-    /// `beginSend`: the row may be on disk, so re-queuing the key could duplicate it.
-    func testSendLedgerProbeReportsAnIndeterminateTombstoneRatherThanADuplicate() async throws {
+    func testSendRetryReportsAnIndeterminateTombstoneRatherThanADuplicate() async throws {
         let authority = makeAuthority()
         let observer = makeEndpoint()
         let target = makeEndpoint(windowID: 2)
@@ -2737,8 +2817,10 @@ final class DomainAgentSessionLinkAuthorityTests: XCTestCase {
         )
         await authority.settleIndeterminateSend(reservation: reservation)
 
-        let probe = await authority.probeSend(lease: lease, idempotencyKey: "k1", messageDigest: "d1")
-        XCTAssertEqual(probe, .indeterminate)
+        let retry = await authority.beginSend(lease: lease, idempotencyKey: "k1", messageDigest: "d1")
+        XCTAssertEqual(retry, .indeterminate)
+        let settled = await authority.snapshot()
+        XCTAssertEqual(settled.inFlightSendCount, 0)
     }
 
     func testManualRevocationRaceAroundTheSendCommitFence() async throws {
@@ -3115,51 +3197,45 @@ private extension Result
 }
 
 extension DomainAgentSessionLinkAuthorityTests {
-    func testW0dAtomicPrivateEnvelopeSeedsJoinsAndRejectsStaleWithoutChangingPublicCursor() async throws {
+    func testAtomicPrivateEnvelopeSeedsJoinsAndRejectsStaleWithoutChangingPublicCursor() async throws {
         let authority = makeAuthority()
         let target = makeEndpoint(windowID: 2)
         let first = makeEndpoint()
         let second = makeEndpoint(windowID: 3)
-        let initial = try XCTUnwrap(AgentRunQuietFacts(settledThrough: 8, ordinaryThrough: 8))
         guard case let .reserved(reservation, _) = await authority.reserveLink(observer: first, target: target) else { return XCTFail("reservation") }
-        guard case .activated = await authority.activateLink(reservation: reservation, initialSnapshot: makeSnapshot(sessionID: target.sessionID), sourcePublicationSequence: 10, runFacts: initial) else { return XCTFail("activation") }
+        guard case .activated = await authority.activateLink(reservation: reservation, initialSnapshot: makeSnapshot(sessionID: target.sessionID), sourcePublicationSequence: 10, supplementalNeedsUser: true) else { return XCTFail("activation") }
         let seededValue = await authority.observationSnapshot(forTargetEndpoint: target)
         let seeded = try XCTUnwrap(seededValue)
-        XCTAssertEqual(seeded.runFacts, initial)
+        XCTAssertEqual(seeded.supplementalNeedsUser, true)
         XCTAssertEqual(seeded.endpoint, target)
         XCTAssertEqual(seeded.sourcePublicationSequence, 10)
-        XCTAssertEqual(seeded.snapshot.idleSince, Date(timeIntervalSince1970: 1000), "authority canonicalization and producer facts are one pair")
+        XCTAssertEqual(seeded.snapshot.idleSince, Date(timeIntervalSince1970: 1000), "authority canonicalization and producer state are one pair")
         let before = try await pollState(authority, observer: first, target: target)
         guard case let .reserved(joining, _) = await authority.reserveLink(observer: second, target: target) else { return XCTFail("join reservation") }
-        guard case .activated = await authority.activateLink(reservation: joining, initialSnapshot: makeSnapshot(sessionID: target.sessionID, status: .running), sourcePublicationSequence: 999, runFacts: nil) else { return XCTFail("join activation") }
+        guard case .activated = await authority.activateLink(reservation: joining, initialSnapshot: makeSnapshot(sessionID: target.sessionID, status: .running), sourcePublicationSequence: 999, supplementalNeedsUser: nil) else { return XCTFail("join activation") }
         let joined = await authority.observationSnapshot(forTargetEndpoint: target)
         XCTAssertEqual(joined?.sourcePublicationSequence, 10)
         XCTAssertEqual(joined?.snapshot, seeded.snapshot)
-        XCTAssertEqual(joined?.runFacts, initial, "a joining grant cannot overwrite the installing producer")
-        let unknown = await authority.publishTargetSnapshot(endpoint: target, snapshot: makeSnapshot(sessionID: target.sessionID), sourcePublicationSequence: 11, runFacts: nil)
+        XCTAssertEqual(joined?.supplementalNeedsUser, true, "a joining grant cannot overwrite the installing producer")
+        let unknown = await authority.publishTargetSnapshot(endpoint: target, snapshot: makeSnapshot(sessionID: target.sessionID), sourcePublicationSequence: 11, supplementalNeedsUser: nil)
         guard case .unchanged = unknown else { return XCTFail("private nil must not create a public change") }
         let cleared = await authority.observationSnapshot(forTargetEndpoint: target)
         XCTAssertEqual(cleared?.sourcePublicationSequence, 11)
-        XCTAssertNil(cleared?.runFacts)
-        let stale = await authority.publishTargetSnapshot(endpoint: target, snapshot: makeSnapshot(sessionID: target.sessionID, status: .running), sourcePublicationSequence: 10, runFacts: initial)
+        XCTAssertNil(cleared?.supplementalNeedsUser)
+        let stale = await authority.publishTargetSnapshot(endpoint: target, snapshot: makeSnapshot(sessionID: target.sessionID, status: .running), sourcePublicationSequence: 10, supplementalNeedsUser: true)
         guard case .stale = stale else { return XCTFail("stale pair accepted") }
         let after = try await pollState(authority, observer: first, target: target)
         XCTAssertEqual(after.changeSequence, before.changeSequence)
         let stillCleared = await authority.observationSnapshot(forTargetEndpoint: target)
         XCTAssertEqual(stillCleared?.sourcePublicationSequence, 11)
-        XCTAssertNil(stillCleared?.runFacts)
+        XCTAssertNil(stillCleared?.supplementalNeedsUser)
         let foreign = makeEndpoint(windowID: 2, sessionID: target.sessionID)
         let rejected = await authority.observationSnapshot(forTargetEndpoint: foreign)
         XCTAssertNil(rejected, "no partial envelope for an obsolete endpoint")
-        let running = await authority.publishTargetSnapshot(endpoint: target, snapshot: makeSnapshot(sessionID: target.sessionID, status: .running), sourcePublicationSequence: 12, runFacts: initial)
+        let running = await authority.publishTargetSnapshot(endpoint: target, snapshot: makeSnapshot(sessionID: target.sessionID, status: .running), sourcePublicationSequence: 12, supplementalNeedsUser: false)
         guard case .accepted = running else { return XCTFail("opening") }
         let opening = await authority.observationSnapshot(forTargetEndpoint: target)
         XCTAssertEqual(opening?.snapshot.status, .running)
-        XCTAssertEqual(opening?.runFacts, initial)
-        let quiet = try XCTUnwrap(AgentRunQuietFacts(settledThrough: 9, ordinaryThrough: 8))
-        _ = await authority.publishTargetSnapshot(endpoint: target, snapshot: makeSnapshot(sessionID: target.sessionID), sourcePublicationSequence: 13, runFacts: quiet)
-        let closing = await authority.observationSnapshot(forTargetEndpoint: target)
-        XCTAssertEqual(closing?.snapshot.status, .idle)
-        XCTAssertEqual(closing?.runFacts, quiet)
+        XCTAssertEqual(opening?.supplementalNeedsUser, false)
     }
 }

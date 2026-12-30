@@ -2,6 +2,7 @@ import Combine
 import Darwin
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -40,7 +41,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
         let successorConnectionID = UUID()
         await manager.debugInstallDirectAdmissionConnectionForTesting(
             connectionID: oldConnectionID,
-            connection: CancelledAttemptRouteTestConnection(),
+            connection: TestMCPServerConnection(),
             pendingClientID: clientName
         )
         let capturedGeneration = await MCPRoutingWaiter.generation(runID: observer.runID)
@@ -85,7 +86,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
 
         await manager.debugInstallDirectAdmissionConnectionForTesting(
             connectionID: successorConnectionID,
-            connection: CancelledAttemptRouteTestConnection(),
+            connection: TestMCPServerConnection(),
             pendingClientID: clientName
         )
         let applied = await manager.debugApplyPendingPolicy(
@@ -252,7 +253,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             XCTAssertNotNil(viewModel.linkExecutionRuntime.agentSessionLinkPromptContext(for: session), "prompt gate")
             XCTAssertTrue(
                 AgentSessionLinkExecutionRuntime.agentSessionLinkPeriodicWakeSessionIsIdle(session),
-                "idle: \(AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(session: session, endpointMatchesGrant: true, isClosing: false))"
+                "idle: \(AgentSessionLinkDeliveryReadiness.snapshot(session: session, endpointMatchesGrant: true, isClosing: false))"
             )
             XCTAssertTrue(viewModel.linkExecutionRuntime.agentSessionLinkPeriodicWakeIsEligible(session, endpoint: observer.endpoint), "periodic eligibility")
             viewModel.linkExecutionRuntime.agentSessionLinkReconcilePeriodicWake(for: observer.endpoint)
@@ -364,7 +365,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             }
             await manager.debugInstallDirectAdmissionConnectionForTesting(
                 connectionID: consumedConnectionID,
-                connection: CancelledAttemptRouteTestConnection(),
+                connection: TestMCPServerConnection(),
                 pendingClientID: clientName
             )
             // Consume the lease's first one-shot policy on the old process's child, then retire it.
@@ -391,7 +392,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             XCTAssertEqual(replacementPolicies.count(where: { $0.runID == runID }), 1)
             await manager.debugInstallDirectAdmissionConnectionForTesting(
                 connectionID: successorConnectionID,
-                connection: CancelledAttemptRouteTestConnection(),
+                connection: TestMCPServerConnection(),
                 pendingClientID: clientName
             )
             let waiter = Task {
@@ -814,38 +815,38 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             let secondCandidate = try XCTUnwrap(second.agentModeViewModel.agentSessionLinkCandidates(isWindowClosing: false).first)
 
             func assertQueries(_ label: String, file: StaticString = #filePath, line: UInt = #line) throws {
-                let full = manager.agentSessionLinkCandidates()
-                let cheap = manager.agentSessionLinkCandidates(includeLocation: false)
+                let full = manager.sessionLinkHost.agentSessionLinkCandidates()
+                let cheap = manager.sessionLinkHost.agentSessionLinkCandidates(includeLocation: false)
                 let expectedCheap = try full.map { candidate in
-                    try XCTUnwrap(manager.agentSessionLinkCandidate(for: candidate.domainEndpoint, includeLocation: false))
+                    try XCTUnwrap(manager.sessionLinkHost.agentSessionLinkCandidate(for: candidate.domainEndpoint, includeLocation: false))
                 }
                 XCTAssertEqual(cheap, expectedCheap, "Cheap discovery keeps every non-location field: \(label)", file: file, line: line)
-                let census = manager.agentSessionLinkCandidates(forSessionIDs: [sessionID, absentID], includeLocation: true)
+                let census = manager.sessionLinkHost.agentSessionLinkCandidates(forSessionIDs: [sessionID, absentID], includeLocation: true)
                 XCTAssertEqual(census[sessionID], full, label, file: file, line: line)
                 XCTAssertEqual(census[absentID], [], "Known absence stays explicit: \(label)", file: file, line: line)
                 for candidate in full {
-                    XCTAssertEqual(manager.agentSessionLinkCandidate(for: candidate.domainEndpoint, includeLocation: true), candidate, label, file: file, line: line)
-                    let narrow = try XCTUnwrap(manager.agentSessionLinkCandidate(for: candidate.domainEndpoint, includeLocation: false))
+                    XCTAssertEqual(manager.sessionLinkHost.agentSessionLinkCandidate(for: candidate.domainEndpoint, includeLocation: true), candidate, label, file: file, line: line)
+                    let narrow = try XCTUnwrap(manager.sessionLinkHost.agentSessionLinkCandidate(for: candidate.domainEndpoint, includeLocation: false))
                     XCTAssertNil(narrow.locationLabel)
                     XCTAssertEqual(narrow.displayName, candidate.displayName)
                     XCTAssertEqual(narrow.providerDisplayName, candidate.providerDisplayName)
                     XCTAssertEqual(narrow.restorationReadiness, candidate.restorationReadiness)
                 }
                 for old in [firstCandidate, secondCandidate] where !full.contains(where: { $0.domainEndpoint == old.domainEndpoint }) {
-                    XCTAssertNil(manager.agentSessionLinkCandidate(for: old.domainEndpoint, includeLocation: true), label)
+                    XCTAssertNil(manager.sessionLinkHost.agentSessionLinkCandidate(for: old.domainEndpoint, includeLocation: true), label)
                 }
             }
 
-            XCTAssertNil(manager.agentSessionLinkModelCandidate(for: firstCandidate.domainEndpoint))
-            XCTAssertNil(manager.agentSessionLinkModelCandidate(for: secondCandidate.domainEndpoint), "No model command may elect one conflicting writer")
+            XCTAssertNil(manager.sessionLinkHost.agentSessionLinkModelCandidate(for: firstCandidate.domainEndpoint))
+            XCTAssertNil(manager.sessionLinkHost.agentSessionLinkModelCandidate(for: secondCandidate.domainEndpoint), "No model command may elect one conflicting writer")
             try assertQueries("Both routable windows retain the shared UUID")
-            XCTAssertEqual(manager.agentSessionLinkCandidates().count, 2)
+            XCTAssertEqual(manager.sessionLinkHost.agentSessionLinkCandidates().count, 2)
             manager.allWindows = [first, first, second]
             try assertQueries("Ambiguous window ID fails closed without hiding the other window")
-            XCTAssertEqual(manager.agentSessionLinkCandidates(), [secondCandidate])
+            XCTAssertEqual(manager.sessionLinkHost.agentSessionLinkCandidates(), [secondCandidate])
             manager.allWindows = [first, second]
             try assertQueries("Removing ambiguity restores both exact incarnations")
-            XCTAssertEqual(manager.agentSessionLinkCandidates(), [firstCandidate, secondCandidate])
+            XCTAssertEqual(manager.sessionLinkHost.agentSessionLinkCandidates(), [firstCandidate, secondCandidate])
             let vm = first.agentModeViewModel
             let workspace = first.workspaceManager
             let session = try XCTUnwrap(vm.sessions[firstCandidate.tabID])
@@ -858,17 +859,17 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             duplicate.testInstallPersistentSessionBinding(sessionID: sessionID)
             duplicate.hasLoadedPersistedState = true
             try assertQueries("Duplicate UUID in distinct tabs and windows")
-            XCTAssertEqual(manager.agentSessionLinkCandidates().count, 3)
+            XCTAssertEqual(manager.sessionLinkHost.agentSessionLinkCandidates().count, 3)
             workspace.workspaces[0].composeTabs[0].name = "Renamed real tab"
             try assertQueries("Metadata rename")
-            XCTAssertEqual(manager.agentSessionLinkCandidate(for: firstCandidate.domainEndpoint, includeLocation: false)?.displayName, "Renamed real tab")
+            XCTAssertEqual(manager.sessionLinkHost.agentSessionLinkCandidate(for: firstCandidate.domainEndpoint, includeLocation: false)?.displayName, "Renamed real tab")
             session.hasLoadedPersistedState = false
             try assertQueries("Unloaded runtime remains in discovery")
-            XCTAssertEqual(manager.agentSessionLinkCandidate(for: firstCandidate.domainEndpoint, includeLocation: false)?.hasLoadedPersistedState, false)
+            XCTAssertEqual(manager.sessionLinkHost.agentSessionLinkCandidate(for: firstCandidate.domainEndpoint, includeLocation: false)?.hasLoadedPersistedState, false)
             session.hasLoadedPersistedState = true
             let transition = session.beginPersistentBindingTransition()
             try assertQueries("Current pending binding generation")
-            XCTAssertNil(manager.agentSessionLinkCandidate(for: firstCandidate.domainEndpoint, includeLocation: false))
+            XCTAssertNil(manager.sessionLinkHost.agentSessionLinkCandidate(for: firstCandidate.domainEndpoint, includeLocation: false))
             session.finishPersistentBindingTransition(generation: transition)
             _ = vm.test_installPersistentSessionBinding(sessionID: sessionID, on: session)
             try assertQueries("Same-UUID rebind rejects old endpoint")
@@ -879,21 +880,21 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             let active = workspace.activeWorkspace
             workspace.activeWorkspace = nil
             try assertQueries("Inactive workspace")
-            XCTAssertEqual(manager.agentSessionLinkCandidates(), [secondCandidate])
+            XCTAssertEqual(manager.sessionLinkHost.agentSessionLinkCandidates(), [secondCandidate])
             workspace.activeWorkspace = active
             try assertQueries("Reactivation")
             workspace.workspaces[0].composeTabs.append(workspace.workspaces[0].composeTabs[0])
-            let duplicateTabs = manager.agentSessionLinkCandidates()
+            let duplicateTabs = manager.sessionLinkHost.agentSessionLinkCandidates()
             XCTAssertEqual(duplicateTabs.count, 3)
-            XCTAssertEqual(manager.agentSessionLinkCandidates(forSessionIDs: [sessionID], includeLocation: true)[sessionID], duplicateTabs)
-            XCTAssertNil(manager.agentSessionLinkCandidate(for: firstCandidate.domainEndpoint, includeLocation: true), "Exact model routing remains strict while census preserves ambiguity")
+            XCTAssertEqual(manager.sessionLinkHost.agentSessionLinkCandidates(forSessionIDs: [sessionID], includeLocation: true)[sessionID], duplicateTabs)
+            XCTAssertNil(manager.sessionLinkHost.agentSessionLinkCandidate(for: firstCandidate.domainEndpoint, includeLocation: true), "Exact model routing remains strict while census preserves ambiguity")
             workspace.workspaces[0].composeTabs.removeLast()
             try assertQueries("Repair tab ambiguity")
             workspace.workspaces.append(workspace.workspaces[0])
-            let duplicateWorkspaces = manager.agentSessionLinkCandidates()
+            let duplicateWorkspaces = manager.sessionLinkHost.agentSessionLinkCandidates()
             XCTAssertEqual(duplicateWorkspaces.count, 3)
-            XCTAssertEqual(manager.agentSessionLinkCandidates(forSessionIDs: [sessionID], includeLocation: true)[sessionID], duplicateWorkspaces, "A discarded corrupt occurrence must never turn the other window into unique provenance")
-            XCTAssertNil(manager.agentSessionLinkCandidate(for: firstCandidate.domainEndpoint, includeLocation: true))
+            XCTAssertEqual(manager.sessionLinkHost.agentSessionLinkCandidates(forSessionIDs: [sessionID], includeLocation: true)[sessionID], duplicateWorkspaces, "A discarded corrupt occurrence must never turn the other window into unique provenance")
+            XCTAssertNil(manager.sessionLinkHost.agentSessionLinkCandidate(for: firstCandidate.domainEndpoint, includeLocation: true))
         }
 
         func testModelCallerUsesInstalledRouteAndNeverRepairsColdOrStaleContext() async throws {
@@ -944,7 +945,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             let sessionID = try installRestoredBinding(on: target, in: vm)
             let identity = try XCTUnwrap(vm.agentSessionLinkModelIdentity(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID))
             let endpoint = try XCTUnwrap(identity.monitorEndpoint(windowID: window.windowID))
-            let host = WindowStatesManager.shared
+            let host = WindowStatesManager.shared.sessionLinkHost
             let candidate = try XCTUnwrap(host.agentSessionLinkModelCandidate(for: endpoint))
             let authority = DomainAgentSessionLinkAuthority(identity: DomainRuntimeIdentity(
                 runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date()
@@ -957,18 +958,22 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             ) else { return XCTFail("Expected activated link") }
             let bridge = AgentSessionLinkRuntimeBridge(authority: authority, host: host, toolAdvertisementInvalidator: { _ in })
             let available = expectation(description: "Cached Claude availability")
-            let subscription = window.apiSettingsViewModel.$agentAvailability.first { $0.claudeCodeAvailable }.sink { _ in available.fulfill() }
+            let subscription = window.apiSettingsViewModel.events.agentAvailabilityChanges.first { $0.claudeCodeAvailable }.sink { _ in available.fulfill() }
             window.apiSettingsViewModel.isClaudeCodeConnected = true
             await fulfillment(of: [available], timeout: 2)
             subscription.cancel()
-            let raw = "routing-test-model:high"
-            AgentModelCatalogRuntime.shared.record([
-                AgentModelOption(rawValue: raw, displayName: "Routing test", description: nil, isPlaceholderDefault: false, isProviderDefault: false)
-            ], for: .claudeCode, generation: AgentModelCatalogRuntime.shared.productionGeneration(for: .claudeCode))
             defer {
                 target.saveDebounceTask?.cancel()
                 AgentModelCatalogRuntime.shared.invalidate(.claudeCode)
             }
+            // Window refreshes can republish the catalogue during either authority hop.
+            // Use an actual advertised option so that publication keeps the request valid.
+            let offered = AgentModelCatalog.options(
+                for: .claudeCode, availability: host.agentSessionLinkModelAvailability(windowID: window.windowID)
+            )
+            let raw = try XCTUnwrap(offered.first {
+                !$0.isPlaceholderDefault && !$0.isProviderDefault && $0.rawValue != target.selectedModelRaw
+            }?.rawValue)
             let service = AgentSessionLinkMCPToolService(
                 toolName: MCPWindowToolName.agentSessionLink,
                 captureRequestMetadata: { .init(connectionID: fixture.connectionID, clientName: self.clientName, windowID: window.windowID, runPurpose: .agentModeRun) },
@@ -990,7 +995,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             let before = target.saveRequestGeneration
             let response = try await service.execute(args: args)
             guard case let .object(payload) = response else { return XCTFail("Expected receipt") }
-            XCTAssertEqual(payload["result"], .string("accepted"))
+            XCTAssertEqual(payload["result"], .string("accepted"), "set_model refusal: \(payload["code"]?.stringValue ?? "unknown")")
             XCTAssertEqual(target.selectedModelRaw, raw)
             XCTAssertEqual(target.saveRequestGeneration, before + 1)
             XCTAssertNil(target.runID)
@@ -1117,7 +1122,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             await manager.registerExpectedAgentPID(getpid(), for: clientName, runID: runID)
             await manager.debugInstallDirectAdmissionConnectionForTesting(
                 connectionID: connectionID,
-                connection: CancelledAttemptRouteTestConnection(),
+                connection: TestMCPServerConnection(),
                 pendingClientID: clientName
             )
             if assertModelRoutePending { await manager.debugSuspendNextPendingPolicyCommit() }
@@ -1376,54 +1381,6 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
         }
     #endif
 }
-
-#if DEBUG
-    private actor CancelledAttemptRouteTestConnection: MCPServerConnection {
-        nonisolated var isFilesystemBacked: Bool {
-            false
-        }
-
-        nonisolated var connectionFolderURL: URL? {
-            nil
-        }
-
-        nonisolated var capabilityToken: String? {
-            nil
-        }
-
-        func start(approvalHandler _: @escaping (MCP.Client.Info) async -> Bool) async throws {}
-        func stop() async {}
-        func abortForExecutionWatchdog(context _: MCPExecutionWatchdogTerminalContext) async {}
-        func notifyToolListChanged() async {}
-        func connectionState() -> ConnectionStateSnapshot {
-            .ready
-        }
-
-        func isViableForRetention() -> Bool {
-            true
-        }
-
-        func secondsSinceLastActivity() async -> TimeInterval {
-            0
-        }
-
-        func transportIngressSnapshot() async -> MCPTransportIngressSnapshot? {
-            nil
-        }
-
-        func responseDeliverySnapshot() async -> MCPResponseDeliverySnapshot? {
-            nil
-        }
-
-        func terminate(reason _: TerminationReason, message _: String?) async {}
-        func sendProgress(
-            tool _: String,
-            kind _: RepoPromptProgressKind,
-            stage _: String,
-            message _: String
-        ) async {}
-    }
-#endif
 
 private actor ReplacementPolicyHookCounter {
     private var installs = 0

@@ -8,6 +8,7 @@
 import AppKit
 import Combine
 import Foundation
+import Observation
 
 // MARK: - Onboarding Step
 
@@ -62,31 +63,32 @@ enum AgentOnboardingStep: String, CaseIterable, Identifiable {
 // MARK: - Agent Onboarding Wizard ViewModel
 
 @MainActor
-final class AgentOnboardingWizardViewModel: ObservableObject {
-    // MARK: - Published State
+@Observable
+final class AgentOnboardingWizardViewModel {
+    // MARK: - Observed State
 
-    @Published private(set) var steps: [AgentOnboardingStep] = []
-    @Published var currentStepIndex: Int = 0
-    @Published private(set) var providerStatus: ProviderStatusSnapshot?
+    private(set) var steps: [AgentOnboardingStep] = []
+    var currentStepIndex: Int = 0
+    private(set) var providerStatus: ProviderStatusSnapshot?
 
     // Inline provider testing
-    @Published var isLoadingClaudeCode = false
-    @Published var isLoadingCodex = false
-    @Published var isLoadingOpenCode = false
-    @Published var isLoadingCursor = false
-    @Published var isLoadingGrokBuild = false
+    var isLoadingClaudeCode = false
+    var isLoadingCodex = false
+    var isLoadingOpenCode = false
+    var isLoadingCursor = false
+    var isLoadingGrokBuild = false
 
     // MCP & CLI installers
-    @Published var cliInstallStatus: CLIPathInstaller.InstallationStatus = .notInstalled
-    @Published var claudeRPInstallStatus: CLIPathInstaller.ClaudeRPInstallationStatus = .notInstalled
-    @Published var installFeedback: String?
-    @Published var installFeedbackIsError = false
+    var cliInstallStatus: CLIPathInstaller.InstallationStatus = .notInstalled
+    var claudeRPInstallStatus: CLIPathInstaller.ClaudeRPInstallationStatus = .notInstalled
+    var installFeedback: String?
+    var installFeedbackIsError = false
 
     // MARK: - Dependencies
 
     private let engine: AutoRecommendationEngine
-    private weak var apiSettingsViewModel: APISettingsViewModel?
-    private var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored private weak var apiSettingsViewModel: APISettingsViewModel?
+    @ObservationIgnored private var cancellables = Set<AnyCancellable>()
 
     // MARK: - Computed Properties
 
@@ -109,10 +111,6 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
         currentStepIndex > 0
     }
 
-    var isLastStep: Bool {
-        currentStepIndex == steps.count - 1
-    }
-
     // MARK: - Initialization
 
     init(
@@ -130,26 +128,11 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
     // MARK: - Subscriptions
 
     private func setupSubscriptions() {
-        // React to provider connection changes
-        if let api = apiSettingsViewModel {
-            Publishers.MergeMany(
-                api.$isClaudeCodeConnected.map { _ in () }.eraseToAnyPublisher(),
-                api.$isCodexConnected.map { _ in () }.eraseToAnyPublisher(),
-                api.$isOpenCodeConnected.map { _ in () }.eraseToAnyPublisher(),
-                api.$isCursorConnected.map { _ in () }.eraseToAnyPublisher(),
-                api.$isGrokBuildConnected.map { _ in () }.eraseToAnyPublisher(),
-                api.$isAntigravityConnected.map { _ in () }.eraseToAnyPublisher(),
-                api.$isAntigravityRuntimeInstalled.map { _ in () }.eraseToAnyPublisher(),
-                api.$isTestingAntigravity.map { _ in () }.eraseToAnyPublisher(),
-                api.$antigravityError.map { _ in () }.eraseToAnyPublisher(),
-                api.$isOpenAIKeyValid.map { _ in () }.eraseToAnyPublisher()
-            )
+        guard let api = apiSettingsViewModel else { return }
+        api.events.onboardingProviderStatusChanges
             .debounce(for: .milliseconds(300), scheduler: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.refreshProviderStatus()
-            }
+            .sink { [weak self] _ in self?.refreshProviderStatus() }
             .store(in: &cancellables)
-        }
     }
 
     // MARK: - Refresh
@@ -208,42 +191,47 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
 
     // MARK: - Inline Provider Testing
 
+    /// The rows read live CLI state directly from `@Observable` API settings.
+    private var inlineProviderSettings: APISettingsViewModel? {
+        apiSettingsViewModel
+    }
+
     var claudeCodeConnected: Bool {
-        apiSettingsViewModel?.isClaudeCodeConnected ?? false
+        inlineProviderSettings?.isClaudeCodeConnected ?? false
     }
 
     var codexConnected: Bool {
-        apiSettingsViewModel?.isCodexConnected ?? false
+        inlineProviderSettings?.isCodexConnected ?? false
     }
 
     var openCodeConnected: Bool {
-        apiSettingsViewModel?.isOpenCodeConnected ?? false
+        inlineProviderSettings?.isOpenCodeConnected ?? false
     }
 
     var cursorConnected: Bool {
-        apiSettingsViewModel?.isCursorConnected ?? false
+        inlineProviderSettings?.isCursorConnected ?? false
     }
 
     var grokBuildConnected: Bool {
-        apiSettingsViewModel?.isGrokBuildConnected ?? false
+        inlineProviderSettings?.isGrokBuildConnected ?? false
     }
 
     var antigravityConnected: Bool {
-        apiSettingsViewModel?.isAntigravityConnected ?? false
+        inlineProviderSettings?.isAntigravityConnected ?? false
     }
 
     var antigravitySetupHint: String {
-        apiSettingsViewModel?.isAntigravityRuntimeInstalled == true
+        inlineProviderSettings?.isAntigravityRuntimeInstalled == true
             ? "Installed · check Google sign-in"
             : "Install and sign in with agy"
     }
 
     var isTestingAntigravity: Bool {
-        apiSettingsViewModel?.isTestingAntigravity ?? false
+        inlineProviderSettings?.isTestingAntigravity ?? false
     }
 
     var antigravityError: String? {
-        apiSettingsViewModel?.antigravityError
+        inlineProviderSettings?.antigravityError
     }
 
     func testAntigravity() {
@@ -254,23 +242,23 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
     }
 
     var claudeCodeError: String? {
-        apiSettingsViewModel?.claudeCodeError
+        inlineProviderSettings?.claudeCodeError
     }
 
     var codexError: String? {
-        apiSettingsViewModel?.codexError
+        inlineProviderSettings?.codexError
     }
 
     var openCodeError: String? {
-        apiSettingsViewModel?.openCodeError
+        inlineProviderSettings?.openCodeError
     }
 
     var cursorError: String? {
-        apiSettingsViewModel?.cursorError
+        inlineProviderSettings?.cursorError
     }
 
     var grokBuildError: String? {
-        apiSettingsViewModel?.grokBuildError
+        inlineProviderSettings?.grokBuildError
     }
 
     func testClaudeCode() {
@@ -354,13 +342,15 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
             MCPIntegrationHelper.installInVSCode()
             showInstallFeedback("VS Code configured")
         case "Codex CLI":
-            let result = MCPIntegrationHelper.installInCodex()
-            showInstallFeedback(
-                result.success
-                    ? (result.wasAlreadyPresent ? "Codex already configured" : "Codex configured")
-                    : (result.errorMessage ?? "Codex config failed"),
-                isError: !result.success
-            )
+            Task { @MainActor in
+                let result = await MCPIntegrationHelper.installInCodex()
+                showInstallFeedback(
+                    result.success
+                        ? (result.wasAlreadyPresent ? "Codex already configured" : "Codex configured")
+                        : (result.errorMessage ?? "Codex config failed"),
+                    isError: !result.success
+                )
+            }
         case "OpenCode":
             let result = MCPIntegrationHelper.installInOpenCode()
             showInstallFeedback(result.success ? (result.wasAlreadyPresent ? "OpenCode already configured" : "OpenCode configured") : "OpenCode config failed", isError: !result.success)
@@ -405,16 +395,6 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
         }
     }
 
-    func installGlobalSkills() {
-        let count = MCPIntegrationHelper.installAgentsSkills(useCLIVariant: false)
-        showInstallFeedback(count > 0 ? "Skills installed to ~/.agents/skills" : "Install failed", isError: count == 0)
-    }
-
-    func installCodexSkills() {
-        let count = MCPIntegrationHelper.installCodexCommands(useCLIVariant: false)
-        showInstallFeedback(count > 0 ? "Codex skills installed" : "Install failed", isError: count == 0)
-    }
-
     func showInstallFeedbackPublic(_ message: String, isError: Bool = false) {
         showInstallFeedback(message, isError: isError)
     }
@@ -437,36 +417,6 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
     }
 
     // MARK: - Deep-Link Helpers
-
-    func openCLIProviders(windowID: Int? = nil) {
-        var userInfo: [String: Any] = [:]
-        if let id = windowID { userInfo["windowID"] = id }
-        NotificationCenter.default.post(name: .showCLIProvidersTab, object: nil, userInfo: userInfo)
-    }
-
-    func openMCPSettings(windowID: Int? = nil) {
-        var userInfo: [String: Any] = [:]
-        if let id = windowID { userInfo["windowID"] = id }
-        NotificationCenter.default.post(name: .showMCPSettingsTab, object: nil, userInfo: userInfo)
-    }
-
-    func openContextBuilderSettings(windowID: Int? = nil) {
-        var userInfo: [String: Any] = [:]
-        if let id = windowID { userInfo["windowID"] = id }
-        NotificationCenter.default.post(name: .showContextBuilderSettingsTab, object: nil, userInfo: userInfo)
-    }
-
-    func openUpdatesSettings(windowID: Int? = nil) {
-        var userInfo: [String: Any] = [:]
-        if let id = windowID { userInfo["windowID"] = id }
-        NotificationCenter.default.post(name: .showLicenseUpdatesTab, object: nil, userInfo: userInfo)
-    }
-
-    func openDocsPage() {
-        if let url = URL(string: "https://repoprompt.com/docs") {
-            NSWorkspace.shared.open(url)
-        }
-    }
 
     func openWorkflowDocs() {
         if let url = URL(string: "https://repoprompt.com/docs#s=workflows") {

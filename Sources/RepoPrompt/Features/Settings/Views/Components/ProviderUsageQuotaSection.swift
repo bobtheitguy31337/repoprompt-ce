@@ -1,8 +1,10 @@
 import AppKit
-import Combine
+import Observation
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
 import RepoPromptProviderQuota
 import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 import SwiftUI
 
 // SEARCH-HELPER: provider usage limits settings UI, account quota section, observe-only,
@@ -37,15 +39,6 @@ enum ProviderQuotaSettingsTarget: Hashable {
     }
 }
 
-/// Settings writes to the master switch must reach the one runtime shared by every window.
-/// Swappable so MCP/settings tests can assert transitions without a runtime.
-@MainActor
-enum UsageLimitsDisplayRuntimeBridge {
-    static var applyEnabled: (Bool) -> Void = { enabled in
-        WindowStatesManager.shared.providerQuotaRuntime.applyUsageDisplayEnabled(enabled)
-    }
-}
-
 // MARK: - Pure configuration primitives (unit-tested)
 
 struct ProviderUsageConsentCopy: Equatable {
@@ -70,7 +63,7 @@ struct ProviderUsageSectionConfiguration {
     var setupRequired = false
     var completeSetup: (@MainActor () async throws -> Void)?
 
-    static let observeOnlyLine = "Read-only. Never changes which model runs."
+    static let observeOnlyLine = "Read-only plan limits. Used by Usage Balancing only when you turn it on."
 
     static let claudeConsent = ProviderUsageConsentCopy(
         title: "Connect Claude usage?",
@@ -86,10 +79,11 @@ struct ProviderUsageDiagnosticsToggle {
 
 /// User-confirmed setup only. Preparing files is not collection and cannot certify readiness.
 @MainActor
-final class ClaudeUsageSetupAction: ObservableObject {
-    @Published var script: URL?
-    @Published var error: String?
-    @Published private(set) var isOpening = false
+@Observable
+final class ClaudeUsageSetupAction {
+    var script: URL?
+    var error: String?
+    private(set) var isOpening = false
 
     var manualCommand: String? {
         script.map { "/bin/zsh '" + $0.path.replacingOccurrences(of: "'", with: "'\\''") + "'" }
@@ -140,9 +134,9 @@ struct ProviderUsageQuotaSection: View {
     @State private var showsConsent = false
     @State private var showsDetails = false
     @State private var showsSetup = false
-    @StateObject private var setup = ClaudeUsageSetupAction()
-    @ObservedObject private var store: ProviderQuotaUIStore
-    @ObservedObject private var settingsStore = GlobalSettingsStore.shared
+    @State private var setup = ClaudeUsageSetupAction()
+    private let store: ProviderQuotaUIStore
+    private let settingsStore = GlobalSettingsStore.shared
 
     @MainActor
     init(
@@ -154,13 +148,20 @@ struct ProviderUsageQuotaSection: View {
         self.provider = provider
         self.style = style
         self.openSettings = openSettings
-        let runtime = WindowStatesManager.shared.providerQuotaRuntime
-        let providerStore = switch provider {
-        case .codex: runtime.codexUI
-        case .claude: runtime.claudeUI
-        case .antigravity: runtime.antigravityUI
+        let resolvedStore: ProviderQuotaUIStore
+        if let store {
+            resolvedStore = store
+        } else {
+            guard let runtime = SettingsProviderRuntimeAccess.quota else {
+                preconditionFailure("SettingsProviderRuntimeAccess must be wired before presenting ProviderUsageQuotaSection without an explicit store")
+            }
+            resolvedStore = switch provider {
+            case .codex: runtime.codexQuotaUI
+            case .claude: runtime.claudeQuotaUI
+            case .antigravity: runtime.antigravityQuotaUI
+            }
         }
-        _store = ObservedObject(wrappedValue: store ?? providerStore)
+        self.store = resolvedStore
     }
 
     var body: some View {
@@ -230,7 +231,7 @@ struct ProviderUsageQuotaSection: View {
         .onAppear {
             if provider == .claude {
                 // Resolved once per appearance, never from the body.
-                claudeProfileID = WindowStatesManager.shared.providerQuotaRuntime.currentClaudeUsageProfileID
+                claudeProfileID = SettingsProviderRuntimeAccess.claudeUsage?.currentClaudeUsageProfileID
             }
             store.activate(surfaceID: surfaceID)
         }
@@ -314,8 +315,8 @@ struct ProviderUsageQuotaSection: View {
         case .antigravity:
             return ProviderUsageSectionConfiguration(
                 displayName: "Google Antigravity",
-                sourceSentence: "Reads the signed-in Antigravity CLI’s status line when you click Refresh.",
-                detailLines: ["Requires agy and a Google sign-in in the CLI. Managed ACP-only installations cannot read these limits.", "These readings are for the CLI’s account, which may differ from your Agent Mode account. Percentages and reset times are kept in memory until you disconnect or quit."],
+                sourceSentence: "Runs agy usage --json when you click Refresh.",
+                detailLines: ["Requires agy 1.5.22 or newer and a Google sign-in in the CLI. Managed ACP alone cannot supply these limits.", "These readings are for the CLI’s account, which may differ from your Agent Mode account. Percentages and reset times are kept in memory until you disconnect or quit."],
                 sourceState: settingsStore.antigravityUsageQuotaEnabled() ? .active(deactivateTitle: "Disconnect") : .inactive(
                     activateTitle: "Connect Antigravity usage…",
                     explanation: "Connect the Antigravity CLI to check its weekly and five-hour limits.",
@@ -323,11 +324,11 @@ struct ProviderUsageQuotaSection: View {
                 ),
                 consent: ProviderUsageConsentCopy(
                     title: "Connect Antigravity usage?",
-                    message: "Refresh briefly starts your installed agy in a temporary folder. The CLI can load its normal global configuration and contact Google. RepoPrompt does not read login credentials, send prompts, or change your CLI settings. Nothing runs automatically.",
+                    message: "Refresh checks your installed agy for support and runs agy usage --json in a temporary folder. The CLI can load its global configuration and contact Google using its own sign-in, which may differ from Agent Mode. RepoPrompt does not read credentials, send prompts, or change CLI settings. Nothing runs automatically.",
                     confirmTitle: "Connect Antigravity usage"
                 ),
-                activateSource: { WindowStatesManager.shared.providerQuotaRuntime.applyAntigravityUsageEnabled(true) },
-                deactivateSource: { WindowStatesManager.shared.providerQuotaRuntime.applyAntigravityUsageEnabled(false) },
+                activateSource: { SettingsProviderRuntimeAccess.quota?.applyAntigravityUsageEnabled(true) },
+                deactivateSource: { SettingsProviderRuntimeAccess.quota?.applyAntigravityUsageEnabled(false) },
                 diagnosticsToggle: nil
             )
         case .claude:
@@ -348,11 +349,11 @@ struct ProviderUsageQuotaSection: View {
                     currentProfileID: claudeProfileID
                 ),
                 consent: ProviderUsageSectionConfiguration.claudeConsent,
-                activateSource: { WindowStatesManager.shared.providerQuotaRuntime.connectClaudeUsage(startReading: false) },
+                activateSource: { SettingsProviderRuntimeAccess.claudeUsage?.connectClaudeUsage(startReading: false) },
                 deactivateSource: {
                     setup.script = nil
                     setup.error = nil
-                    WindowStatesManager.shared.providerQuotaRuntime.disconnectClaudeUsage()
+                    SettingsProviderRuntimeAccess.claudeUsage?.disconnectClaudeUsage()
                 },
                 diagnosticsToggle: ProviderUsageDiagnosticsToggle(
                     title: "Record rate-limit events from Claude runs (diagnostics)",
@@ -364,9 +365,19 @@ struct ProviderUsageQuotaSection: View {
                         }
                     )
                 ),
-                prepareSetup: { try await WindowStatesManager.shared.providerQuotaRuntime.prepareClaudeUsageSetup() },
+                prepareSetup: {
+                    guard let runtime = SettingsProviderRuntimeAccess.claudeUsage else {
+                        throw ProviderQuotaReadError.needsConsent
+                    }
+                    return try await runtime.prepareClaudeUsageSetup()
+                },
                 setupRequired: settingsStore.claudeCLIUsageGrant()?.isReady == false,
-                completeSetup: { try await WindowStatesManager.shared.providerQuotaRuntime.completeClaudeUsageSetup() }
+                completeSetup: {
+                    guard let runtime = SettingsProviderRuntimeAccess.claudeUsage else {
+                        throw ProviderQuotaReadError.needsConsent
+                    }
+                    try await runtime.completeClaudeUsageSetup()
+                }
             )
         }
     }

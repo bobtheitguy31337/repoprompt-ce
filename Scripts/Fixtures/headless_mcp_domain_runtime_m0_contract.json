@@ -26,10 +26,10 @@
       "agent_explore": ["start", "poll", "wait", "cancel"],
       "agent_run": ["start", "poll", "wait", "cancel", "steer", "respond"],
       "agent_manage": ["list_agents", "list_sessions", "get_log", "extract_handoff", "handoff", "create_session", "resume_session", "stop_session", "cleanup_sessions", "list_workflows"],
-      "agent_session_link": ["list", "poll", "wait", "read", "send", "cancel_pending_send", "set_waiting_on", "snooze_auto_wake", "request_attention", "get_interaction", "respond", "steer"],
+      "agent_session_link": ["list", "poll", "wait", "read", "send", "set_waiting_on", "snooze_auto_wake", "request_attention", "get_interaction", "respond", "steer"],
       "history": ["list_sessions", "search", "time", "get_session"]
     },
-    "canonical_discriminated_action_count": 98,
+    "canonical_discriminated_action_count": 97,
     "actionless_tool_count": 12,
     "actionless_tools": {
       "get_code_structure": {
@@ -174,7 +174,7 @@
         "behavior": "source_declares_typed_invalid_params",
         "error_type": "MCPError.invalidParams",
         "source_evidence": {
-          "path": "Sources/RepoPrompt/Infrastructure/MCP/MCPOracleToolService.swift",
+          "path": "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPPhysicalOracleToolService.swift",
           "marker": "oracle_utils requires an 'op' parameter.",
           "type_marker": "MCPError.invalidParams"
         }
@@ -241,7 +241,7 @@
         "behavior": "source_declares_typed_error_reply",
         "error_type": "HistoryToolReply.error(HistoryErrorReply)",
         "source_evidence": {
-          "path": "Sources/RepoPrompt/Features/AgentMode/History/HistoryMCPToolService.swift",
+          "path": "Sources/RepoPromptAgentRuntime/History/HistoryMCPToolService.swift",
           "marker": "Missing or empty required parameter 'op'",
           "type_marker": ".error(HistoryErrorReply("
         }
@@ -348,7 +348,7 @@
     "presenter_loss": "default_deny"
   },
   "main_actor": {
-    "mcp_local_declaration_count": 44,
+    "mcp_local_declaration_count": 46,
     "mcp_local_declaration_sites": [
       {
         "path": "Sources/RepoPrompt/Infrastructure/MCP/Agent/AgentExploreMCPToolService.swift",
@@ -415,9 +415,19 @@
         "symbol": "MCPExternalEventsMonitor"
       },
       {
-        "path": "Sources/RepoPrompt/Infrastructure/MCP/MCPOracleToolService.swift",
+        "path": "Sources/RepoPrompt/Infrastructure/MCP/AppShared/MCPHostRouteResources.swift",
+        "kind": "protocol",
+        "symbol": "MCPDiscoveryRegistration"
+      },
+      {
+        "path": "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPPhysicalContextBuilderToolService.swift",
+        "kind": "enum",
+        "symbol": "MCPPhysicalContextBuilderToolService"
+      },
+      {
+        "path": "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPPhysicalOracleToolService.swift",
         "kind": "struct",
-        "symbol": "MCPOracleToolService"
+        "symbol": "MCPPhysicalOracleToolService"
       },
       {
         "path": "Sources/RepoPrompt/Infrastructure/MCP/Policies/MCPGitArtifactAdvertisementRegistry.swift",
@@ -445,7 +455,7 @@
         "symbol": "StoredSelectionSource"
       },
       {
-        "path": "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPServerViewModel+TabContext.swift",
+        "path": "Sources/RepoPrompt/Infrastructure/MCP/AppShared/ContextBuilderTeardownPublication.swift",
         "kind": "class",
         "symbol": "ContextBuilderTeardownPublicationCoordinator"
       },
@@ -663,11 +673,11 @@
     "reviewed_delegated_hops": {
       "evidence_status": "reviewed_non_executable_inventory",
       "tools": {
-        "oracle_utils": ["MCPOracleToolService"],
-        "ask_oracle": ["MCPOracleToolService"],
-        "oracle_send": ["MCPOracleToolService"],
-        "oracle_chat_log": ["MCPOracleToolService"],
-        "context_builder": ["ContextBuilderAgentViewModel"],
+        "oracle_utils": ["MCPPhysicalOracleToolService"],
+        "ask_oracle": ["MCPPhysicalOracleToolService"],
+        "oracle_send": ["MCPPhysicalOracleToolService"],
+        "oracle_chat_log": ["MCPPhysicalOracleToolService"],
+        "context_builder": ["MCPPhysicalContextBuilderToolService", "ContextBuilderAgentViewModel"],
         "agent_explore": ["AgentExploreMCPToolService"],
         "agent_run": ["AgentRunMCPToolService", "AgentExternalMCPRunStarter", "AgentMCPStartWorktreeCoordinator"],
         "agent_manage": ["AgentManageMCPToolService"],

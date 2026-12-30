@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 @testable import RepoPromptMCPServer
 @_spi(TestSupport) @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -618,8 +619,11 @@ final class LiveWindowEndpointHost: AgentSessionLinkEndpointHost {
         }
     }
 
-    func agentSessionLinkRunFacts(for candidate: AgentSessionLinkEndpointCandidate, capturedStatus: DomainAgentSessionLinkStatus) -> AgentRunQuietFacts? {
-        viewModelsByWindowID[candidate.windowID]?.agentSessionLinkRunFacts(for: candidate, capturedStatus: capturedStatus)
+    func agentSessionLinkSupplementalNeedsUser(for candidate: AgentSessionLinkEndpointCandidate) -> Bool? {
+        guard let runtime = viewModelsByWindowID[candidate.windowID]?.linkExecutionRuntime,
+              case let .success(writer) = runtime.transcriptWriter(for: candidate)
+        else { return nil }
+        return AgentSessionLinkObservationProjection.supplementalNeedsUser(for: writer.session)
     }
 
     func agentSessionLinkObservationSnapshot(
@@ -648,36 +652,32 @@ final class LiveWindowEndpointHost: AgentSessionLinkEndpointHost {
         viewModelsByWindowID[candidate.windowID]?.agentSessionLinkStatusProjection(for: candidate)
     }
 
-    func agentSessionLinkAutoWakeOnUpdatesEnabled(
+    func agentSessionLinkAutoWakeSelection(
         for candidate: AgentSessionLinkEndpointCandidate
-    ) -> Bool {
-        viewModelsByWindowID[candidate.windowID]?
-            .agentSessionLinkAutoWakeOnUpdatesEnabled(for: candidate) ?? false
-    }
-
-    func agentSessionLinkAutoWakeTargetSessionIDs(
-        for candidate: AgentSessionLinkEndpointCandidate
-    ) -> Set<UUID> {
-        viewModelsByWindowID[candidate.windowID]?
-            .agentSessionLinkAutoWakeTargetSessionIDs(for: candidate) ?? []
+    ) -> AgentSessionLinkAutoWakeSelection {
+        guard let viewModel = viewModelsByWindowID[candidate.windowID] else { return .disabled }
+        return AgentSessionLinkAutoWakeSelection(
+            enabled: viewModel.agentSessionLinkAutoWakeOnUpdatesEnabled(for: candidate),
+            targetSessionIDs: viewModel.agentSessionLinkAutoWakeTargetSessionIDs(for: candidate)
+        )
     }
 
     @discardableResult
-    func agentSessionLinkSetAutoWakeOnUpdatesEnabled(
-        _ enabled: Bool,
+    func agentSessionLinkSetWakePolicy(
+        _ change: AgentSessionLinkExecutionRuntime.WakePolicyChange,
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
-        owningViewModel(for: endpoint)?
-            .agentSessionLinkSetAutoWakeOnUpdatesEnabled(enabled, for: endpoint) ?? false
-    }
-
-    @discardableResult
-    func agentSessionLinkSetAutoWakeTargetSessionIDs(
-        _ targetSessionIDs: Set<UUID>,
-        for endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) -> Bool {
-        owningViewModel(for: endpoint)?
-            .agentSessionLinkSetAutoWakeTargetSessionIDs(targetSessionIDs, for: endpoint) ?? false
+        guard let viewModel = owningViewModel(for: endpoint) else { return false }
+        return switch change {
+        case let .automaticUpdates(enabled):
+            viewModel.agentSessionLinkSetAutoWakeOnUpdatesEnabled(enabled, for: endpoint)
+        case let .selectedTargets(targetSessionIDs):
+            viewModel.agentSessionLinkSetAutoWakeTargetSessionIDs(targetSessionIDs, for: endpoint)
+        case let .routineInterval(enabled, seconds):
+            viewModel.agentSessionLinkSetRoutineWakeInterval(enabled: enabled, seconds: seconds, for: endpoint)
+        case let .periodicIdle(periodicChange):
+            viewModel.agentSessionLinkSetPeriodicIdleWake(periodicChange, for: endpoint)
+        }
     }
 
     @discardableResult
@@ -803,13 +803,6 @@ final class LiveWindowEndpointHost: AgentSessionLinkEndpointHost {
             targetEndpointIsLive: live.contains { $0.domainEndpoint == target },
             targetWindowIsClosing: viewModelsByWindowID[target.windowID] == nil
         )
-    }
-
-    func agentSessionLinkStartStopFence(for candidate: AgentSessionLinkEndpointCandidate) -> AgentRunStartStopFence? {
-        guard let viewModel = viewModelsByWindowID[candidate.windowID],
-              let session = viewModel.linkExecutionRuntime.agentSessionLinkLiveSession(matching: candidate)
-        else { return nil }
-        return AgentRunStartStopFence(session: session)
     }
 
     func agentSessionLinkPerformSend(

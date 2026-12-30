@@ -1,11 +1,39 @@
+import AppKit
+import Combine
 import Foundation
+import Observation
+import os
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
-import RepoPromptFoundation
+@testable import RepoPromptFoundation
+import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 @testable import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 import XCTest
+
+final class WorkspaceComposeTabSelectionTests: XCTestCase {
+    func testActivationRestoresSavedSelectionAndRefreshPreservesLocalSelectionUntilRemoval() {
+        let older = ComposeTabState(name: "Older")
+        let selected = ComposeTabState(name: "New chat")
+        var workspace = WorkspaceModel(name: "Workspace", repoPaths: [], composeTabs: [older, selected], activeComposeTabID: older.id)
+        let local = WorkspaceComposeTabSelection(workspaceID: workspace.id, tabID: selected.id)
+
+        XCTAssertEqual(WorkspaceComposeTabSelection.resolve(in: workspace), older.id)
+        XCTAssertEqual(WorkspaceComposeTabSelection.resolve(in: workspace, preserving: local), selected.id)
+        let otherWorkspace = WorkspaceComposeTabSelection(workspaceID: UUID(), tabID: selected.id)
+        XCTAssertEqual(WorkspaceComposeTabSelection.resolve(in: workspace, preserving: otherWorkspace), older.id)
+
+        workspace.composeTabs = [older]
+        workspace.stashedTabs = [StashedTab(tab: selected)]
+        workspace.activeComposeTabID = selected.id
+        XCTAssertEqual(WorkspaceComposeTabSelection.resolve(in: workspace, preserving: local), older.id)
+
+        workspace.composeTabs = []
+        XCTAssertNil(WorkspaceComposeTabSelection.resolve(in: workspace, preserving: local))
+    }
+}
 
 #if DEBUG
     @MainActor
@@ -195,10 +223,12 @@ import XCTest
     @MainActor
     final class WorkspaceDigestDecodeCacheTests: XCTestCase {
         private var savedLimits: (maxEntries: Int, maxInputBytes: Int)?
+        private var savedDecodedByteLimit: Int?
 
         override func setUp() async throws {
             let cache = WorkspaceFileDecodeCache.shared
             savedLimits = cache.decodeCacheLimitsForTesting()
+            savedDecodedByteLimit = cache.decodedByteLimitForTesting()
             cache.removeAllForTesting()
         }
 
@@ -209,6 +239,9 @@ import XCTest
                     maxEntries: savedLimits.maxEntries,
                     maxInputBytes: savedLimits.maxInputBytes
                 )
+            }
+            if let savedDecodedByteLimit {
+                cache.setDecodedByteLimitForTesting(savedDecodedByteLimit)
             }
             cache.removeAllForTesting()
         }
@@ -268,6 +301,228 @@ import XCTest
             let stats = WorkspaceFileDecodeCache.shared.digestDecodeStatsForTesting()
             XCTAssertEqual(stats.misses, afterFirst.misses + 1)
             XCTAssertEqual(stats.entries, 2)
+        }
+
+        func testWaitingWindowCanCancelBeforeTheActiveDecodeBatchFinishes() async throws {
+            let mutex = AsyncMutex()
+            let preparation = WorkspaceDocumentPreparation(decodeMutex: mutex)
+            let active = expectation(description: "another window holds the batch slot")
+            let queued = expectation(description: "second window awaits the same slot")
+            let cancelled = expectation(description: "second window leaves before the active batch finishes")
+            let (hold, release) = AsyncStream<Void>.makeStream()
+            defer { release.finish() }
+            let owner = Task {
+                try await mutex.withLock {
+                    active.fulfill()
+                    for await _ in hold {}
+                }
+            }
+            await fulfillment(of: [active], timeout: 5)
+            await mutex.setDidEnqueueWaiterForTesting { queued.fulfill() }
+            let waiter = Task {
+                do {
+                    _ = try await preparation.decode([])
+                    XCTFail("A waiting window must not bypass the active batch")
+                } catch is CancellationError {
+                    cancelled.fulfill()
+                }
+            }
+            await fulfillment(of: [queued], timeout: 5)
+            waiter.cancel()
+            await fulfillment(of: [cancelled], timeout: 5)
+            await mutex.setDidEnqueueWaiterForTesting(nil)
+            release.finish()
+            try await owner.value
+            try await waiter.value
+            let remaining = await mutex.queuedWaiterCountForTesting
+            XCTAssertEqual(remaining, 0)
+        }
+
+        func testSessionSaveReadReusesUnchangedDocumentAndObservesTheNextRevision() async throws {
+            let cache = WorkspaceFileDecodeCache.shared
+            cache.removeAllForTesting()
+            let fileURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("session-save-\(UUID().uuidString)/workspace.json")
+            var model = WorkspaceModel(name: "Before", repoPaths: ["/synthetic/repo"])
+            let first = try DomainWorkspaceAuthorityClient.document(for: model, fileURL: fileURL)
+            let baseline = cache.digestDecodeStatsForTesting()
+            for _ in 0 ..< 3 {
+                let workspace = try await cache.documentPreparation.sessionWorkspace(from: first)
+                XCTAssertEqual(workspace.name, "Before")
+                XCTAssertEqual(workspace.registeredDocumentURL, fileURL.standardizedFileURL)
+            }
+            let reused = cache.digestDecodeStatsForTesting()
+            XCTAssertEqual(reused.misses - baseline.misses, 1, "An unchanged document decodes once")
+            XCTAssertEqual(reused.hits - baseline.hits, 2)
+
+            model.name = "After"
+            let second = try DomainWorkspaceAuthorityClient.document(for: model, fileURL: fileURL)
+            let updated = try await cache.documentPreparation.sessionWorkspace(from: second)
+            XCTAssertEqual(updated.name, "After")
+        }
+
+        func testWorkspaceDocumentPreparationDecodesBatchOffMainThreadWithKnownDigest() async throws {
+            let cache = WorkspaceFileDecodeCache.shared
+            cache.removeAllForTesting()
+
+            let baseURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("startup-decode-\(UUID().uuidString)", isDirectory: true)
+            var records: [DomainWorkspaceSnapshot] = []
+            var expectedValidIDs: Set<UUID> = []
+
+            for index in 0 ..< 11 {
+                let model = WorkspaceModel(
+                    id: UUID(),
+                    name: "Workspace \(index)",
+                    repoPaths: ["/synthetic/repo-\(index)"]
+                )
+                let fileURL = baseURL.appendingPathComponent("\(model.id.uuidString).json")
+                let document = try DomainWorkspaceAuthorityClient.document(for: model, fileURL: fileURL)
+                expectedValidIDs.insert(model.id)
+                records.append(DomainWorkspaceSnapshot(
+                    document: document,
+                    revisions: .init(workingRevision: 1, savedRevision: 1, dirtyRevision: nil),
+                    health: .writable,
+                    contexts: []
+                ))
+            }
+
+            let corruptID = UUID()
+            let corruptFileURL = baseURL.appendingPathComponent("\(corruptID.uuidString).json")
+            let corruptDocument = DomainWorkspaceDocument(
+                workspaceID: corruptID,
+                fileURL: corruptFileURL,
+                documentBytes: Data("{corrupt".utf8),
+                metadata: DomainWorkspaceMetadata(
+                    workspaceID: corruptID,
+                    schemaVersion: 1,
+                    dateModified: Date(timeIntervalSince1970: 1),
+                    lastUsed: Date(timeIntervalSince1970: 1),
+                    name: "Corrupt",
+                    repoPaths: [],
+                    color: nil,
+                    customStoragePath: nil,
+                    isSystemWorkspace: false,
+                    isHiddenInMenus: false,
+                    consolidatedIntoWorkspaceID: nil,
+                    isEphemeral: false,
+                    isSavedWorkspace: false,
+                    activeContextID: nil,
+                    contexts: []
+                )
+            )
+            records.append(DomainWorkspaceSnapshot(
+                document: corruptDocument,
+                revisions: .init(workingRevision: 1, savedRevision: 1, dirtyRevision: nil),
+                health: .writable,
+                contexts: []
+            ))
+
+            let firstCatalog = try await cache.documentPreparation.decode(records)
+            XCTAssertFalse(firstCatalog.wasOnMainThread)
+            XCTAssertEqual(Set(firstCatalog.models.keys), expectedValidIDs)
+            XCTAssertEqual(firstCatalog.failedIDs, [corruptID])
+
+            let statsBeforeSecond = cache.digestDecodeStatsForTesting()
+            let secondCatalog = try await cache.documentPreparation.decode(records)
+            let statsAfterSecond = cache.digestDecodeStatsForTesting()
+
+            XCTAssertEqual(Set(secondCatalog.models.keys), expectedValidIDs)
+            XCTAssertEqual(secondCatalog.failedIDs, [corruptID])
+            XCTAssertEqual(
+                statsAfterSecond.hits - statsBeforeSecond.hits,
+                expectedValidIDs.count,
+                "Second decode should hit the process-wide digest cache using DomainWorkspaceDocument.contentDigest"
+            )
+
+            // Even when two revisions appear together, keep the last successful
+            // record in input order, just like the serial path.
+            // Indices 1 and 12 belong to different workers at every supported width.
+            let repeatedID = records[1].document.workspaceID
+            let updated = WorkspaceModel(id: repeatedID, name: "Updated", repoPaths: [])
+            let last = try DomainWorkspaceSnapshot(
+                document: DomainWorkspaceAuthorityClient.document(for: updated, fileURL: records[1].document.fileURL),
+                revisions: .init(workingRevision: 2, savedRevision: 2, dirtyRevision: nil),
+                health: .writable,
+                contexts: []
+            )
+            let refreshed = try await cache.documentPreparation.decode(records + [last])
+            XCTAssertEqual(refreshed.models[repeatedID]?.name, "Updated")
+            XCTAssertEqual(refreshed.failedIDs, [corruptID])
+        }
+
+        func testRecoveryBackupBlockBannerSuppressesNoOpInvalidationsWhenUnblocked() throws {
+            _ = try WorkspaceTestProcessSandbox.validate()
+            let files = WorkspaceFilesViewModel()
+            let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+            let api = APISettingsViewModel(
+                aiQueriesService: AIQueriesService(keyManager: keys),
+                keyManager: keys,
+                loadStoredDataOnInit: false,
+                antigravityRuntimeInstalledProvider: { false },
+                antigravityCLIInstalledProvider: { false },
+                devinRuntimeInstalledProvider: { false }
+            )
+            defer { api.prepareForWindowClose() }
+            let prompt = PromptViewModel(
+                fileManager: files,
+                apiSettingsViewModel: api,
+                windowID: -1,
+                settingsManager: WindowSettingsManager(windowID: -1)
+            )
+            let manager = WorkspaceManagerViewModel(
+                fileManager: files,
+                promptViewModel: prompt,
+                performInitialWorkspaceActivation: false
+            )
+            defer { manager.prepareForWindowClose() }
+
+            let invalidations = OSAllocatedUnfairLock(initialState: 0)
+            @MainActor func observeActiveBlock() -> WorkspaceRecoveryBackupBlock? {
+                withObservationTracking {
+                    WorkspaceRecoveryBackupBlockBanner.activeBlock(in: manager)
+                } onChange: {
+                    invalidations.withLock { $0 += 1 }
+                }
+            }
+
+            XCTAssertNil(observeActiveBlock())
+            XCTAssertEqual(invalidations.withLock { $0 }, 0)
+
+            // Active workspace changes while no recovery block exists must never invalidate the banner.
+            let firstID = UUID()
+            let secondID = UUID()
+            manager.setActiveWorkspaceID(firstID)
+            manager.setActiveWorkspaceID(secondID)
+            manager.setActiveWorkspaceID(nil)
+            XCTAssertNil(WorkspaceRecoveryBackupBlockBanner.activeBlock(in: manager))
+            XCTAssertEqual(
+                invalidations.withLock { $0 },
+                0,
+                "Recovery backup banner must not invalidate when the active block stays nil"
+            )
+
+            // Setting a real block for the active workspace must invalidate once; repeating it must not re-invalidate.
+            let draft = WorkspaceModel(id: firstID, name: "Blocked", repoPaths: [])
+            let block = WorkspaceRecoveryBackupBlock(
+                workspaceID: firstID,
+                reason: "writeFailed",
+                phase: .working,
+                draft: draft,
+                draftStateVersion: 1,
+                baseDigest: nil
+            )
+            manager.setActiveWorkspaceID(firstID)
+            manager.setRecoveryBackupBlock(block, for: firstID)
+            XCTAssertEqual(invalidations.withLock { $0 }, 1)
+            XCTAssertEqual(observeActiveBlock(), block)
+            manager.setRecoveryBackupBlock(block, for: firstID)
+            XCTAssertEqual(invalidations.withLock { $0 }, 1)
+
+            // Switching to an unblocked workspace invalidates once and clears the banner.
+            manager.setActiveWorkspaceID(secondID)
+            XCTAssertNil(WorkspaceRecoveryBackupBlockBanner.activeBlock(in: manager))
+            XCTAssertEqual(invalidations.withLock { $0 }, 2)
         }
 
         /// Decode failures must not be cached: a later decode of the same bad
@@ -477,6 +732,201 @@ import XCTest
             XCTAssertEqual(stats.entries, 1)
             XCTAssertEqual(stats.orderCount, 1)
             XCTAssertEqual(stats.inputBytes, bytes.count)
+        }
+
+        /// Re-loading the same workspace file after its fingerprint changes must
+        /// prune superseded keys for that path instead of retaining every historical
+        /// `WorkspaceModel` generation in `cachedWorkspacesByKey`.
+        func testLoadWorkspacePrunesSupersededFingerprintForSamePath() throws {
+            let cache = WorkspaceFileDecodeCache.shared
+            let fixture = WorkspaceProjectionDecodeFixture(workload: .ordinary)
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("decode-cache-prune-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let fileURL = dir.appendingPathComponent("workspace.json")
+
+            let rev1Bytes = try fixture.bytes(revision: 1)
+            try rev1Bytes.write(to: fileURL, options: .atomic)
+            let first = try cache.loadWorkspace(at: fileURL)
+            XCTAssertFalse(first.cacheHit)
+            XCTAssertEqual(cache.fileCacheStatsForTesting().entries, 1)
+
+            // Mutate file size and mtime so the metadata key changes.
+            var rev2Model = fixture.model(revision: 2)
+            rev2Model.composeTabs[0].promptText += String(repeating: "x", count: 512)
+            let rev2Bytes = try JSONEncoder().encode(rev2Model)
+            try rev2Bytes.write(to: fileURL, options: .atomic)
+            try FileManager.default.setAttributes(
+                [.modificationDate: Date().addingTimeInterval(10)],
+                ofItemAtPath: fileURL.path
+            )
+
+            let second = try cache.loadWorkspace(at: fileURL)
+            XCTAssertFalse(second.cacheHit)
+            XCTAssertNotEqual(first.cacheKey, second.cacheKey)
+            let fileStats = cache.fileCacheStatsForTesting()
+            XCTAssertEqual(fileStats.entries, 1, "Superseded fingerprint for the same path must be pruned on insert")
+            XCTAssertEqual(fileStats.orderCount, 1)
+        }
+
+        /// Combined decoded-heap-cost LRU must bound BOTH `cachedWorkspacesByKey`
+        /// and `cachedDecodesByDigest` even when raw JSON input bytes fit comfortably
+        /// inside the input-byte budget.
+        func testCombinedDecodedByteBudgetBoundsBothFileAndDigestTiers() throws {
+            let cache = WorkspaceFileDecodeCache.shared
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("decode-cache-budget-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+
+            func makeTabHeavyWorkspace(seed: Int) -> WorkspaceModel {
+                let tabs = (0 ..< 25).map { idx -> ComposeTabState in
+                    let slices = Dictionary(uniqueKeysWithValues: (0 ..< 10).map { fileIdx in
+                        ("src/file_\(idx)_\(fileIdx).swift", [LineRange(start: 1, end: 20), LineRange(start: 30, end: 50)])
+                    })
+                    return ComposeTabState(
+                        name: "Tab-\(seed)-\(idx)",
+                        selection: StoredSelection(selectedPaths: ["src/a_\(idx).swift"], slices: slices),
+                        promptText: "Prompt \(seed)-\(idx)"
+                    )
+                }
+                return WorkspaceModel(name: "Heavy-\(seed)", repoPaths: ["/tmp/repo-\(seed)"], composeTabs: tabs)
+            }
+
+            let model1 = makeTabHeavyWorkspace(seed: 1)
+            let bytes1 = try JSONEncoder().encode(model1)
+            let singleCost = WorkspaceFileDecodeCache.estimatedDecodedHeapBytes(for: model1, inputByteCount: bytes1.count)
+            XCTAssertGreaterThan(singleCost, bytes1.count, "Decoded heap cost should reflect expanded tab/slice structures")
+
+            // Allow room for at most one heavy workspace across both tiers combined.
+            let budget = singleCost + singleCost / 2
+            cache.setDecodeCacheLimitsForTesting(maxEntries: 100, maxInputBytes: .max)
+            cache.setDecodedByteLimitForTesting(budget)
+
+            let fileURL = dir.appendingPathComponent("workspace.json")
+            try bytes1.write(to: fileURL, options: .atomic)
+            _ = try cache.loadWorkspace(at: fileURL)
+
+            let model2 = makeTabHeavyWorkspace(seed: 2)
+            let bytes2 = try JSONEncoder().encode(model2)
+            _ = try WorkspaceFileDecodeCache.decodeWorkspace(documentBytes: bytes2)
+
+            XCTAssertLessThanOrEqual(cache.combinedDecodedBytesForTesting(), budget)
+            let totalEntries = cache.fileCacheStatsForTesting().entries + cache.digestDecodeStatsForTesting().entries
+            XCTAssertLessThanOrEqual(totalEntries, 1)
+        }
+
+        func testOversizedLegacyWorkspaceRetainsTabIdentityUntilNormalizationFinishes() throws {
+            let cache = WorkspaceFileDecodeCache.shared
+            cache.setDecodedByteLimitForTesting(1)
+            var legacy = WorkspaceProjectionDecodeFixture(workload: .ordinary).model(revision: 1)
+            legacy.composeTabs = []
+            legacy.activeComposeTabID = nil
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("normalization-\(UUID())", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let url = dir.appendingPathComponent("workspace.json")
+            try JSONEncoder().encode(legacy).write(to: url, options: .atomic)
+
+            var first = try cache.loadWorkspace(at: url)
+            var competitor = try cache.loadWorkspace(at: url)
+            let id = try XCTUnwrap(first.workspace.activeComposeTabID)
+            XCTAssertNotEqual(competitor.workspace.activeComposeTabID, id)
+            XCTAssertTrue(first.normalizationRequiresSave)
+            XCTAssertEqual(cache.combinedDecodedBytesForTesting(), 0)
+            let claimID = try XCTUnwrap(cache.claimNormalizationSave(for: &first))
+            XCTAssertNil(cache.claimNormalizationSave(for: &competitor))
+            XCTAssertEqual(competitor.workspace.activeComposeTabID, id)
+            XCTAssertTrue(competitor.cacheHit)
+            let second = try cache.loadWorkspace(at: url)
+            XCTAssertEqual(second.cacheKey, first.cacheKey)
+            XCTAssertEqual(second.workspace.activeComposeTabID, id)
+            XCTAssertEqual(second.workspace.composeTabs.map(\.id), [id])
+            cache.finishNormalizationSave(for: first.cacheKey, claimID: claimID)
+            XCTAssertFalse(cache.isNormalizationSaveClaimed(for: first.cacheKey, claimID: claimID))
+            XCTAssertEqual(cache.combinedDecodedBytesForTesting(), 0)
+            let after = try cache.loadWorkspace(at: url)
+            XCTAssertFalse(after.cacheHit)
+            XCTAssertNotEqual(after.workspace.activeComposeTabID, id)
+        }
+
+        /// Evicting LRU entries under tight cache limits must not drop an active
+        /// normalization-save claim, and `finishNormalizationSave` must reclaim its
+        /// file-cache accounting cleanly.
+        func testEvictionPreservesScheduledNormalizationSaveClaim() throws {
+            let cache = WorkspaceFileDecodeCache.shared
+            let fixture = WorkspaceProjectionDecodeFixture(workload: .ordinary)
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("decode-cache-norm-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let fileURL = dir.appendingPathComponent("workspace.json")
+
+            let rev1Bytes = try fixture.bytes(revision: 1)
+            try rev1Bytes.write(to: fileURL, options: .atomic)
+            var loaded = try cache.loadWorkspace(at: fileURL)
+            let claimID = try XCTUnwrap(cache.claimNormalizationSave(for: &loaded))
+
+            cache.setDecodeCacheLimitsForTesting(maxEntries: 2, maxInputBytes: .max)
+            _ = try fixture.decode(fixture.bytes(revision: 2))
+            _ = try fixture.decode(fixture.bytes(revision: 3))
+
+            XCTAssertTrue(cache.isNormalizationSaveClaimed(for: loaded.cacheKey, claimID: claimID))
+            cache.invalidate(url: fileURL)
+            var reloaded = try cache.loadWorkspace(at: fileURL)
+            XCTAssertEqual(reloaded.cacheKey, loaded.cacheKey)
+            let replacement = try XCTUnwrap(cache.claimNormalizationSave(for: &reloaded))
+            cache.finishNormalizationSave(for: loaded.cacheKey, claimID: claimID)
+            XCTAssertFalse(cache.isNormalizationSaveClaimed(for: loaded.cacheKey, claimID: claimID))
+            XCTAssertTrue(cache.isNormalizationSaveClaimed(for: reloaded.cacheKey, claimID: replacement))
+            cache.finishNormalizationSave(for: reloaded.cacheKey, claimID: replacement)
+            XCTAssertFalse(cache.isNormalizationSaveClaimed(for: reloaded.cacheKey, claimID: replacement))
+            XCTAssertEqual(cache.fileCacheStatsForTesting().entries, 0)
+            XCTAssertEqual(cache.fileCacheStatsForTesting().decodedBytes, 0)
+        }
+
+        @MainActor
+        func testDocumentPreparationDigestAndProjectionReuseKnownDigestCache() async throws {
+            let cache = WorkspaceFileDecodeCache.shared
+            cache.removeAllForTesting()
+            defer { cache.removeAllForTesting() }
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("doc-prep-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let fileURL = dir.appendingPathComponent("workspace.json")
+
+            let workspace = WorkspaceModel(
+                name: "OffMainPrep",
+                repoPaths: ["/tmp/repo"],
+                composeTabs: [ComposeTabState(name: "T1", promptText: "hello")]
+            )
+            let preparedDoc = try await cache.documentPreparation.document(for: workspace, fileURL: fileURL)
+            let preparedDigest = try await cache.documentPreparation.digest(for: workspace)
+            XCTAssertEqual(preparedDigest, preparedDoc.contentDigest)
+            XCTAssertEqual(preparedDigest, try DomainWorkspaceAuthorityClient.documentDigest(for: workspace))
+
+            // A distinct test key makes falling back to a second hash of the same bytes observable.
+            let key = DomainContentDigest.sha256(Data(UUID().uuidString.utf8))
+            let tagged = try DomainWorkspaceDocument.decode(
+                documentBytes: preparedDoc.documentBytes, fileURL: fileURL, precomputedContentDigest: key
+            )
+            let first = try await cache.documentPreparation.projection(from: tagged)
+            XCTAssertEqual(first.id, workspace.id)
+            let statsAfterFirst = cache.digestDecodeStatsForTesting()
+            XCTAssertEqual(statsAfterFirst.misses, 1)
+
+            // Subsequent projection via DomainWorkspaceDocument overload must hit the known-digest cache.
+            let second = try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(tagged)
+            let third = try await cache.documentPreparation.projection(from: tagged)
+            XCTAssertEqual(second.id, workspace.id)
+            XCTAssertEqual(third.id, workspace.id)
+            let statsAfterWarm = cache.digestDecodeStatsForTesting()
+            XCTAssertEqual(statsAfterWarm.misses, 1)
+            XCTAssertEqual(statsAfterWarm.hits, statsAfterFirst.hits + 2)
+            _ = try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(preparedDoc)
+            XCTAssertEqual(cache.digestDecodeStatsForTesting().misses, 2)
         }
     }
 #endif
@@ -1262,3 +1712,173 @@ import XCTest
         }
     }
 #endif
+
+/// Pins the workspace/session colour palette, which external readers (the Agents Map) copy by id
+/// and reference hex.
+final class WorkspaceColorPaletteTests: XCTestCase {
+    private struct Row {
+        let id: String
+        let name: String
+        let light: UInt32
+        let dark: UInt32
+        /// The live system colour the app renders; nil for the fixed legacy `magenta`.
+        let system: NSColor?
+    }
+
+    /// The documented contract table (`docs/architecture/workspace-colors.md`), in menu order.
+    private let contract: [Row] = [
+        Row(id: "red", name: "Red", light: 0xFF383C, dark: 0xFF4245, system: .systemRed),
+        Row(id: "orange", name: "Orange", light: 0xFF8D28, dark: 0xFF9230, system: .systemOrange),
+        Row(id: "yellow", name: "Yellow", light: 0xFFCC00, dark: 0xFFD600, system: .systemYellow),
+        Row(id: "green", name: "Green", light: 0x34C759, dark: 0x30D158, system: .systemGreen),
+        Row(id: "lime", name: "Mint", light: 0x00C8B3, dark: 0x00DAC3, system: .systemMint),
+        Row(id: "teal", name: "Teal", light: 0x00C3D0, dark: 0x00D2E0, system: .systemTeal),
+        Row(id: "aqua", name: "Cyan", light: 0x00C0E8, dark: 0x3CD3FE, system: .systemCyan),
+        Row(id: "blue", name: "Blue", light: 0x0088FF, dark: 0x0091FF, system: .systemBlue),
+        Row(id: "indigo", name: "Indigo", light: 0x6155F5, dark: 0x6D7CFF, system: .systemIndigo),
+        Row(id: "violet", name: "Purple", light: 0xCB30E0, dark: 0xDB34F2, system: .systemPurple),
+        Row(id: "pink", name: "Pink", light: 0xFF2D55, dark: 0xFF375F, system: .systemPink),
+        Row(id: "brown", name: "Brown", light: 0xAC7F5E, dark: 0xB78A66, system: .systemBrown),
+        Row(id: "grey", name: "Gray", light: 0x8E8E93, dark: 0x98989D, system: .systemGray),
+        Row(id: "magenta", name: "Magenta", light: 0xC23BB0, dark: 0xE15FD0, system: nil)
+    ]
+
+    private var offered: [Row] {
+        contract.filter { $0.id != "magenta" }
+    }
+
+    func testPaletteMatchesDocumentedIdsNamesAndOrder() {
+        XCTAssertEqual(WorkspaceColor.allCases.map(\.rawValue), contract.map(\.id))
+        XCTAssertEqual(WorkspaceColor.allCases.map(\.displayName), contract.map(\.name))
+        XCTAssertEqual(Set(WorkspaceColor.allCases.map(\.id)).count, 14)
+        XCTAssertEqual(WorkspaceColor.blue.accessibilityLabel, "Workspace color: Blue")
+        XCTAssertEqual(WorkspaceColor.grey.accessibilityLabel, "Workspace color: Gray")
+        for row in contract {
+            let color = WorkspaceColor(rawValue: row.id)
+            XCTAssertEqual(color?.lightHex, row.light, row.id)
+            XCTAssertEqual(color?.darkHex, row.dark, row.id)
+        }
+    }
+
+    func testPaletteIsSupersetOfAgentsMapIds() {
+        let mapIDs: Set = ["red", "orange", "yellow", "green", "aqua", "blue", "violet", "magenta", "grey"]
+        XCTAssertTrue(mapIDs.isSubset(of: Set(WorkspaceColor.allCases.map(\.rawValue))))
+    }
+
+    /// Palette colours render the live Apple system colour (so they track macOS retunes, dark mode
+    /// and Increase Contrast); only the legacy `magenta` renders its fixed reference hex.
+    func testRenderedColorUsesLiveSystemColorPerAppearance() throws {
+        let appearances = try [
+            XCTUnwrap(NSAppearance(named: .aqua)),
+            XCTUnwrap(NSAppearance(named: .darkAqua)),
+            XCTUnwrap(NSAppearance(named: .accessibilityHighContrastAqua)),
+            XCTUnwrap(NSAppearance(named: .accessibilityHighContrastDarkAqua))
+        ]
+        for row in contract {
+            let color = try XCTUnwrap(WorkspaceColor(rawValue: row.id))
+            if let system = row.system {
+                for appearance in appearances {
+                    XCTAssertEqual(
+                        rendered(color.nsColor, in: appearance),
+                        rendered(system, in: appearance),
+                        "\(row.id) \(appearance.name.rawValue)"
+                    )
+                }
+            } else {
+                XCTAssertEqual(rendered(color.nsColor, in: appearances[0]), row.light, "\(row.id) light")
+                XCTAssertEqual(rendered(color.nsColor, in: appearances[1]), row.dark, "\(row.id) dark")
+            }
+        }
+    }
+
+    func testResolveNormalizesAndTreatsUnknownOrEmptyAsNone() {
+        XCTAssertEqual(WorkspaceColor.resolve("  Blue "), .blue)
+        XCTAssertEqual(WorkspaceColor.resolve("GREY"), .grey)
+        XCTAssertEqual(WorkspaceColor.resolve("magenta"), .magenta, "legacy ids keep resolving")
+        XCTAssertNil(WorkspaceColor.resolve("gray"), "only the persisted id spelling is accepted")
+        XCTAssertNil(WorkspaceColor.resolve("chartreuse"))
+        XCTAssertNil(WorkspaceColor.resolve("   "))
+        XCTAssertNil(WorkspaceColor.resolve(nil))
+    }
+
+    /// The pickers: None then the Apple palette in declaration order, exactly one selected option
+    /// for every selection, and unique ids. The legacy `magenta` is listed only while selected.
+    func testPickerOptionsListNoneThenPaletteWithExactlyOneSelected() {
+        for selection in [nil] + WorkspaceColor.allCases.map(Optional.some) {
+            let options = WorkspaceColorPickerOption.options(selection: selection)
+            let expected = offered + (selection == .magenta ? contract.filter { $0.id == "magenta" } : [])
+            XCTAssertEqual(options.count, expected.count + 1)
+            XCTAssertEqual(options.map(\.color), [nil] + expected.map { WorkspaceColor(rawValue: $0.id) })
+            XCTAssertEqual(options.map(\.label), ["None"] + expected.map(\.name))
+            XCTAssertEqual(options.filter(\.isSelected).map(\.color), [selection])
+            XCTAssertEqual(Set(options.map(\.id)).count, options.count)
+        }
+        XCTAssertEqual(WorkspaceColor.pickerColors().count, 13)
+        XCTAssertFalse(WorkspaceColor.pickerColors().contains(.magenta))
+    }
+
+    private func rendered(_ color: NSColor, in appearance: NSAppearance) -> UInt32? {
+        var hex: UInt32?
+        appearance.performAsCurrentDrawingAppearance {
+            guard let srgb = color.usingColorSpace(.sRGB) else { return }
+            let r = UInt32((srgb.redComponent * 255).rounded())
+            let g = UInt32((srgb.greenComponent * 255).rounded())
+            let b = UInt32((srgb.blueComponent * 255).rounded())
+            hex = (r << 16) | (g << 8) | b
+        }
+        return hex
+    }
+}
+
+/// Pins the `workspace.json` `color` key: optional, raw id, tolerant of unknown values.
+final class WorkspaceModelColorCodingTests: XCTestCase {
+    func testColorRoundTripsUnderTopLevelColorKey() throws {
+        let workspace = WorkspaceModel(name: "Colored", repoPaths: ["/tmp/colored"], color: "teal")
+        let data = try JSONEncoder().encode(workspace)
+
+        XCTAssertEqual(try topLevelObject(data)["color"] as? String, "teal")
+        let decoded = try JSONDecoder().decode(WorkspaceModel.self, from: data)
+        XCTAssertEqual(decoded.color, "teal")
+        XCTAssertEqual(decoded.workspaceColor, .teal)
+        XCTAssertEqual(decoded, workspace)
+    }
+
+    func testLegacyDocumentWithoutColorDecodesToNoneAndReencodesWithoutKey() throws {
+        let legacy = WorkspaceModel(name: "Legacy", repoPaths: [])
+        var object = try topLevelObject(JSONEncoder().encode(legacy))
+        object.removeValue(forKey: "color")
+        let legacyData = try JSONSerialization.data(withJSONObject: object)
+
+        let decoded = try JSONDecoder().decode(WorkspaceModel.self, from: legacyData)
+        XCTAssertNil(decoded.color)
+        XCTAssertNil(decoded.workspaceColor)
+        XCTAssertFalse(try topLevelObject(JSONEncoder().encode(decoded)).keys.contains("color"))
+    }
+
+    func testUnknownIdIsPreservedOnReencodeButRendersAsNone() throws {
+        let decoded = try decodeWorkspace(color: "chartreuse")
+        XCTAssertEqual(decoded.color, "chartreuse")
+        XCTAssertNil(decoded.workspaceColor)
+        XCTAssertEqual(try topLevelObject(JSONEncoder().encode(decoded))["color"] as? String, "chartreuse")
+    }
+
+    func testDecodeNormalizesCaseAndWhitespaceAndDropsEmptyOrMistypedValues() throws {
+        XCTAssertEqual(try decodeWorkspace(color: "  Blue ").color, "blue")
+        XCTAssertNil(try decodeWorkspace(color: "").color)
+        XCTAssertNil(try decodeWorkspace(color: "   ").color)
+        XCTAssertNil(try decodeWorkspace(color: 7).color, "a mistyped value must not fail the workspace decode")
+    }
+
+    private func decodeWorkspace(color: Any) throws -> WorkspaceModel {
+        var object = try topLevelObject(JSONEncoder().encode(WorkspaceModel(name: "Fixture", repoPaths: [])))
+        object["color"] = color
+        return try JSONDecoder().decode(
+            WorkspaceModel.self,
+            from: JSONSerialization.data(withJSONObject: object)
+        )
+    }
+
+    private func topLevelObject(_ data: Data) throws -> [String: Any] {
+        try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+}

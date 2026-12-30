@@ -4,9 +4,9 @@ import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
-/// Runs Oracle and built-in chat in disposable ACP sessions with no workspace or MCP access.
+/// Requests a text answer in an empty directory without injecting RepoPrompt MCP.
+/// The installed CLI retains its own permissions, tools and global hooks.
 final class AntigravityChatProvider: AIProvider {
-    private static let agentName = "repoprompt-chat"
     private let runsLock = NSLock()
     private var runs: [UUID: Task<Void, Never>] = [:]
     private var disposed = false
@@ -90,43 +90,20 @@ final class AntigravityChatProvider: AIProvider {
         continuation: AsyncThrowingStream<AIStreamResult, Error>.Continuation
     ) async throws {
         try Task.checkCancellation()
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("RepoPromptAntigravityChat-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: root) }
-
-        let workspace = root.appendingPathComponent("workspace", isDirectory: true)
-        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: false)
-        let profile = root.appendingPathComponent("profile", isDirectory: true)
-        let agents = profile.appendingPathComponent("antigravity-cli/agents", isDirectory: true)
-        try FileManager.default.createDirectory(at: agents, withIntermediateDirectories: true)
-        // The isolated CLI can use Google's existing secure sign-in. The profile imports
-        // no user settings, credentials, or tools from the active workspace.
-        try """
-        ---
-        name: \(agentName)
-        description: Answer questions using the provided conversation and context.
-        tools: []
-        subagent: false
-        commandExecutionPolicy: off
-        ---
-        Answer using only the supplied conversation and context.
-        """.write(to: agents.appendingPathComponent("\(agentName).md"), atomically: true, encoding: .utf8)
+        let workspace = AntigravityTemporaryWorkspace()
+        try workspace.prepare()
+        defer { workspace.cleanUp() }
 
         let bridge = ACPHeadlessAgentProviderBridge(
             providerName: "Google Antigravity",
             makeProvider: {
-                AntigravityACPAgentProvider(
-                    includeRepoPromptMCPServer: false,
-                    isolatedProfile: profile,
-                    customAgentName: agentName
-                )
+                AntigravityACPAgentProvider(operation: .chat)
             },
             makeRequest: { _, _ in
                 ACPRunRequest(
                     agentKind: .antigravity,
                     modelString: modelName,
-                    workspacePath: workspace.path,
+                    workspacePath: workspace.url.path,
                     resumeSessionID: nil,
                     attachments: [],
                     taskLabelKind: nil
@@ -156,7 +133,7 @@ final class AntigravityChatProvider: AIProvider {
         await bridge.dispose()
     }
 
-    /// ACP session titles and tool events belong to Agent Mode. AIQueriesService
+    /// Unexpected tools fail in the controller before normalization. AIQueriesService
     /// treats any nonempty result.text as response content.
     static func forwardsChatEvent(_ result: AIStreamResult) -> Bool {
         switch result.type {
@@ -165,6 +142,8 @@ final class AntigravityChatProvider: AIProvider {
         }
     }
 
+    static let noToolsInstruction = "Answer using only the supplied conversation and context. Do not use any tools, function calls, MCP servers, external commands, or workspace files. Return one final text answer only; preserve Markdown when useful."
+
     static func makeAgentMessage(from message: AIMessage) -> AgentMessage {
         let tail = message.buildTail(embedSystemPrompt: false)
         let lastUserIndex = message.conversationMessages.lastIndex { $0.role == .user }
@@ -172,8 +151,12 @@ final class AntigravityChatProvider: AIProvider {
             let text = index == lastUserIndex && !tail.isEmpty ? tail + "\n\n" + turn.content : turn.content
             return "\(turn.role == .user ? "User" : "Assistant"): \(text)"
         }
+        let trimmedSystemPrompt = message.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let systemPrompt = trimmedSystemPrompt.isEmpty
+            ? noToolsInstruction
+            : trimmedSystemPrompt + "\n\n" + noToolsInstruction
         return AgentMessage(
-            systemPrompt: message.systemPrompt,
+            systemPrompt: systemPrompt,
             userMessage: turns.isEmpty ? tail : turns.joined(separator: "\n\n"),
             attachments: message.attachments
         )

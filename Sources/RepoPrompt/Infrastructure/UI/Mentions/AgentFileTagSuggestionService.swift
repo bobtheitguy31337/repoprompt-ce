@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptDesignSystem
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
@@ -50,6 +51,10 @@ final class AgentFileTagSuggestionService {
     }
 
     func suggestions(for rawQuery: String) async -> [MentionSuggestion] {
+        await scoredSuggestions(for: rawQuery).map(\.suggestion)
+    }
+
+    func scoredSuggestions(for rawQuery: String) async -> [ScoredMentionSuggestion] {
         guard let store else { return [] }
 
         let lookupContext = await currentLookupContext()
@@ -62,13 +67,21 @@ final class AgentFileTagSuggestionService {
         if query.isEmpty {
             let selected = await selectedSuggestionsForEmptyQuery(store: store, lookupContext: lookupContext)
             if !selected.isEmpty {
-                return Array(selected.prefix(maxResults))
+                return selected.prefix(maxResults).enumerated().map { index, suggestion in
+                    ScoredMentionSuggestion(suggestion: suggestion, score: 1000, tieBreakerOrder: index)
+                }
             }
             let currentGeneration = await store.catalogGeneration(rootScope: lookupContext.rootScope)
             if !cachedCandidates.isEmpty,
                cachedGenerationSignature == currentGeneration
             {
-                return Array(cachedCandidates.prefix(maxResults)).map { makeSuggestion(from: $0) }
+                return cachedCandidates.prefix(maxResults).enumerated().map { index, candidate in
+                    ScoredMentionSuggestion(
+                        suggestion: makeSuggestion(from: candidate),
+                        score: 500,
+                        tieBreakerOrder: index
+                    )
+                }
             }
             cachedCandidates.removeAll()
             cachedGenerationSignature = nil
@@ -266,7 +279,7 @@ final class AgentFileTagSuggestionService {
         return file.standardizedRelativePath
     }
 
-    private func scoredSuggestions(from candidates: [FileCandidate], query: RepoSearchQuery) -> [MentionSuggestion] {
+    private func scoredSuggestions(from candidates: [FileCandidate], query: RepoSearchQuery) -> [ScoredMentionSuggestion] {
         let scoringCandidates = candidates.map {
             RepoSearchBatchScorer.Candidate(
                 name: $0.matchName,
@@ -302,7 +315,14 @@ final class AgentFileTagSuggestionService {
 
         return scored
             .prefix(maxResults)
-            .map { makeSuggestion(from: $0.candidate) }
+            .enumerated()
+            .map { index, entry in
+                ScoredMentionSuggestion(
+                    suggestion: makeSuggestion(from: entry.candidate),
+                    score: entry.score,
+                    tieBreakerOrder: index
+                )
+            }
     }
 
     /// Build the suggestion list for a bare `@` from the active stored selection.
@@ -417,38 +437,4 @@ final class AgentFileTagSuggestionService {
         let rootLabel = fallbackRootLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return rootLabel.isEmpty ? nil : rootLabel
     }
-
-    #if DEBUG
-
-        // MARK: - Testing support
-
-        func seedCandidateCacheForTesting(tokenPaths: [String]) {
-            cachedCandidates = tokenPaths.map { tokenPath in
-                let basename = (tokenPath as NSString).lastPathComponent
-                return FileCandidate(
-                    displayName: basename,
-                    disambiguationLabel: nil,
-                    commitDisplayText: tokenPath,
-                    matchName: basename,
-                    tokenRelativePath: tokenPath,
-                    scoreRelativePath: tokenPath,
-                    nameLower: basename.lowercased(),
-                    scorePathLower: tokenPath.lowercased(),
-                    standardizedFullPath: tokenPath,
-                    expandedSubtitle: Self.expandedSubtitleLabel(
-                        for: tokenPath,
-                        fallbackRootLabel: nil
-                    )
-                )
-            }
-        }
-
-        var cachedCandidateCountForTesting: Int {
-            cachedCandidates.count
-        }
-
-        var pathSearchIndexIsBuiltForTesting: Bool {
-            false
-        }
-    #endif
 }

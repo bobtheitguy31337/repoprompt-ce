@@ -1,3 +1,4 @@
+import RepoPromptAgentRuntime
 #if DEBUG
     import Foundation
     import MCP
@@ -14,18 +15,13 @@
             case system
         }
 
-        func testBindSessionToActiveSessionProxies(tabID: UUID) async {
-            let session = await ensureSessionReady(tabID: tabID)
-            applySessionToBindings(session)
-        }
-
         func testPrepareStressSession(tabID: UUID) async {
             let session = await ensureSessionReady(tabID: tabID)
             session.selectedAgent = .codexExec
             session.selectedModelRaw = defaultModelRaw(for: .codexExec)
             session.selectedReasoningEffortRaw = nil
             session.pendingAskUser = nil
-            session.pendingApproval = nil
+            session.clearPendingApprovals()
             session.pendingPermissionsRequest = nil
             session.pendingMCPElicitationRequest = nil
             session.queuedMCPElicitationRequests.removeAll()
@@ -47,7 +43,7 @@
             session.setItemsSilently([], reason: .stressHarnessReset)
             session.clearDerivedTranscriptCaches()
             session.pendingAskUser = nil
-            session.pendingApproval = nil
+            session.clearPendingApprovals()
             session.pendingPermissionsRequest = nil
             session.pendingMCPElicitationRequest = nil
             session.queuedMCPElicitationRequests.removeAll()
@@ -201,7 +197,7 @@
             session.runState = .completed
             session.runningStatusText = nil
             session.pendingAskUser = nil
-            session.pendingApproval = nil
+            session.clearPendingApprovals()
             session.pendingPermissionsRequest = nil
             session.pendingMCPElicitationRequest = nil
             session.queuedMCPElicitationRequests.removeAll()

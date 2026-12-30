@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 
@@ -62,7 +63,7 @@ final class AgentSessionStatusCensus {
         let manager = WindowStatesManager.shared
         return AgentSessionStatusCensus(capture: {
             guard !manager.isTerminating else { return [] }
-            let candidates = manager.sessionRuntimeWindows.filter {
+            let candidates = manager.allWindows.filter {
                 !$0.isClosing && manager.modelRoutingWindow(withID: $0.windowID) === $0
             }.flatMap { window in
                 let vm = window.agentModeViewModel
@@ -71,7 +72,7 @@ final class AgentSessionStatusCensus {
                 let ids = Set(vm.sessions.values.compactMap(\.activeAgentSessionID))
                 return vm.agentSessionLinkCandidates(forSessionIDs: ids, includeLocation: false).values.flatMap(\.self)
             }
-            return candidates.map { candidate in
+            let presenters = candidates.map { candidate in
                 let vm = manager.modelRoutingWindow(withID: candidate.windowID)?.agentModeViewModel
                 let eligible = candidate.hasLoadedPersistedState && !candidate.bindingTransitionInProgress
                     && candidate.restorationReadiness.permitsBoundOperationAndSave
@@ -79,7 +80,7 @@ final class AgentSessionStatusCensus {
                     && !candidate.isClosing && !candidate.isDeletionInProgress
                 let status = eligible ? vm?.agentSessionLinkStatusProjection(for: candidate) : nil
                 let outcome = eligible ? vm?.sessions[candidate.tabID].map {
-                    AgentModeViewModel.laneBoard(for: $0, blockers: [], subagentCounts: (0, 0)).runOutcome
+                    AgentSessionLinkObservationProjection.laneBoard(for: $0, blockers: [], subagentCounts: (0, 0)).runOutcome
                 } : nil
                 var sample = Sample(
                     candidate: candidate,
@@ -94,9 +95,10 @@ final class AgentSessionStatusCensus {
                 sample.oversightRole = vm?.agentSidebarOversightRole(tabID: candidate.tabID, expectedSessionID: candidate.sessionID) ?? .none
                 return sample
             }
+            let presentedSessionIDs = Set(presenters.map(\.candidate.sessionID))
+            return presenters + manager.sessionLinkHost.savedHostStatusSamples(excludingPresentedSessionIDs: presentedSessionIDs)
         }, observe: { candidate, changed in
-            manager.modelRoutingWindow(withID: candidate.windowID)?.agentModeViewModel
-                .agentSessionLinkInstallObservation(for: candidate, onChange: changed)
+            manager.sessionLinkHost.agentSessionLinkInstallObservation(for: candidate, onChange: changed)
         }, isEnabled: isEnabled)
     }
 

@@ -1,4 +1,5 @@
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
 import RepoPromptSettingsCore
 import SwiftUI
 
@@ -127,10 +128,7 @@ private struct SettingsChatPresetOptionRow: View, Equatable {
     let subtitle: String?
     let isSelected: Bool
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     @State private var isHovering = false
 
@@ -423,10 +421,7 @@ private struct SettingsChatModeTile: View {
     let active: Bool
     var accentColor: Color?
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         HStack(spacing: 6 * fontPreset.scaleFactor) {

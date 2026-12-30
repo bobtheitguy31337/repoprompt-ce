@@ -1,4 +1,6 @@
 import Foundation
+import RepoPromptAgentRuntime
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptShared
 import SwiftUI
@@ -32,36 +34,7 @@ func activeContextBuilderItems(in rows: [AgentChatItem]) -> (callID: UUID?, resu
 }
 
 func normalizedToolCardName(_ name: String?) -> String? {
-    guard let acceptedName = AgentToolNamePolicy.accepted(name) else { return nil }
-    let raw = acceptedName.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !raw.isEmpty else { return nil }
-    // Companion calls keep their server prefix in the transcript; cards show the bare action.
-    let canonical = MCPIntegrationHelper.computerUseCompanionToolName(raw)
-        ?? MCPIntegrationHelper.canonicalRepoPromptToolName(raw)
-        ?? raw
-    // External tools can be namespaced (for example, "functions.bash").
-    // Route by suffix so tool cards stay consistent.
-    if let webCanonical = AgentWebToolCanonicalNames.canonicalToolCardName(canonical.lowercased()) {
-        return webCanonical
-    }
-    let suffix = canonical.split(separator: ".").last.map(String.init) ?? canonical
-    let lowered = suffix.lowercased()
-    if lowered == "local_shell" || lowered == "shell" || lowered == "unified_exec" || lowered == "exec_command" || lowered == "run_shell_command" {
-        return "bash"
-    }
-    if let webCanonical = AgentWebToolCanonicalNames.canonicalToolCardName(lowered) {
-        return webCanonical
-    }
-    if lowered == "filechange" || lowered == "file_change" {
-        return "apply_patch"
-    }
-    if lowered == "edit" || lowered == "edit file" {
-        return "edit"
-    }
-    if lowered == "request_user_input" || lowered == "requestuserinput" {
-        return "request_user_input"
-    }
-    return suffix
+    RepoPromptAgentRuntime.normalizedToolCardName(name)
 }
 
 func isAutoExpandableEditToolResult(_ item: AgentChatItem) -> Bool {
@@ -154,11 +127,13 @@ enum ToolCardRouter {
         "agent_explore",
         "agent_run",
         "agent_manage",
+        "agent_session_link",
         "app_settings"
     ]
 
     static func callView(
         for item: AgentChatItem,
+        isReadOnly: Bool = false,
         oracleOpenContext: AgentOracleOpenContext? = nil,
         contextBuilder: ContextBuilderCardContext? = nil,
         showRunScopedToolCancel: Bool = false,
@@ -166,6 +141,14 @@ enum ToolCardRouter {
     ) -> AnyView {
         let normalized = normalizedToolCardName(item.toolName)
         let key = normalized?.lowercased()
+        if key == "agent_session_link" {
+            return AnyView(AgentSessionLinkToolCard(
+                item: item,
+                allowsSessionNavigation: !isReadOnly,
+                showRunScopedToolCancel: showRunScopedToolCancel,
+                cancelActiveToolsAction: cancelActiveToolsAction
+            ))
+        }
         let presentation = callPresentation(for: item)
         let subtitle = presentation?.subtitle ?? callSubtitle(for: key, argsJSON: item.toolArgsJSON)
         return AnyView(
@@ -182,6 +165,7 @@ enum ToolCardRouter {
 
     static func resultView(
         for item: AgentChatItem,
+        isReadOnly: Bool = false,
         isMostRecentEditBubble: Bool = true,
         oracleOpenContext: AgentOracleOpenContext? = nil,
         contextBuilder: ContextBuilderCardContext? = nil,
@@ -219,7 +203,7 @@ enum ToolCardRouter {
         case "workspace_context":
             return AnyView(WorkspaceContextResultCard(item: item))
         case "prompt":
-            return AnyView(PromptResultCard(item: item, promptManager: promptManager))
+            return AnyView(PromptResultCard(item: item, promptManager: promptManager, autoExpandExports: !isReadOnly))
         case "ask_oracle", "oracle_send":
             return AnyView(ChatSendResultCard(item: item, oracleOpenContext: oracleOpenContext))
         case "oracle_chat_log":
@@ -249,11 +233,24 @@ enum ToolCardRouter {
             return AnyView(AgentRunResultCard(item: item))
         case "agent_manage":
             return AnyView(AgentManageResultCard(item: item))
+        case "agent_session_link":
+            return AnyView(AgentSessionLinkToolCard(item: item, allowsSessionNavigation: !isReadOnly))
         case "app_settings":
             return AnyView(AppSettingsResultCard(item: item))
         default:
-            if NativeToolCardPresentationBuilder.build(item: item, normalizedToolName: key) != nil {
-                return AnyView(NativeToolResultCard(item: item, normalizedToolName: key))
+            if let presentation = NativeToolCardPresentationBuilder.build(item: item, normalizedToolName: key) {
+                let header = ToolCardSingleLineHeader(
+                    iconName: toolIcon(for: key ?? item.toolName),
+                    iconColor: ToolCardAccentResolver.color(for: key ?? item.toolName),
+                    title: presentation.summary.title,
+                    subtitle: nonEmptyToolCardSummary(presentation.summary.inlineSummaryText, fallbackStatusFor: item),
+                    status: ToolCardStatus.fromRenderStatus(presentation.summary.status),
+                    timestamp: item.timestamp
+                )
+                if !presentation.isExpandable, header.status != .running {
+                    return AnyView(ToolCardSummaryRow(header: header).equatable())
+                }
+                return AnyView(NativeToolResultCard(item: item, header: header, isExpandable: presentation.isExpandable))
             }
             return AnyView(UnknownToolResultCard(item: item, title: toolDisplayName(for: normalized ?? item.toolName)))
         }
@@ -304,6 +301,8 @@ enum ToolCardRouter {
 private enum ToolCardSubtitleBuilder {
     static func subtitle(for toolName: String?, argsJSON: String?) -> String? {
         switch toolName {
+        case "agent_session_link":
+            return AgentSessionLinkCardPresentation.build(argsJSON: argsJSON)?.subtitle()
         case "read":
             if let args = ToolJSON.decodeArgs(ToolArgsDTOs.NativeReadArgs.self, from: argsJSON),
                let path = args.filePath ?? args.path,
@@ -801,6 +800,8 @@ struct ToolCallCard: View {
     let oracleOpenContext: AgentOracleOpenContext?
     let showRunScopedToolCancel: Bool
     let cancelActiveToolsAction: (() -> Void)?
+    let subtitleAccessory: AnyView?
+    @AgentTranscriptDisclosure("ToolCallCard") private var isExpanded = false
 
     init(
         item: AgentChatItem,
@@ -808,7 +809,8 @@ struct ToolCallCard: View {
         subtitle: String?,
         oracleOpenContext: AgentOracleOpenContext?,
         showRunScopedToolCancel: Bool = false,
-        cancelActiveToolsAction: (() -> Void)? = nil
+        cancelActiveToolsAction: (() -> Void)? = nil,
+        subtitleAccessory: AnyView? = nil
     ) {
         self.item = item
         self.title = title
@@ -816,6 +818,7 @@ struct ToolCallCard: View {
         self.oracleOpenContext = oracleOpenContext
         self.showRunScopedToolCancel = showRunScopedToolCancel
         self.cancelActiveToolsAction = cancelActiveToolsAction
+        self.subtitleAccessory = subtitleAccessory
     }
 
     private var status: ToolCardStatus {
@@ -831,20 +834,54 @@ struct ToolCallCard: View {
             && MCPIntegrationHelper.isRepoPromptToolNameAfterNormalization(item.toolName)
     }
 
+    private var headerTrailingView: AnyView? {
+        guard showsCancelButton, let cancelActiveToolsAction else { return nil }
+        return AnyView(ToolCardCancelButton(action: cancelActiveToolsAction))
+    }
+
+    private var oracleAction: (() -> Void)? {
+        let userInfo = oracleToolCallPopoverUserInfo(item: item, openContext: oracleOpenContext)
+        return agentOraclePopoverAction(userInfo: userInfo)
+    }
+
+    private var inspectionSource: String {
+        if let arguments = item.toolArgsJSON?.trimmingCharacters(in: .whitespacesAndNewlines), !arguments.isEmpty {
+            return arguments
+        }
+        return item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     var body: some View {
-        StaticToolCardContainer(
-            iconName: toolIcon(for: item.toolName),
-            iconColor: ToolCardAccentResolver.color(for: item.toolName),
-            title: title,
-            subtitle: subtitle,
-            status: status,
-            timestamp: item.timestamp,
-            showsTimestamp: !showsCancelButton,
-            headerTrailingView: showsCancelButton ? AnyView(ToolCardCancelButton(action: cancelActiveToolsAction!)) : nil,
-            onTap: agentOraclePopoverAction(userInfo: oracleToolCallPopoverUserInfo(item: item, openContext: oracleOpenContext))
-        ) {
-            // Tool calls in progress don't show args by default
-            EmptyView()
+        if let oracleAction, subtitleAccessory == nil {
+            StaticToolCardContainer(
+                iconName: toolIcon(for: item.toolName),
+                iconColor: ToolCardAccentResolver.color(for: item.toolName),
+                title: title,
+                subtitle: subtitle,
+                status: status,
+                timestamp: item.timestamp,
+                showsTimestamp: !showsCancelButton,
+                headerTrailingView: headerTrailingView,
+                headerInteraction: .tap(oracleAction)
+            ) {
+                EmptyView()
+            }
+        } else {
+            ToolCardContainer(
+                iconName: toolIcon(for: item.toolName),
+                iconColor: ToolCardAccentResolver.color(for: item.toolName),
+                title: title,
+                subtitle: subtitle,
+                subtitleAccessory: subtitleAccessory,
+                status: status,
+                timestamp: item.timestamp,
+                showsTimestamp: !showsCancelButton,
+                headerTrailingView: headerTrailingView,
+                isExpandable: !inspectionSource.isEmpty,
+                isExpanded: $isExpanded
+            ) {
+                ToolScrollableMarkdownTextView(text: formattedToolArguments(inspectionSource), maxHeight: 220)
+            }
         }
     }
 }

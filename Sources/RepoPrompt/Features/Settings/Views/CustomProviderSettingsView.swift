@@ -1,7 +1,8 @@
+import RepoPromptDesignSystem
 import SwiftUI
 
 struct CustomProviderSettingsView: View {
-    @ObservedObject var viewModel: APISettingsViewModel
+    @Bindable var viewModel: APISettingsViewModel
 
     @State private var showAlert = false
     @State private var alertMessage = ""

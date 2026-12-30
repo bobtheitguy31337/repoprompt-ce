@@ -1,25 +1,35 @@
 import CoreFoundation
 import Foundation
 import MCP
+import RepoPromptDesignSystem
 import SwiftUI
 
 struct ToolMarkdownExpandedContent: View {
     let item: AgentChatItem
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var maxHeight: CGFloat {
         fontPreset.scaledClamped(200, max: 320)
     }
 
     private var output: ToolResultMarkdownRenderer.Output? {
-        ToolResultMarkdownRenderer.render(
+        if toolResultIsSummaryOnly(item) {
+            return nil
+        }
+        return ToolResultMarkdownRenderer.render(
             toolName: item.toolName,
             argsJSON: item.toolArgsJSON,
             resultPayload: item.toolResultJSON ?? item.text
         )
+    }
+
+    private var formattedArgsText: String? {
+        guard let rawArgs = item.toolArgsJSON?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawArgs.isEmpty
+        else {
+            return nil
+        }
+        return formattedToolArguments(rawArgs)
     }
 
     var body: some View {
@@ -31,6 +41,24 @@ struct ToolMarkdownExpandedContent: View {
             } else {
                 ToolScrollableMarkdownTextView(text: output.text, maxHeight: maxHeight)
             }
+        } else if toolResultIsSummaryOnly(item) {
+            VStack(alignment: .leading, spacing: 6) {
+                if let formattedArgsText {
+                    ToolScrollableMarkdownTextView(text: formattedArgsText, maxHeight: min(maxHeight, 160))
+                }
+                if let summary = storageStatusSubtitle(for: item) {
+                    Text(summary)
+                        .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
+                        .foregroundColor(.secondary)
+                        .textSelection(.enabled)
+                }
+                Text("Full tool output was compacted for storage.")
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 10.5))
+                    .foregroundColor(.secondary.opacity(0.8))
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else if let formattedArgsText {
+            ToolScrollableMarkdownTextView(text: formattedArgsText, maxHeight: min(maxHeight, 200))
         } else {
             Text("No result")
                 .font(fontPreset.swiftUIFont(sizeAtNormal: 11, design: .monospaced))
@@ -42,11 +70,11 @@ struct ToolMarkdownExpandedContent: View {
 struct ToolScrollableMarkdownTextView: View {
     let text: String
     let maxHeight: CGFloat
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     /// Use the codeFont size (rawValue - 2) for a tighter fit in tool cards
     private var fontSize: Double {
-        max(Double(fontScale.preset.rawValue) - 2, 9)
+        max(Double(fontPreset.rawValue) - 2, 9)
     }
 
     var textKitView: TextKitView {

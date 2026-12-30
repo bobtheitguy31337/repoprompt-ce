@@ -18,7 +18,7 @@ REPOPROMPT_RUN_INTERACTIVE_MENU_TESTS=1 make dev-test FILTER=RepoPromptTests.Age
 This opt-in intentionally displays windows/menus and may steal focus. Do not set it
 in routine suite or CI environments. No production menu behavior is disabled.
 
-Use this guide for contributor-facing XCTest changes. Follow `AGENTS.md` for coordinated daemon use, style checks, and lifecycle approvals. Use `$rpce-test-quality` when deciding whether coverage is worth adding, retaining, consolidating, or removing.
+Use this guide for contributor-facing XCTest changes. Follow `AGENTS.md` for coordinated daemon use, style checks, and narrowest-first validation. Use `$rpce-test-quality` when deciding whether coverage is worth adding, retaining, consolidating, or removing.
 
 ## Agent session fixture retirement (M9.4 phase 0)
 
@@ -90,11 +90,10 @@ the configured Swift toolchain is still required. It does not resolve Swift pack
 the app, install tools, or claim complete validation. Untracked-file whitespace and
 secret scans are not covered; mandatory commit/push preflight still applies.
 
-Then choose the narrowest relevant coordinated check (`make dev-test FILTER=<Suite>`,
+Then choose the narrowest relevant coordinated check (`make dev-test MODULE=<Target>Tests`, `make dev-test FILTER=<Suite>`,
 `make dev-provider-test FILTER=<Suite>`, `make dev-lint`). Check nonzero executed test
-counts. Use the contribution skill's `pr-ready` lane for the outgoing-range-selected
-broader pass. Use `make dev-release-preflight` and an explicitly requested manual
-`Release Candidate` workflow for packaging changes. Live app lifecycle requires approval.
+counts. Routine changes do not require full `make dev-test` or `preflight.sh pr-ready` locally — hosted CI runs the full sharded suite. Use `make dev-release-preflight` and an explicitly requested manual
+`Release Candidate` workflow for packaging changes.
 
 **Style means integration passed, not release-ready.** It still requires all root,
 provider, module, static, secret and Sentry/privacy obligations. Tip/stable qualify
@@ -138,11 +137,48 @@ python3 Tests/Diagnostics/test_claude_statusline_probe.py
 make dev-test FILTER=ClaudeStatusLineCompatibilityProbeTests
 ```
 
-After separately authorizing and building/launching the debug app, pass `--claude-statusline-probe /tmp/rpce-statusline-probe-UNIQUE/settings.json` as an app launch argument. Only the first new first-party Claude native process claims it; existing processes and compatible backends are not instrumented. Start one ordinary user-requested Claude turn, then inspect `invocations.ndjson` in that private directory. Do not launch synthetic turns just to collect usage. There is no installation into user/project settings: `--settings` supplies only the session's status-line override. The probe deliberately does not run the user's original status-line script.
+After building/launching the debug app, pass `--claude-statusline-probe /tmp/rpce-statusline-probe-UNIQUE/settings.json` as an app launch argument. Only the first new first-party Claude native process claims it; existing processes and compatible backends are not instrumented. Start one ordinary user-requested Claude turn, then inspect `invocations.ndjson` in that private directory. Do not launch synthetic turns just to collect usage. There is no installation into user/project settings: `--settings` supplies only the session's status-line override. The probe deliberately does not run the user's original status-line script.
 
 Records contain receipt time, byte count, sanitized CLI version, and only five-hour/seven-day percentages and reset timestamps. Percentages remain 0–100; omitted values remain unknown. Receipt time and repeated identical values do not establish measurement freshness or account identity. No records feed the usage UI or router. The collector has a two-second timeout, 64 KiB input limit and 256 KiB log cap. Its fixed `RPCE_STATUSLINE_PROBE` stdout sentinel is deliberate: check whether it leaks into the native event stream or affects the turn. Do not ship that sentinel as a production status line.
 
 Managed settings can override the probe. Zero invocations are inconclusive without a known-working authorized interactive control, and results apply only to the tested CLI version/configuration. Keep the output private; remove the temporary directory manually after inspection. The `claimed` marker is intentionally not automatically reset, including after a failed launch.
+
+## MCP tool-call timing
+
+Each production `tools/call` that takes at least one second emits one `event=mcpToolCall.timing`
+line through the `MCPToolCallTiming` OSLog category, in release builds too. To log every
+call, enable execution tracing:
+`defaults write <bundle-id> enableMCPToolExecutionTrace -bool YES`. Read the lines with:
+
+```bash
+log show --last 30m --predicate 'category == "MCPToolCallTiming"' --style compact
+```
+
+`invocation=` matches the ID in execution traces. `totalMS` runs from handler entry until the
+result is ready, and is the sum of these exclusive stages:
+
+| Stage | Covers |
+| --- | --- |
+| `pre_lane` | Handler entry, argument normalization, routing context and tool policy |
+| `lane_wait` | Waiting for the per-connection lane |
+| `routing` | Window and run resolution once the lane is held |
+| `resource_wait` | Waiting for the window or app resource lease |
+| `prepare` | Observers, ownership and tool lookup before dispatch |
+| `provider` | The tool itself, including the execution supervisor's own checks |
+| `publish` | Formatting, completion observers and other work after the tool or a rejection |
+
+A call that ends early leaves the stages it skipped at zero. `file_search.*` and `agent_run.*`
+fields, and most phases other tools report to the watchdog, are sections of `provider`; export
+formatting and publication belong to `publish`. Provider time that no section covers is
+unattributed, not free. `agent_run.started_wait` is time spent waiting for the child after it
+started; exclude it when judging start latency. `unfinished=` names a section that started and
+never completed. Each `get_code_structure` interval ends at the next checkpoint or a successful
+return. Timing these checkpoints leaves the watchdog reports unchanged.
+
+Durations are elapsed time, not CPU time, and executor contention can inflate any stage.
+Response encoding and the socket write happen after the handler returns and are not covered;
+debug builds trace those with `MCPResponseDeliveryTracer`. Lines hold only catalog tool and
+operation names, random IDs, fixed section names and durations.
 
 ## Agent admission slow-phase diagnostics
 
@@ -187,7 +223,7 @@ It exercises fresh/existing-tab persistence scopes, the real canonical refresh's
 own-save wait, threshold/outcome/correlation accounting, and emission after lease
 release without wall-clock timing assertions.
 No live launch is required for these tests; capturing a real slow admission still
-requires a separately authorized running-app investigation.
+requires a running-app investigation.
 
 ## Quality gate before adding a test
 
@@ -220,10 +256,49 @@ per-file root-state copies, repeated indexing/sorting, and excessive discovery o
 measure allocator cost or end-to-end UI latency; latency claims require a separate
 controlled measurement with a declared workload, threshold and sample protocol.
 
+## Agent transcript responsiveness (opt-in, #1809)
+
+Run the hosted controls first, then the four timed cases on a quiet Mac in a clean worktree. Use the same harness revision, Debug settings, machine and toolchain on both sides of a comparison. Pin the production tree separately when applying a test-only patch. Keep the whole log, including warmups, failures and missing samples.
+
+```sh
+RPCE_RUN_SCALE_TESTS=1 RPCE_RUN_M10D_RESPONSIVENESS=1 ./conductor test --filter 'RepoPromptTests.AgentM10DResponsivenessDiagnosticsTests/test(HostedInputWitness|DelayedWatermark|ReplayCatchUp)' --full-log
+RPCE_RUN_SCALE_TESTS=1 RPCE_RUN_M10D_RESPONSIVENESS=1 ./conductor test --filter 'RepoPromptTests.AgentM10DResponsivenessDiagnosticsTests/testScenario' --full-log
+```
+
+Each case uses one warmup and five measured runs. The host is an offscreen AppKit window containing the production Agent pane. The endpoint is a verified native view update after hosted layout. It does not measure physical display or provider latency. Network providers and the native Codex coordinator are outside this replay.
+
+- Restore 1,000 turns, close and reattach. Start each load timer before activation. Offer 44 inputs per visit at 50 ms intervals. The first scroll needs a document. Preserve its arrival and the subsequent ordered backlog until that layout. Drain before each teardown. Report session readiness and hosted load completion separately. Verify the original turn IDs and order on both hosts.
+- Start with 300 turns per session. Replay one stream, four retained streams, then four streams with presentation detach/reattach and one terminal save held for a second. An independent producer submits one main-queue block per tick in order. Each stream receives 3,000 ordered 128-byte deltas at 100 Hz through `AgentSessionStreamRuntime`. Check the original history IDs, completed turn, activity count and exact live and saved bytes. The harness flushes the stream, prepares the terminal transcript and publishes the updated bindings through the session's runtime scope. This lets the runtime decide which tabs need display work. The harness requests persistence directly and does not exercise a real provider's terminal callback.
+- Offer exactly 300 inputs from 50 ms through 29.95 s at 100 ms intervals. Join the scripted actions before the terminal flush. A slower app must perform the same work. Read `M10D_INGRESS` for the last arrival, last admission, completion of both scripts and durable settlement, all timed from replay start. The lifetime case adds ten inputs during the one-second hold. Start the three independent saves before awaiting any of them and record each completion relative to the hold in `M10D_SAVE`. Only the retained four-stream case is the resource comparison.
+- Type and scroll alternately, switching every 20 input steps on restore or 40 while streaming. Switch back on the next step except on the lifetime leg, which rotates through all four tabs. Verify the editor identity and draft, movement to the requested scroll position, and the destination tab's distinct draft. Scroll the transcript clip view to the bottom or 24 points above it. Check movement and position again after layout. Only the untimed control waits for a stable viewport. Count detached ticks separately. Busy ticks count inputs that arrived before the previous action finished.
+- The input budget uses arrival through verified commit. In `M10D_ACTION_SUMMARY`, `queueP95MS` includes main-actor admission, preceding queued actions and any wait for the first document. `dispatchToCommitP95MS` isolates the time from applying an action through verification. These percentiles cannot be added together.
+- Read `M10D_INPUT`, `M10D_MISS` and `M10D_COVERAGE` before interpreting latency. Missing observations are never zero-latency samples. `M10D_INGRESS` separates producer lateness from main-actor admission. Report ticks without an attached replay session as `offscreenTicks`. A committed watermark can cover earlier visible arrivals only in the same tab visit. Count arrivals admitted after a switch, pending at a switch and still pending at the end separately. `M10D_COVERAGE_BOUND` brackets the pooled p95 by placing unwitnessed arrivals before or after every measured one. If the bounds straddle 100 ms the result is inconclusive and fails the check. An infinite upper bound alone cannot demonstrate a pass.
+- Compare pooled input and eligible event p95 against 100 ms. For each run, `cpuInLongestMS` is the main-thread CPU used during its longest run-loop busy interval and `maxBusyThreadCPUMS` is the largest CPU time in any interval. `cpuOver250` counts intervals using ≥250 ms of main-thread CPU. Investigate every wall interval ≥250 ms alongside scheduler delay. Report each action separately. Validate current ownership, the independent save deadline and all durable results even if the latency budget fails.
+- Compare median process CPU seconds and median sampled peak RSS on equal retained work against 1.10× baseline. Measure from replay startup through durable settlement in the XCTest process that hosts the replay and the app. The 10 ms probe samples resident size and physical footprint separately. Include any new execution process in future comparisons.
+- Use the per-session `M10D_PERF` counters to separate work on the selected tab, the briefly visited tab and the two unvisited tabs. Counts are differences across the replay interval. Duration maxima cover the session lifetime, including hydration. A projection publication alone cannot satisfy an input or event witness.
+
+### Historical run on 2026-12-27
+
+This run predates the terminal binding change. Its harness forced display work on hidden tabs and could leave the visible transcript stale. Use these numbers only to reproduce that earlier run. For comparisons with the current harness, measure a fresh control with the same test file on the target production revision.
+
+Production `eb56fe44e4e0fe2b3b290d0241eb753b87183fae`, unchanged `Sources` tree `745850badea06902659d03e71e5748d425e76bdc`, test file blob `f3b0d66e80f1e743068d22e55eb05090cf53bac7`. Clean worktree, Apple M2 (8 cores, 24 GiB), macOS 26.7.3 (25G342), Xcode 27.3 (27C47), Apple Swift 6.4.4, arm64 Debug. Use the commands above in order, with all timed cases in one invocation. The three controls passed. The timed methods finished with 17 failed assertions across latency, busy intervals and single-stream event coverage.
+
+The table gives pooled p95 in milliseconds for verified observations, with verified / eligible counts in parentheses. Input includes time queued behind prior scripted actions. Every case exceeded 100 ms even when ranking all unwitnessed arrivals ahead of all verified ones. Missing scroll and event observations preclude precise streaming population p95 estimates.
+
+| Case | Input | Visible event | Busy intervals ≥250 ms, wall / main-thread CPU |
+| --- | ---: | ---: | ---: |
+| Restore and reattach | 1,938.71 (425/440) | — | 34 / 34 |
+| One stream | 6,828.16 (1,287/1,500) | 1,127.58 (4,456/14,448) | 76 / 63 |
+| Four retained | 9,136.23 (1,307/1,500) | 2,947.56 (6,050/15,000) | 112 / 86 |
+| Four rotating with delayed save | 7,852.85 (1,334/1,550) | 4,300.94 (6,241/15,000) | 77 / 58 |
+
+All 45 measured streams matched the expected live and saved content. All 15 independent writes completed before the one-second deadline. The four-retained reference measured CPU seconds of 39.585, 39.451, 38.906, 40.106 and 40.037 and peak RSS of 344.8, 300.7, 308.7, 313.5 and 307.3 MiB. The medians for that revision were **39.585 s and 308.7 MiB**. These figures include the hosted test driver on a shared machine. Repeat both sides if the measurement protocol or machine changes.
+
 ## Add and run root or provider XCTest coverage
 
-- **Root target:** place app-integrated and root-package tests under `Tests/RepoPromptTests` and validate with `make dev-test`.
-- **Provider target:** place provider protocol, codec, translation, launch-argument, or model-mapping tests under `Packages/RepoPromptAgentProviders/Tests/RepoPromptClaudeCompatibleProviderTests` and validate with `make dev-provider-test`.
+- **App-free module target:** place deterministic non-UI tests in the owning `Tests/<Target>Tests` target and validate with `make dev-test MODULE=<Target>Tests` (builds only that slice).
+- **Root app target:** place app-integrated tests under `Tests/RepoPromptTests` and validate with `make dev-test FILTER=<Suite>`.
+- **Provider target:** place provider protocol, codec, translation, launch-argument, or model-mapping tests under `Packages/RepoPromptAgentProviders/Tests/RepoPromptClaudeCompatibleProviderTests` and validate with `make dev-provider-test FILTER=<Suite>`.
 - Keep one coherent contract per method. Labeled tables are appropriate when cases differ only by input, boundary, or expected outcome.
 - Control time, randomness, locale, environment, resources, ordering, and concurrency. Prefer gates, clocks, or continuations over sleeps, and verify meaningful cleanup or ownership.
 
@@ -324,7 +399,7 @@ not PASS.
 
 ## Cursor model controls: live verification map
 
-Use conductor for build/health checks (`make dev-build`, `make dev-smoke`); launch/relaunch requires approval. Drive the UI with Cua Driver in background delivery.
+Use conductor for build/health checks (`make dev-build`, `make dev-run`, `make dev-smoke`). Drive the UI with Cua Driver in background delivery.
 
 | Feature | User / agent path | Observable proof | Prerequisites / traps |
 | --- | --- | --- | --- |
@@ -979,8 +1054,7 @@ evidence.
 `codemap-gate` is the packaged-app release authority for live codemap demand.
 It uses the already-running current DEBUG app, `rpce-cli-debug`, the exact
 dedicated workspace plan above, and real `agent_run` sessions. It never builds,
-launches, stops, or relaunches the app. Prepare lifecycle state separately with
-the approval required by `AGENTS.md`. The planned root must be an owned,
+launches, stops, or relaunches the app; prepare lifecycle state separately with `make dev-run`. The planned root must be an owned,
 synthetic or explicitly source-allowlisted Git workspace with at least 5,000
 supported code files; the existing `plan` command's 100,000-file minimum is a
 valid stronger fixture. Each measured directory fixture must remain within the
@@ -1232,3 +1306,4 @@ python3 Scripts/worktree_startup_live_benchmark.py cleanup --help
 - Style, guardrail, build, smoke, or packaging evidence when applicable.
 - For performance work: measurement protocol, retained evidence, sample validity, and timing comparison.
 - Any coverage deliberately omitted, removed, moved to diagnostics, or replaced by a guardrail, with justification.
+- [Modularization PR review checks](../CONTRIBUTING.md#modularization-pr-review-checklist) for module ownership, test placement, and dependency boundaries.

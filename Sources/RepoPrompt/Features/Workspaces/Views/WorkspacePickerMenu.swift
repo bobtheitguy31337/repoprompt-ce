@@ -1,3 +1,5 @@
+import RepoPromptDesignSystem
+import RepoPromptWorkspaceCore
 import SwiftUI
 
 /// Compact, font‑scale aware workspace picker.
@@ -10,7 +12,7 @@ import SwiftUI
 ///
 /// SEARCH-HELPER: Workspace Picker, workspace switcher, switch workspace menu
 struct WorkspacePickerMenu<Label: View>: View {
-    @ObservedObject var workspaceManager: WorkspaceManagerViewModel
+    let workspaceManager: WorkspaceManagerViewModel
     var query: WorkspaceMenuQuery = .init()
     var includeSaveActions: Bool = false
     var includeExitAction: Bool = false
@@ -18,10 +20,7 @@ struct WorkspacePickerMenu<Label: View>: View {
     @ViewBuilder var label: () -> Label
 
     @State private var isPresented = false
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     /// Popover metrics. Keep this close to the native workflow popover: enough
     /// breathing room for scaled fonts, but still compact for a picker menu.
@@ -80,7 +79,7 @@ struct WorkspacePickerMenu<Label: View>: View {
             label()
         }
         .popover(isPresented: $isPresented, arrowEdge: .bottom) {
-            menuContent
+            menuContent.onAppear { workspaceManager.refreshWorkspaceOpeningAvailability() }
         }
     }
 
@@ -90,14 +89,41 @@ struct WorkspacePickerMenu<Label: View>: View {
 
             divider
 
+            if let workspace = workspaceManager.activeWorkspace,
+               let select = workspaceManager.activeWorkspaceColorAction(for: workspace.id)
+            {
+                Menu {
+                    WorkspaceColorMenuSection(selection: workspace.workspaceColor) { color in
+                        select(color)
+                        isPresented = false
+                    }
+                } label: {
+                    HStack(spacing: rowSpacing) {
+                        Group {
+                            if let color = workspace.workspaceColor {
+                                WorkspaceColorDot(color: color)
+                            } else {
+                                Color.clear
+                            }
+                        }
+                        .frame(width: checkmarkColumnWidth, height: 12)
+                        Text("Workspace Color")
+                            .font(fontPreset.swiftUIFont(sizeAtNormal: 13))
+                        Spacer()
+                    }
+                    .frame(minHeight: rowMinHeight)
+                }
+                .menuStyle(.borderlessButton)
+                .padding(.horizontal, rowHorizontalPadding)
+            }
+
             menuRow(title: "Manage Workspaces…", isSelected: false, isDisabled: false) {
                 isPresented = false
                 onManageWorkspaces()
             }
 
             if includeSaveActions,
-               let current = workspaceManager.activeWorkspace,
-               !current.isSystemWorkspace
+               workspaceManager.activeWorkspace != nil
             {
                 divider
                 menuRow(title: "Save Workspace (⌘S)", isSelected: false, isDisabled: false) {
@@ -109,8 +135,7 @@ struct WorkspacePickerMenu<Label: View>: View {
                     Task { await workspaceManager.saveAndExitToFallback() }
                 }
             } else if includeExitAction,
-                      let current = workspaceManager.activeWorkspace,
-                      !current.isSystemWorkspace
+                      workspaceManager.activeWorkspace != nil
             {
                 divider
                 menuRow(title: "Exit Workspace", isSelected: false, isDisabled: false) {
@@ -140,6 +165,7 @@ struct WorkspacePickerMenu<Label: View>: View {
                         let isSelected = ws.id == workspaceManager.activeWorkspaceID
                         menuRow(
                             title: ws.name,
+                            color: ws.workspaceColor,
                             isSelected: isSelected,
                             isDisabled: isSelected
                         ) {
@@ -158,6 +184,7 @@ struct WorkspacePickerMenu<Label: View>: View {
 
     private func menuRow(
         title: String,
+        color: WorkspaceColor? = nil,
         isSelected: Bool,
         isDisabled: Bool,
         action: @escaping () -> Void
@@ -172,6 +199,10 @@ struct WorkspacePickerMenu<Label: View>: View {
                     }
                 }
                 .frame(width: checkmarkColumnWidth)
+
+                if let color {
+                    WorkspaceColorDot(color: color)
+                }
 
                 Text(title)
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 13, weight: isSelected ? .semibold : .regular))

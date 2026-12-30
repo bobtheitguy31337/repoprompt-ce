@@ -1,73 +1,9 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
-
-struct AgentMCPInteractionResponsePayload: Equatable {
-    enum ResponseArgument: Equatable {
-        case missing
-        case scalar(String)
-        case nonScalar
-    }
-
-    enum AnswerValueShape: Equatable {
-        case scalarString
-        case stringArray
-        case structuredObject
-    }
-
-    let suppliedArgumentNames: Set<String>
-    let text: String?
-    let skip: Bool
-    let explicitSkip: Bool
-    let responseArgument: ResponseArgument
-    let amendment: String?
-    let answerValueShapesByQuestionID: [String: AnswerValueShape]
-    let hasNormalizedAnswerFieldNames: Bool
-    let answersByQuestionID: [String: [String]]
-    let askUserAnswersByQuestionID: [String: AgentAskUserAnswer]
-    let hasStructuredAnswerObjects: Bool
-    let elicitationActionRaw: String?
-    let elicitationContent: [String: AgentJSONValue]
-    let elicitationMeta: [String: AgentJSONValue]
-
-    init(
-        suppliedArgumentNames: Set<String> = [],
-        text: String?,
-        skip: Bool,
-        explicitSkip: Bool = false,
-        responseArgument: ResponseArgument,
-        amendment: String?,
-        answerValueShapesByQuestionID: [String: AnswerValueShape] = [:],
-        hasNormalizedAnswerFieldNames: Bool = false,
-        answersByQuestionID: [String: [String]],
-        askUserAnswersByQuestionID: [String: AgentAskUserAnswer] = [:],
-        hasStructuredAnswerObjects: Bool = false,
-        elicitationActionRaw: String? = nil,
-        elicitationContent: [String: AgentJSONValue] = [:],
-        elicitationMeta: [String: AgentJSONValue] = [:]
-    ) {
-        self.suppliedArgumentNames = suppliedArgumentNames
-        self.text = text
-        self.skip = skip
-        self.explicitSkip = explicitSkip
-        self.responseArgument = responseArgument
-        self.amendment = amendment
-        self.answerValueShapesByQuestionID = answerValueShapesByQuestionID
-        self.hasNormalizedAnswerFieldNames = hasNormalizedAnswerFieldNames
-        self.answersByQuestionID = answersByQuestionID
-        self.askUserAnswersByQuestionID = askUserAnswersByQuestionID
-        self.hasStructuredAnswerObjects = hasStructuredAnswerObjects
-        self.elicitationActionRaw = elicitationActionRaw
-        self.elicitationContent = elicitationContent
-        self.elicitationMeta = elicitationMeta
-    }
-
-    func containsArgument(_ name: String) -> Bool {
-        suppliedArgumentNames.contains(name)
-    }
-}
 
 /// Validated request-scoped response; never persisted and not itself authorization.
 enum AgentPendingInteractionResolution {
@@ -336,8 +272,7 @@ extension AgentSessionInteractionRuntime {
                 }
                 return .permissions(request: request, decision: decision)
             }
-            guard let approval = session.pendingApproval,
-                  approval.id == interactionID
+            guard let approval = session.pendingApproval(matching: interactionID)
             else {
                 throw MCPError.invalidParams("The pending approval no longer matches interaction_id.")
             }
@@ -364,7 +299,7 @@ extension AgentSessionInteractionRuntime {
                     "response must be one of: \(mcpApprovalDecisionLabels(for: approval, session: session, includeAliases: false).joined(separator: ", "))."
                 )
             }
-            guard CodexAgentModeCoordinator.allowsApprovalDecision(decision, request: approval, session: session) else {
+            guard Self.allowsApprovalDecision(decision, request: approval, session: session) else {
                 throw MCPError.invalidParams(
                     "response must be one of: \(mcpApprovalDecisionLabels(for: approval, session: session, includeAliases: false).joined(separator: ", ")). No response was applied."
                 )
@@ -419,7 +354,7 @@ extension AgentSessionInteractionRuntime {
             }
         case let .approval(request, decision):
             guard submitApprovalDecision(command: command, requestID: request.id, decision: decision) else {
-                let current = session.pendingApproval ?? request
+                let current = session.pendingApproval(matching: request.id) ?? session.pendingApproval ?? request
                 throw MCPError.invalidParams(
                     "The approval is unavailable, unsupported, or no longer matches interaction_id. response must be one of: \(mcpApprovalDecisionLabels(for: current, session: session, includeAliases: false).joined(separator: ", ")). No response was applied."
                 )

@@ -268,18 +268,17 @@ package final class CodexExecAgentProvider: HeadlessAgentProvider {
                                         print("[DEBUG] CodexExec: Starting stream with timeout 6000s")
                                     }
 
-                                    let expectedPIDRunID = context.runID
+                                    let attemptBinding = try await self.host.attemptLaunchBinding(runID: context.runID, replacingProcess: attemptNumber > 1)
+                                    let pidCallbacks = attemptBinding.pidCallbacks
+                                    let launchArgs = args + attemptBinding.additionalArguments
                                     let stream = try await runner.runStreaming(
-                                        args: args,
+                                        args: launchArgs,
                                         stdin: combinedPrompt,
                                         outputMode: .none,
                                         timeout: 6000,
-                                        onProcessStarted: { [host = self.host] pid in
-                                            await host.registerExpectedPID(pid, runID: expectedPIDRunID)
-                                        },
-                                        onProcessTerminated: { [host = self.host] pid in
-                                            await host.clearExpectedPID(pid, runID: expectedPIDRunID)
-                                        }
+                                        additionalEnvironment: attemptBinding.additionalEnvironment,
+                                        onProcessStarted: pidCallbacks.started,
+                                        onProcessTerminated: pidCallbacks.terminated
                                     )
 
                                     var framer = LineFramer()
@@ -518,15 +517,10 @@ package final class CodexExecAgentProvider: HeadlessAgentProvider {
         if enableDebugLogging {
             print("[DEBUG] CodexExec: Disposing provider, cancelling stream task & runners")
         }
-        streamTask?.cancel()
+        let task = streamTask
+        task?.cancel()
         await runner?.cancelAll()
-    }
-
-    func extractUserMessage(from aiMessage: AIMessage) -> String {
-        if let lastUserIndex = aiMessage.conversationMessages.lastIndex(where: { $0.role == .user }) {
-            return aiMessage.conversationMessages[lastUserIndex].content
-        }
-        return ""
+        await task?.value
     }
 
     private func retryActionForProcessFailure(

@@ -1,5 +1,6 @@
 import AppKit
 import IOKit.pwr_mgt
+import Observation
 import RepoPromptRemoteProtocol
 import ServiceManagement
 
@@ -7,41 +8,95 @@ import ServiceManagement
 /// held only while an authoritative Agent Mode session is active or waiting
 /// for input; an idle gateway does not keep the Mac awake.
 @MainActor
-final class RemoteAvailabilityController: ObservableObject {
+@Observable
+final class RemoteAvailabilityController {
     private static let launchAtLoginKey = "RepoPrompt.remote.launchAtLogin"
 
-    @Published private(set) var launchAtLoginEnabled: Bool
-    @Published private(set) var preventsIdleSleepForActiveRun = false
-    @Published private(set) var lastError: String?
+    private(set) var launchAtLoginEnabled: Bool
+    private(set) var preventsIdleSleepForActiveRun = false
+    private var registrationError: String?
+    private var statusError: String?
+    private var sleepError: String?
 
-    private var assertionID = IOPMAssertionID(kIOPMNullAssertionID)
-
-    init() {
-        launchAtLoginEnabled = UserDefaults.standard.bool(forKey: Self.launchAtLoginKey)
-        refreshLaunchAtLoginStatus()
+    var lastError: String? {
+        registrationError ?? sleepError ?? statusError
     }
 
-    func setLaunchAtLogin(_ enabled: Bool) {
-        do {
+    @ObservationIgnored private var assertionID = IOPMAssertionID(kIOPMNullAssertionID)
+    private let defaults: UserDefaults
+    private let updateRegistration: (Bool) throws -> Void
+    private let statusProvider: @Sendable () -> SMAppService.Status
+    @ObservationIgnored private var statusRefreshGeneration: UInt64 = 0
+    @ObservationIgnored private var statusRefreshTask: Task<Void, Never>?
+
+    init(
+        defaults: UserDefaults = .standard,
+        updateRegistration: @escaping (Bool) throws -> Void = { enabled in
             if enabled {
                 try SMAppService.mainApp.register()
             } else {
                 try SMAppService.mainApp.unregister()
             }
-            UserDefaults.standard.set(enabled, forKey: Self.launchAtLoginKey)
+        },
+        statusProvider: @escaping @Sendable () -> SMAppService.Status = { SMAppService.mainApp.status }
+    ) {
+        self.defaults = defaults
+        self.updateRegistration = updateRegistration
+        self.statusProvider = statusProvider
+        launchAtLoginEnabled = defaults.bool(forKey: Self.launchAtLoginKey)
+    }
+
+    deinit {
+        statusRefreshTask?.cancel()
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        statusRefreshGeneration &+= 1
+        statusRefreshTask?.cancel()
+        statusRefreshTask = nil
+        do {
+            try updateRegistration(enabled)
+            defaults.set(enabled, forKey: Self.launchAtLoginKey)
             launchAtLoginEnabled = enabled
-            lastError = nil
+            registrationError = nil
+            statusError = nil
         } catch {
-            lastError = "Launch at login could not be updated: \(error.localizedDescription)"
+            registrationError = "Launch at login could not be updated: \(error.localizedDescription)"
             refreshLaunchAtLoginStatus()
         }
     }
 
+    /// Probes `SMAppService.mainApp.status` off the main actor so ServiceManagement XPC
+    /// never blocks app launch or Settings presentation.
     func refreshLaunchAtLoginStatus() {
-        let status = SMAppService.mainApp.status
+        statusRefreshGeneration &+= 1
+        let generation = statusRefreshGeneration
+        statusRefreshTask?.cancel()
+        let statusProvider = statusProvider
+        statusRefreshTask = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            let status: SMAppService.Status = await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    continuation.resume(returning: statusProvider())
+                }
+            }
+            guard let self, !Task.isCancelled, statusRefreshGeneration == generation else { return }
+            applyLaunchAtLoginStatus(status)
+        }
+    }
+
+    #if DEBUG
+        func awaitPendingLaunchAtLoginRefreshForTesting() async {
+            await statusRefreshTask?.value
+        }
+    #endif
+
+    private func applyLaunchAtLoginStatus(_ status: SMAppService.Status) {
         launchAtLoginEnabled = status == .enabled || status == .requiresApproval
         if status == .notFound {
-            lastError = "The installed app bundle does not expose a launch-at-login registration."
+            statusError = "The installed app bundle does not expose a launch-at-login registration."
+        } else {
+            statusError = nil
         }
     }
 
@@ -79,14 +134,16 @@ final class RemoteAvailabilityController: ObservableObject {
             &createdAssertion
         )
         guard result == kIOReturnSuccess else {
-            lastError = "Active-run sleep prevention could not be enabled (IOKit status \(result))."
+            sleepError = "Active-run sleep prevention could not be enabled (IOKit status \(result))."
             return
         }
+        sleepError = nil
         assertionID = createdAssertion
         preventsIdleSleepForActiveRun = true
     }
 
     private func releaseSleepAssertionIfNeeded() {
+        if sleepError != nil { sleepError = nil }
         guard assertionID != IOPMAssertionID(kIOPMNullAssertionID) else {
             preventsIdleSleepForActiveRun = false
             return

@@ -1,6 +1,8 @@
 import Foundation
 import RepoPromptACPProviders
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 import RepoPromptShared
@@ -60,6 +62,7 @@ enum AgentModelsSettingsNotification {
     static let scopeKey = "scope"
     static let workspaceIDKey = "workspaceID"
     static let sourceWorkspaceIDKey = "sourceWorkspaceID"
+    static let deliveredStoreKey = "agentModelsSettingsDeliveredStore"
 
     enum Scope: String {
         case global
@@ -91,7 +94,7 @@ enum AgentModelsSettingsNotification {
 /// Runtime catalogs, UI projections, and application side effects remain app-owned.
 extension GlobalSettingsStore {
     func fileMentionPickerStyle() -> FileMentionPickerStyle {
-        FileMentionPickerStyle.normalized(rawValue: scalarPreferences.ui?.fileMentionPickerStyle)
+        FileMentionPickerStyle.normalized(rawValue: fileMentionPickerStyleRaw())
     }
 
     func fileMentionPickerConfiguration() -> FileMentionPickerConfiguration {
@@ -105,6 +108,7 @@ extension GlobalSettingsStore {
     }
 
     func historyIdleThresholdMinutes() -> Int {
+        trackExternalDefaultsAccess()
         let raw = (defaults.object(forKey: HistoryMCPToolService.idleThresholdSettingsKey) as? Int)
             ?? AgentSessionMetadataRecord.defaultIdleThresholdMinutes
         // Defense for out-of-band writes; the UI slider caps 0...60 but `defaults write`
@@ -115,29 +119,7 @@ extension GlobalSettingsStore {
     func setHistoryIdleThresholdMinutes(_ minutes: Int) {
         let clamped = min(max(0, minutes), 1440)
         defaults.set(clamped, forKey: HistoryMCPToolService.idleThresholdSettingsKey)
-        objectWillChange.send()
-    }
-
-    func fontScaleBodySize() -> Double {
-        guard let rawValue = scalarPreferences.ui?.fontScaleBodySize,
-              let preset = FontScalePreset(rawValue: rawValue)
-        else {
-            return FontScalePreset.normal.rawValue
-        }
-        return preset.rawValue
-    }
-
-    func setFontScaleBodySize(_ rawValue: Double, commit: Bool = true) {
-        let normalized = FontScalePreset(rawValue: rawValue)?.rawValue ?? FontScalePreset.normal.rawValue
-        updateUIScalar(commit: commit) { settings in
-            settings.fontScaleBodySize = normalized
-        }
-    }
-
-    func reloadFontScaleBodySizeFromDisk() -> Double? {
-        reloadFontScaleBodySizeFromDisk { rawValue in
-            FontScalePreset(rawValue: rawValue)?.rawValue ?? FontScalePreset.normal.rawValue
-        }
+        notifyExternalSettingDidChange()
     }
 
     func postFileSystemPreferencesDidChange(
@@ -313,25 +295,31 @@ extension GlobalSettingsStore {
             customInstructions: customInstructions,
             validity: validity,
             revision: modelRouterSettingsRevision,
-            usageBalancing: AgentUsageBalancingConfiguration(
-                enabled: stored?.usageBalancingEnabled == true && AgentUsageBalancingPreset.stored(stored?.usageBalancingPreset) != nil,
-                preset: AgentUsageBalancingPreset.stored(stored?.usageBalancingPreset) ?? .evenPace,
-                overrideRouter: stored?.usageBalancingOverride == true
-            ),
+            usageBalancing: usageBalancingConfiguration(),
             allowPaidFastRouting: stored?.allowPaidFastRouting == true
         )
     }
 
+    func usageBalancingConfiguration() -> AgentUsageBalancingConfiguration {
+        let stored = scalarPreferences.modelRouter
+        return AgentUsageBalancingConfiguration(
+            enabled: stored?.usageBalancingEnabled == true && AgentUsageBalancingPreset.stored(stored?.usageBalancingPreset) != nil,
+            preset: AgentUsageBalancingPreset.stored(stored?.usageBalancingPreset) ?? .evenPace,
+            overrideRouter: stored?.usageBalancingOverride == true,
+            revision: usageBalancingSettingsRevision
+        )
+    }
+
     func setUsageBalancingEnabled(_ enabled: Bool) {
-        updateModelRouterScalar(commit: true) { $0.usageBalancingEnabled = enabled }
+        updateUsageBalancingScalar(commit: true) { $0.usageBalancingEnabled = enabled }
     }
 
     func setUsageBalancingPreset(_ preset: AgentUsageBalancingPreset) {
-        updateModelRouterScalar(commit: true) { $0.usageBalancingPreset = preset.rawValue }
+        updateUsageBalancingScalar(commit: true) { $0.usageBalancingPreset = preset.rawValue }
     }
 
     func setUsageBalancingOverride(_ enabled: Bool) {
-        updateModelRouterScalar(commit: true) { $0.usageBalancingOverride = enabled }
+        updateUsageBalancingScalar(commit: true) { $0.usageBalancingOverride = enabled }
     }
 
     func setAllowPaidFastRouting(_ enabled: Bool) {
@@ -445,10 +433,7 @@ extension GlobalSettingsStore {
     #endif
 
     func setTelemetryEnabled(_ enabled: Bool, commit: Bool = true) {
-        defaults.set(enabled, forKey: Self.telemetryEnabledDefaultsKey)
-        updateTelemetryScalar(commit: commit) { settings in
-            settings.enabled = enabled
-        }
+        setTelemetryPreference(enabled, commit: commit)
         if enabled {
             SentryTelemetryBootstrap.start()
         } else {
@@ -472,140 +457,6 @@ extension GlobalSettingsStore {
 
     func notificationPreferences() -> NotificationPreferences {
         (scalarPreferences.notifications ?? GlobalScalarPreferences.NotificationSettings()).resolved()
-    }
-
-    /// Returns a normalized global Context Builder agent and model selection.
-    /// Callers performing startup restoration should use
-    /// `persistedGlobalContextBuilderAgentSelection()` and validate against current availability.
-    func globalContextBuilderAgentSelection() -> (agentRaw: String?, modelRaw: String?) {
-        let persisted = persistedGlobalContextBuilderAgentSelection()
-        let normalized = AgentModelCatalog.normalizeSelection(
-            agentRaw: persisted.agentRaw,
-            modelRaw: persisted.modelRaw
-        )
-        return (normalized.agent.rawValue, normalized.modelRaw)
-    }
-
-    /// Returns the remembered raw model for a specific global Context Builder agent slot.
-    /// This intentionally exposes only the per-agent memory entry needed by
-    /// allowlisted settings surfaces; callers that need an executable selection
-    /// should continue using `globalContextBuilderAgentSelection()`.
-    func globalContextBuilderRememberedModelRaw(for agentRaw: String) -> String? {
-        let trimmedAgentRaw = agentRaw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard AgentProviderKind(rawValue: trimmedAgentRaw) != nil else { return nil }
-        guard let raw = globalDefaults.discoverModelsByAgent?[trimmedAgentRaw]?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty
-        else {
-            return nil
-        }
-        return raw
-    }
-
-    /// Sets the global Context Builder agent and model selection.
-    /// This is the only way to update the global Context Builder agent/model - workspace settings
-    /// should NOT be used for this purpose.
-    /// - Parameters:
-    ///   - agentRaw: The agent rawValue (e.g., "claudeCode", "codexExec", "openCode")
-    ///   - modelRaw: The model rawValue for the selected agent
-    ///   - markUserDefined: If true, marks this as a user-defined selection (prevents auto-apply override)
-    func setGlobalContextBuilderAgentSelection(
-        agentRaw: String,
-        modelRaw: String,
-        markUserDefined: Bool = true,
-        reason: String? = nil,
-        fileID: StaticString = #fileID,
-        line: UInt = #line,
-        function: StaticString = #function
-    ) {
-        let oldSelection = globalContextBuilderAgentSelection()
-        let globalDefaultsBeforeMutation = globalDefaults
-        let normalized = AgentModelCatalog.normalizeSelection(agentRaw: agentRaw, modelRaw: modelRaw)
-        globalDefaults.discoverAgentRaw = normalized.agent.rawValue
-        if globalDefaults.discoverModelsByAgent == nil {
-            globalDefaults.discoverModelsByAgent = [:]
-        }
-        globalDefaults.discoverModelsByAgent?[normalized.agent.rawValue] = normalized.modelRaw
-        if markUserDefined {
-            globalDefaults.didUserSetDiscoverAgentDefaults = true
-        }
-        recordSettingsWriteDiagnostic(
-            key: "globalContextBuilderAgentSelection",
-            oldValue: oldSelection.agentRaw.flatMap { oldAgentRaw in
-                oldSelection.modelRaw.map { "\(oldAgentRaw):\($0)" } ?? oldAgentRaw
-            },
-            newValue: "\(normalized.agent.rawValue):\(normalized.modelRaw)",
-            commit: true,
-            markUserDefined: markUserDefined,
-            reason: reason,
-            fileID: fileID,
-            line: line,
-            function: function
-        )
-        let globalDefaultsChanged = globalDefaultsBeforeMutation != globalDefaults
-        persistGlobalDefaultsChange(before: globalDefaultsBeforeMutation, commit: true)
-        if globalDefaultsChanged {
-            postAgentModelsSettingsDidChange(scope: .global)
-        }
-    }
-
-    /// Sets the global Context Builder agent and optionally updates/clears that agent's
-    /// remembered model slot. Passing `nil` or an empty string clears the current
-    /// remembered model entry for the selected agent; `globalContextBuilderAgentSelection()`
-    /// will still synthesize a runtime default when a concrete model is required.
-    func setGlobalContextBuilderAgentSelection(
-        agentRaw: String,
-        modelRaw: String?,
-        markUserDefined: Bool = true,
-        reason: String? = nil,
-        fileID: StaticString = #fileID,
-        line: UInt = #line,
-        function: StaticString = #function
-    ) {
-        let oldSelection = globalContextBuilderAgentSelection()
-        let globalDefaultsBeforeMutation = globalDefaults
-        let trimmedAgentRaw = agentRaw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let agent = AgentProviderKind(rawValue: trimmedAgentRaw)
-            ?? AgentModelCatalog.normalizeSelection(agentRaw: trimmedAgentRaw, modelRaw: modelRaw).agent
-        globalDefaults.discoverAgentRaw = agent.rawValue
-
-        let trimmedModelRaw = modelRaw?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let newModelRaw: String?
-        if let trimmedModelRaw, !trimmedModelRaw.isEmpty {
-            let normalized = AgentModelCatalog.normalizeSelection(
-                agentRaw: agent.rawValue,
-                modelRaw: trimmedModelRaw
-            )
-            if globalDefaults.discoverModelsByAgent == nil {
-                globalDefaults.discoverModelsByAgent = [:]
-            }
-            globalDefaults.discoverModelsByAgent?[normalized.agent.rawValue] = normalized.modelRaw
-            newModelRaw = normalized.modelRaw
-        } else {
-            globalDefaults.discoverModelsByAgent?[agent.rawValue] = nil
-            newModelRaw = nil
-        }
-
-        if markUserDefined {
-            globalDefaults.didUserSetDiscoverAgentDefaults = true
-        }
-        recordSettingsWriteDiagnostic(
-            key: "globalContextBuilderAgentSelection",
-            oldValue: oldSelection.agentRaw.flatMap { oldAgentRaw in
-                oldSelection.modelRaw.map { "\(oldAgentRaw):\($0)" } ?? oldAgentRaw
-            },
-            newValue: newModelRaw.map { "\(agent.rawValue):\($0)" } ?? agent.rawValue,
-            commit: true,
-            markUserDefined: markUserDefined,
-            reason: reason,
-            fileID: fileID,
-            line: line,
-            function: function
-        )
-        let globalDefaultsChanged = globalDefaultsBeforeMutation != globalDefaults
-        persistGlobalDefaultsChange(before: globalDefaultsBeforeMutation, commit: true)
-        if globalDefaultsChanged {
-            postAgentModelsSettingsDidChange(scope: .global)
-        }
     }
 
     /// Returns the global provider filter for recommendation generation. Absence means all providers.
@@ -673,6 +524,9 @@ extension GlobalSettingsStore {
 
     static func installProcessApplicationEventBridge(notificationCenter: NotificationCenter = .default) {
         applicationEventHandler = applicationEventAdapter(notificationCenter: notificationCenter)
+        // Defaults migration and identity configuration have completed. Seed the
+        // process reader before any provider can request a model off the main actor.
+        _ = GlobalSettingsStore.shared
     }
 
     private static func applicationEventAdapter(

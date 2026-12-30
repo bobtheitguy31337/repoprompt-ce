@@ -1,30 +1,68 @@
 import AppKit
-import Combine
+import Observation
+import RepoPromptDesignSystem
 import SwiftUI
 
 /// App-owned nonmodal surface: closing Settings does not hide an acquisition or
 /// forget a committed result. It never launches the downloaded application.
 @MainActor
 final class TipHistoryDownloadNoticeController {
-    private let panel: NSPanel
-    private var subscription: AnyCancellable?
+    typealias SetPanelVisible = @MainActor (Bool) -> Void
 
-    init(store: TipHistoryStore) {
-        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 510, height: 510), styleMask: [.titled, .utilityWindow, .nonactivatingPanel], backing: .buffered, defer: false)
+    private let store: TipHistoryStore
+    private let makePanel: @MainActor (TipHistoryStore) -> SetPanelVisible
+    private var setPanelVisible: SetPanelVisible?
+    private var lastVisible: Bool?
+
+    convenience init(store: TipHistoryStore) {
+        self.init(store: store, makePanel: Self.makePanel)
+    }
+
+    init(store: TipHistoryStore, makePanel: @escaping @MainActor (TipHistoryStore) -> SetPanelVisible) {
+        self.store = store
+        self.makePanel = makePanel
+        // Read committed values on the next main queue turn so the first hosting
+        // view sees the requested confirmation and init never builds the panel eagerly.
+        DispatchQueue.main.async { [weak self] in
+            self?.observeVisibility()
+        }
+    }
+
+    private func observeVisibility() {
+        let visible = withObservationTracking {
+            store.downloadState != .idle || store.confirmationEntry != nil
+        } onChange: { [weak self] in
+            DispatchQueue.main.async { [weak self] in
+                self?.observeVisibility()
+            }
+        }
+        guard visible != lastVisible else { return }
+        lastVisible = visible
+        if visible, setPanelVisible == nil { setPanelVisible = makePanel(store) }
+        setPanelVisible?(visible)
+    }
+
+    /// Keep the cold SwiftUI graph off the launch path. The returned closure
+    /// retains the same panel across downloads.
+    private static func makePanel(store: TipHistoryStore) -> SetPanelVisible {
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 510, height: 510), styleMask: [.titled, .utilityWindow, .nonactivatingPanel], backing: .buffered, defer: true)
         panel.title = "Tip Build Download"
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
         panel.contentView = NSHostingView(rootView: TipHistoryDownloadNoticeRoot(store: store))
         panel.center()
-        subscription = store.$downloadState.combineLatest(store.$confirmationEntry).sink { [weak self] state, confirmation in
-            if state == .idle, confirmation == nil { self?.panel.orderOut(nil) }
-            else { self?.panel.orderFront(nil) }
+        return { visible in
+            if visible {
+                panel.orderFront(nil)
+            } else {
+                panel.orderOut(nil)
+            }
         }
     }
 }
 
 private struct TipHistoryDownloadNoticeRoot: View {
-    @ObservedObject var store: TipHistoryStore
+    @Bindable var store: TipHistoryStore
 
     var body: some View {
         ScrollView {
@@ -37,7 +75,7 @@ private struct TipHistoryDownloadNoticeRoot: View {
 }
 
 private struct TipHistoryOlderBuildConfirmation: View {
-    @ObservedObject var store: TipHistoryStore
+    let store: TipHistoryStore
     let entry: TipHistoryEntry
     @State private var acknowledgesBackup = false
     @State private var acknowledgesUnknownCoverage = false
@@ -99,7 +137,7 @@ private struct TipHistoryOlderBuildConfirmation: View {
 }
 
 struct TipHistoryDownloadNoticeView: View {
-    @ObservedObject var store: TipHistoryStore
+    let store: TipHistoryStore
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {

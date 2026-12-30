@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import RepoPromptAIContracts
 @testable import RepoPromptApp
+import RepoPromptDesignSystem
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import SwiftUI
@@ -53,6 +54,31 @@ final class AgentModelsPickerStatePreservationTests: XCTestCase {
         XCTAssertEqual(store.effectiveAgentModelsProfile(workspaceID: workspaceID).contextBuilderModelsByAgent?[AgentProviderKind.codexExec.rawValue], option.rawValue)
         XCTAssertEqual(try encoded(store.copySettings(for: workspaceID)), persistedCopy)
         XCTAssertEqual(store.chatSettings(for: workspaceID), persistedChat)
+    }
+
+    func testRolePickerTracksProviderChangesWithUnchangedContextBuilderSelection() async throws {
+        let store = try makeStore()
+        let workspaceID = UUID()
+        store.setWorkspaceAgentModelsProfile(workspaceID: workspaceID, profile: profile(.gpt56SolLow))
+        let window = makeWindow(store: store, workspaceID: workspaceID)
+        window.api.isCursorConnected = false
+        window.api.refreshAgentAvailability()
+        let selection = window.prompt.contextBuilderAgentModelRaw
+        let view = AgentModelsPopoverView(promptViewModel: window.prompt, apiSettingsVM: window.api, windowID: -574)
+        var cursorAvailability: [Bool] = []
+        let subscription = view.roleAvailabilityChanges.sink { cursorAvailability.append($0.cursorAvailable) }
+        defer { subscription.cancel() }
+        XCTAssertTrue(cursorAvailability.isEmpty)
+
+        window.api.isCursorConnected = true
+        window.api.refreshAgentAvailability()
+        window.api.refreshAgentAvailability()
+        window.api.isCursorConnected = false
+        window.api.refreshAgentAvailability()
+        XCTAssertEqual(cursorAvailability, [true, false])
+        await finishNotificationDelivery()
+        XCTAssertEqual(window.prompt.contextBuilderAgent, .codexExec)
+        XCTAssertEqual(window.prompt.contextBuilderAgentModelRaw, selection)
     }
 
     func testExternalScopedUpdatesReachApplicableWindowsWithoutDiscardingOverlays() async throws {

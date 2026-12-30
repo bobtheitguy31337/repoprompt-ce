@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptRemoteProtocol
 
@@ -91,14 +92,20 @@ protocol RemoteHistoryReadService: AnyObject {
 @MainActor
 final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryReadService {
     private let contexts: [(agentMode: AgentModeViewModel, workspaceManager: WorkspaceManagerViewModel)]
+    private let windows: [WindowState]?
     private let revisionTracker: RemoteTranscriptRevisionTracker?
+    private let workspaceScope: UUID?
 
     init(
         contexts: [(agentMode: AgentModeViewModel, workspaceManager: WorkspaceManagerViewModel)],
-        revisionTracker: RemoteTranscriptRevisionTracker? = nil
+        windows: [WindowState]? = nil,
+        revisionTracker: RemoteTranscriptRevisionTracker? = nil,
+        workspaceScope: UUID? = nil
     ) {
         self.contexts = contexts
+        self.windows = windows
         self.revisionTracker = revisionTracker
+        self.workspaceScope = workspaceScope
     }
 
     func transcript(
@@ -110,36 +117,83 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         let boundedLimit = min(max(limit, 1), 200)
         var transcript: AgentTranscript?
         var persistedSavedAt: Date?
-        var liveMutationRevision: UInt64?
-        var liveOwnerID: ObjectIdentifier?
+        var liveSnapshot: AgentSessionRuntimeStore.LiveTranscriptState?
+        var liveToolResults: [UUID: String] = [:]
         var chatConfiguration: RemoteChatConfiguration?
         let includesChatConfiguration = switch paging {
         case .recentBackward(before: nil), .legacyForward(afterSequenceIndex: nil): true
         default: false
         }
 
-        for context in contexts {
-            if let liveSession = context.agentMode.sessions.values.first(where: { $0.activeAgentSessionID == sessionID }) {
-                transcript = liveSession.transcript
-                liveMutationRevision = liveSession.remoteTranscriptMutationRevision
-                liveOwnerID = ObjectIdentifier(liveSession)
-                if includesChatConfiguration {
-                    let capabilities = context.agentMode.mcpSessionSelectionCapabilities(
-                        tabID: liveSession.tabID, sessionID: sessionID,
-                        discoveryAgents: context.agentMode.remoteDiscoveryAgents()
-                    )
-                    chatConfiguration = Self.chatConfiguration(
-                        agent: liveSession.selectedAgent.rawValue,
-                        model: liveSession.selectedModelRaw,
-                        reasoningEffort: liveSession.selectedReasoningEffortRaw,
-                        capabilities: capabilities
-                    )
+        switch RemoteDetachedCanonicalHostResolver.resolveWriter(
+            sessionID: sessionID,
+            expectedWorkspaceID: workspaceScope,
+            windows: windows
+        ) {
+        case .conflicting:
+            throw RemoteReadServiceError.sessionNotFound
+        case .absent:
+            for context in contexts where workspaceScope == nil || context.workspaceManager.activeWorkspaceID == workspaceScope {
+                if let liveSession = context.agentMode.sessions.values.first(where: {
+                    $0.activeAgentSessionID == sessionID && matchesWorkspaceScope($0)
+                }) {
+                    guard !liveSession.bindingTransitionInProgress else { throw RemoteReadServiceError.sessionNotFound }
+                    let liveState = AgentSessionRuntimeStore.readLiveTranscriptState(for: liveSession)
+                    transcript = liveState.transcript
+                    liveSnapshot = liveState
+                    liveToolResults = liveState.ephemeralToolResultPayloads
+                    if includesChatConfiguration {
+                        let capabilities = context.agentMode.mcpSessionSelectionCapabilities(
+                            tabID: liveState.tabID, sessionID: sessionID,
+                            discoveryAgents: context.agentMode.remoteDiscoveryAgents()
+                        )
+                        chatConfiguration = Self.chatConfiguration(
+                            agent: liveState.selectedAgent.rawValue,
+                            model: liveState.selectedModelRaw,
+                            reasoningEffort: liveState.selectedReasoningEffortRaw,
+                            capabilities: capabilities
+                        )
+                    }
+                    break
                 }
-                break
             }
+        case let .found(detached):
+            guard let liveState = detached.writer.readLiveTranscriptState() else {
+                throw RemoteReadServiceError.sessionNotFound
+            }
+            transcript = liveState.transcript
+            liveSnapshot = liveState
+            liveToolResults = liveState.ephemeralToolResultPayloads
+            if includesChatConfiguration {
+                let availability = detached.host.workspaceActivation?.modelAvailability ?? .current
+                let discoveryAgents = AgentModeViewModel.remoteDiscoveryAgents(
+                    availability: availability,
+                    codexCoordinator: detached.host.codexCoordinator
+                )
+                let capabilities = AgentModeViewModel.remoteSessionSelectionCapabilities(
+                    for: detached.session,
+                    availability: availability,
+                    discoveryAgents: discoveryAgents
+                )
+                let rawEffort = liveState.selectedAgent.usesClaudeNativeRuntime
+                    ? liveState.selectedClaudeEffortRaw
+                    : liveState.selectedReasoningEffortRaw
+                chatConfiguration = Self.chatConfiguration(
+                    agent: liveState.selectedAgent.rawValue,
+                    model: liveState.selectedModelRaw,
+                    reasoningEffort: rawEffort,
+                    capabilities: capabilities
+                )
+            }
+        }
 
-            for workspace in context.workspaceManager.workspaces where !workspace.isEphemeral {
-                if let persisted = try? await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: workspace) {
+        if transcript == nil {
+            persistedSearch: for context in contexts {
+                for workspace in context.workspaceManager.workspaces
+                    where !workspace.isEphemeral && (workspaceScope == nil || workspace.id == workspaceScope)
+                {
+                    guard let persisted = try? await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: workspace)
+                    else { continue }
                     transcript = persisted.transcript ?? .empty
                     persistedSavedAt = persisted.savedAt
                     if includesChatConfiguration {
@@ -159,42 +213,51 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
                             reasoningEffort: persisted.agentReasoningEffort, capabilities: capabilities
                         )
                     }
-                    break
+                    break persistedSearch
                 }
             }
-            if transcript != nil { break }
         }
 
-        guard let transcript else {
+        if transcript == nil, let saved = try await detachedSavedSession(sessionID) {
+            transcript = saved.session.transcript ?? .empty
+            persistedSavedAt = saved.session.savedAt
+            if includesChatConfiguration {
+                let selection = AgentModelCatalog.normalizePersistedSelection(
+                    agentRaw: saved.session.agentKind, modelRaw: saved.session.agentModel
+                )
+                chatConfiguration = Self.chatConfiguration(
+                    agent: selection.agent.rawValue,
+                    model: selection.modelRaw,
+                    reasoningEffort: saved.session.agentReasoningEffort,
+                    capabilities: nil
+                )
+            }
+        }
+
+        // The saved-session lookups above can suspend while a deletion begins.
+        guard let transcript, AgentSessionRuntimeStore.shared.deletionStatus(sessionID) == .live else {
             throw RemoteReadServiceError.sessionNotFound
         }
 
-        let transcriptRevision: UInt64? = if let liveMutationRevision, let liveOwnerID {
-            revisionTracker?.observeLive(
-                sessionID: sessionID,
-                transcript: transcript,
-                mutationRevision: liveMutationRevision,
-                ownerID: liveOwnerID
-            )
+        let transcriptRevision: UInt64? = if let liveSnapshot {
+            revisionTracker?.observeLive(sessionID: sessionID, live: liveSnapshot)
         } else if let persistedSavedAt {
             revisionTracker?.observePersisted(sessionID: sessionID, savedAt: persistedSavedAt, fingerprint: .persisted(transcript: transcript))
         } else {
             nil
         }
-        let allItems = Self.project(transcript: transcript, includeDetails: includeDetails)
-        if case let .exactItem(itemID) = paging,
-           !allItems.contains(where: { $0.id == itemID })
-        {
-            throw RemoteReadServiceError.transcriptItemNotFound
-        }
-        return Self.page(
+        let page = Self.page(
             sessionID: sessionID,
-            allItems: allItems,
+            rows: Self.transcriptRows(transcript: transcript, includeDetails: includeDetails, liveToolResults: liveToolResults),
             paging: paging,
             limit: boundedLimit,
             transcriptRevision: transcriptRevision,
             chatConfiguration: chatConfiguration
         )
+        if case .exactItem = paging, page.items.isEmpty {
+            throw RemoteReadServiceError.transcriptItemNotFound
+        }
+        return page
     }
 
     static func chatConfiguration(
@@ -224,43 +287,117 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         return []
     }
 
+    private struct ImageReadTarget {
+        let url: URL
+        var canRead: (@MainActor () async -> Bool)?
+    }
+
     func imageAttachment(_ request: RemoteImageAttachmentRequest) async throws -> RemoteImageAttachmentChunk {
         guard request.isValid else { throw RemoteImageReadError.invalidImage }
-        let url = try await imageURL(for: request)
+        let target = try await imageTarget(for: request)
+        let url = target.url
         let worker = Task.detached(priority: .userInitiated) {
             try Self.readImage(at: url, request: request)
         }
-        return try await withTaskCancellationHandler {
+        let chunk = try await withTaskCancellationHandler {
             try await worker.value
         } onCancel: {
             worker.cancel()
         }
+        try Task.checkCancellation()
+        if let canRead = target.canRead, await !canRead() { throw RemoteImageReadError.unavailable }
+        guard AgentSessionRuntimeStore.shared.deletionStatus(request.sessionID) == .live else {
+            throw RemoteImageReadError.unavailable
+        }
+        return chunk
     }
 
-    private func imageURL(for request: RemoteImageAttachmentRequest) async throws -> URL {
-        // Search live owners across every window before hitting a potentially older saved transcript.
-        for context in contexts {
-            guard let live = context.agentMode.sessions.values.first(where: { $0.activeAgentSessionID == request.sessionID })
-            else { continue }
+    /// Revalidate the original window membership after reading bytes off the main actor.
+    /// A session object can leave and rejoin the same tab without a different UUID.
+    static func attachedImageReadCheck(
+        for live: AgentTabSession, in agentMode: AgentModeViewModel, sessionID: UUID
+    ) throws -> @MainActor () -> Bool {
+        guard let identity = agentMode.runtimeSessionStore.membership(of: live)?.identity else {
+            throw RemoteImageReadError.unavailable
+        }
+        let generation = live.bindingTransitionGeneration
+        return { [weak agentMode, weak live] in
+            guard let live, let scope = agentMode?.runtimeSessionStore,
+                  !live.bindingTransitionInProgress, live.bindingTransitionGeneration == generation,
+                  live.activeAgentSessionID == sessionID, scope.holds(identity, for: live)
+            else { return false }
+            return scope.store.deletionStatus(sessionID) == .live && scope.permitsBinding(sessionID, on: live)
+        }
+    }
 
-            if let attachment = Self.imageAttachment(in: live.transcript, request: request) {
-                let location = context.agentMode.attachmentLocation(for: live)
-                let retainedRoot = location?.retainedRoot ?? context.workspaceManager
-                    .workspace(withID: live.persistentSessionBindingIdentity?.workspaceID)
-                    .flatMap { context.agentMode.sessionAttachmentsRootURL(for: $0) }
+    private func imageTarget(for request: RemoteImageAttachmentRequest) async throws -> ImageReadTarget {
+        switch RemoteDetachedCanonicalHostResolver.resolveWriter(
+            sessionID: request.sessionID,
+            expectedWorkspaceID: workspaceScope,
+            windows: windows
+        ) {
+        case .conflicting:
+            throw RemoteImageReadError.unavailable
+        case .absent:
+            for context in contexts {
+                guard let live = context.agentMode.sessions.values.first(where: {
+                    $0.activeAgentSessionID == request.sessionID && matchesWorkspaceScope($0)
+                })
+                else { continue }
+
+                guard !live.bindingTransitionInProgress else { throw RemoteImageReadError.unavailable }
+                if let attachment = Self.imageAttachment(
+                    in: AgentSessionRuntimeStore.readLiveTranscriptState(for: live).transcript,
+                    request: request
+                ) {
+                    let location = context.agentMode.attachmentLocation(for: live)
+                    let retainedRoot = location?.retainedRoot ?? context.workspaceManager
+                        .workspace(withID: live.persistentSessionBindingIdentity?.workspaceID)
+                        .flatMap { context.agentMode.sessionAttachmentsRootURL(for: $0) }
+                    if let url = Self.ownedImageURL(
+                        attachment: attachment,
+                        sessionID: request.sessionID,
+                        retainedRoot: retainedRoot,
+                        workspaceDirectory: location?.workspaceDirectory
+                    ) {
+                        let stillOwned = try Self.attachedImageReadCheck(
+                            for: live, in: context.agentMode, sessionID: request.sessionID
+                        )
+                        return ImageReadTarget(url: url, canRead: { stillOwned() })
+                    }
+                }
+                if live.hasLoadedPersistedState { throw RemoteImageReadError.unavailable }
+            }
+        case let .found(detached):
+            let live = detached.session
+            guard let snapshot = detached.writer.readLiveTranscriptState() else { throw RemoteImageReadError.unavailable }
+            if let attachment = Self.imageAttachment(in: snapshot.transcript, request: request) {
+                guard let configuration = detached.writer.scope.attachments.configuration,
+                      let location = configuration.location(live)
+                else { throw RemoteImageReadError.unavailable }
+                let canRead: @MainActor () async -> Bool = {
+                    guard await configuration.locationIsCurrent(location, live),
+                          AgentMCPCanonicalSessionResolver.isCurrentCanonicalHost(detached.writer, host: detached.host)
+                    else { return false }
+                    return !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: request.sessionID)
+                        && !AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: request.sessionID)
+                }
+                guard await canRead() else { throw RemoteImageReadError.unavailable }
                 if let url = Self.ownedImageURL(
                     attachment: attachment,
                     sessionID: request.sessionID,
-                    retainedRoot: retainedRoot,
-                    workspaceDirectory: location?.workspaceDirectory
-                ) { return url }
+                    retainedRoot: location.retainedRoot,
+                    workspaceDirectory: location.workspaceDirectory
+                ) { return ImageReadTarget(url: url, canRead: canRead) }
             }
-            if live.hasLoadedPersistedState { throw RemoteImageReadError.unavailable }
+            if snapshot.hasLoadedPersistedState { throw RemoteImageReadError.unavailable }
         }
 
         var visited: Set<UUID> = []
         for context in contexts {
-            for workspace in context.workspaceManager.workspaces where !workspace.isEphemeral && visited.insert(workspace.id).inserted {
+            for workspace in context.workspaceManager.workspaces
+                where !workspace.isEphemeral && (workspaceScope == nil || workspace.id == workspaceScope) && visited.insert(workspace.id).inserted
+            {
                 try Task.checkCancellation()
                 guard let saved = try? await AgentSessionDataService.shared.loadAgentSession(id: request.sessionID, for: workspace)
                 else { continue }
@@ -272,8 +409,25 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
                           workspaceDirectory: nil
                       )
                 else { throw RemoteImageReadError.unavailable }
-                return url
+                return ImageReadTarget(url: url)
             }
+        }
+        if let saved = try await detachedSavedSession(request.sessionID),
+           let transcript = saved.session.transcript,
+           let attachment = Self.imageAttachment(in: transcript, request: request),
+           let configuration = saved.workspace.source.writer.scope.attachments.configuration,
+           let location = configuration.location(saved.workspace.source.session)
+        {
+            let canRead: @MainActor () async -> Bool = {
+                guard await configuration.locationIsCurrent(location, saved.workspace.source.session),
+                      await saved.workspace.placementIsCurrent()
+                else { return false }
+                return Self.canReadUnloadedSession(request.sessionID)
+            }
+            guard await canRead() else { throw RemoteImageReadError.unavailable }
+            if let url = Self.ownedImageURL(
+                attachment: attachment, sessionID: request.sessionID, retainedRoot: location.retainedRoot, workspaceDirectory: nil
+            ) { return ImageReadTarget(url: url, canRead: canRead) }
         }
         throw RemoteImageReadError.unavailable
     }
@@ -347,14 +501,91 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         return (Int(attributes.st_size), revision)
     }
 
+    private func matchesWorkspaceScope(_ session: AgentTabSession) -> Bool {
+        guard let workspaceScope else { return true }
+        return session.persistentSessionBindingIdentity?.workspaceID == workspaceScope
+    }
+
+    @MainActor
+    private struct DetachedWorkspaceRead {
+        let source: RemoteDetachedCanonicalHostResolver.ResolvedWriter
+        let activation: AgentSessionHostWorkspaceActivation
+        let baseline: DomainWorkspaceSnapshot
+        let workspace: WorkspaceModel
+
+        private var ownerIsCurrent: Bool {
+            source.host.workspaceActivation === activation
+                && AgentMCPCanonicalSessionResolver.isCurrentCanonicalHost(source.writer, host: source.host)
+        }
+
+        func placementIsCurrent() async -> Bool {
+            guard ownerIsCurrent, !Task.isCancelled,
+                  let current = await activation.authority.canonicalWorkspaceSnapshot(workspace.id),
+                  current.health != .removed, current.hasSamePlacement(as: baseline)
+            else { return false }
+            return ownerIsCurrent && !Task.isCancelled
+        }
+    }
+
+    private func detachedWorkspace(for source: RemoteDetachedCanonicalHostResolver.ResolvedWriter) async -> DetachedWorkspaceRead? {
+        let workspaceID = source.workspaceID
+        guard let activation = source.host.workspaceActivation,
+              let snapshot = await activation.authority.canonicalWorkspaceSnapshot(workspaceID),
+              snapshot.health != .removed,
+              let workspace = try? WorkspaceModel.sessionWorkspace(from: snapshot.document),
+              workspace.id == workspaceID, snapshot.document.workspaceID == workspaceID, !workspace.isEphemeral,
+              source.host.workspaceActivation === activation,
+              AgentMCPCanonicalSessionResolver.isCurrentCanonicalHost(source.writer, host: source.host),
+              !Task.isCancelled
+        else { return nil }
+        return DetachedWorkspaceRead(source: source, activation: activation, baseline: snapshot, workspace: workspace)
+    }
+
+    /// The zero-window workspace history and saved chat reads share the same retained
+    /// workspace owner. A newly adopted writer or conflicting saved placement wins neither route.
+    private func detachedSavedSession(_ sessionID: UUID) async throws -> (session: AgentSession, workspace: DetachedWorkspaceRead)? {
+        guard Self.canReadUnloadedSession(sessionID) else { return nil }
+        var visited = Set(contexts.flatMap { $0.workspaceManager.workspaces.map(\.id) })
+        var match: (session: AgentSession, workspace: DetachedWorkspaceRead)?
+        for source in RemoteDetachedCanonicalHostResolver.resolvedWriters(windows: windows)
+            where workspaceScope == nil || source.workspaceID == workspaceScope
+        {
+            try Task.checkCancellation()
+            guard !visited.contains(source.workspaceID), let target = await detachedWorkspace(for: source) else { continue }
+            visited.insert(source.workspaceID)
+            guard let persisted = try? await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: target.workspace),
+                  persisted.id == sessionID, persisted.workspaceID == nil || persisted.workspaceID == target.workspace.id
+            else { continue }
+            guard match == nil else { return nil }
+            match = (persisted, target)
+        }
+        guard let match, await match.workspace.placementIsCurrent(), Self.canReadUnloadedSession(sessionID) else { return nil }
+        return match
+    }
+
+    private static func canReadUnloadedSession(_ sessionID: UUID) -> Bool {
+        guard !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: sessionID),
+              !AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: sessionID),
+              case .unavailable(.absent) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: sessionID)
+        else { return false }
+        return true
+    }
+
     func history(_ request: RemoteHistoryRPCRequest) async throws -> RemoteHistoryPage {
+        try await history(request, including: [])
+    }
+
+    func history(_ request: RemoteHistoryRPCRequest, including liveEntries: [RemoteHistoryEntry]) async throws -> RemoteHistoryPage {
+        if let workspaceScope, request.workspaceID != workspaceScope {
+            throw RemoteReadServiceError.workspaceNotFound
+        }
         let workspaceID = request.workspaceID
         let candidates = contexts.flatMap(\.workspaceManager.workspaces)
         var visited: Set<UUID> = []
         var entries: [RemoteHistoryEntry] = []
 
         for workspace in candidates where workspaceID == nil || workspace.id == workspaceID {
-            guard visited.insert(workspace.id).inserted, !workspace.isEphemeral else { continue }
+            guard !workspace.isEphemeral, visited.insert(workspace.id).inserted else { continue }
             try Task.checkCancellation()
             let records: [AgentSessionMetadataRecord] = if workspaceID != nil {
                 try await AgentSessionDataService.shared.indexedAgentSessionMetadataRecords(
@@ -374,10 +605,45 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
                 )
             }
         }
+        let detachedWriters = RemoteDetachedCanonicalHostResolver.resolvedWriters(windows: windows)
+        let detachedLiveEntries: [RemoteHistoryEntry] = detachedWriters.compactMap { detached in
+            if let workspaceScope, detached.workspaceID != workspaceScope { return nil }
+            if let workspaceID, detached.workspaceID != workspaceID { return nil }
+            guard let summary = detached.writer.readConversationTailSnapshot() else { return nil }
+            return RemoteHistoryEntry(
+                id: detached.sessionID,
+                workspaceID: detached.workspaceID.uuidString,
+                sessionName: RemoteDetachedCanonicalHostResolver.displayName(for: detached),
+                lastActivityAt: max(summary.lastActivityAt, summary.activeAgentRunStartedAt ?? .distantPast),
+                turnCount: summary.canonicalVisibleRowCount,
+                runState: AgentModeRemoteSessionQueryService.mapRunState(summary.runState)
+            )
+        }
+        if let workspaceID, !visited.contains(workspaceID),
+           let source = detachedWriters.first(where: { $0.workspaceID == workspaceID }),
+           let target = await detachedWorkspace(for: source)
+        {
+            let records = try await AgentSessionDataService.shared.indexedAgentSessionMetadataRecords(
+                for: target.workspace, verifyInventory: request.before == nil
+            )
+            guard await target.placementIsCurrent() else { throw RemoteReadServiceError.workspaceNotFound }
+            visited.insert(workspaceID)
+            entries += records.compactMap { record in
+                guard record.workspaceID == nil || record.workspaceID == workspaceID else { return nil }
+                return RemoteHistoryEntry(
+                    id: record.id,
+                    workspaceID: workspaceID.uuidString,
+                    sessionName: record.name,
+                    lastActivityAt: record.lastActivityAt ?? record.lastUserMessageAt ?? record.savedAt,
+                    turnCount: record.transcriptProjectionCounts?.canonicalVisibleRowCount ?? record.itemCount,
+                    runState: AgentModeRemoteSessionQueryService.mapPersistedRunState(record.lastRunStateRaw)
+                )
+            }
+        }
         if let workspaceID, !visited.contains(workspaceID) {
             throw RemoteReadServiceError.workspaceNotFound
         }
-        return Self.historyPage(entries: entries, request: request)
+        return Self.historyPage(entries: entries + liveEntries + detachedLiveEntries, request: request)
     }
 
     static func historyPage(entries: [RemoteHistoryEntry], request: RemoteHistoryRPCRequest) -> RemoteHistoryPage {
@@ -418,9 +684,32 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         transcriptRevision: UInt64? = nil,
         chatConfiguration: RemoteChatConfiguration? = nil
     ) -> RemoteTranscriptPageRecord {
+        page(
+            sessionID: sessionID,
+            rows: allItems.map { item in TranscriptRow(cursor: cursor(for: item), render: { item }) },
+            paging: paging,
+            limit: limit,
+            transcriptRevision: transcriptRevision,
+            chatConfiguration: chatConfiguration
+        )
+    }
+
+    private struct TranscriptRow {
+        let cursor: RemoteTranscriptCursor
+        let render: () -> RemoteTranscriptItem
+    }
+
+    private static func page(
+        sessionID: UUID,
+        rows: [TranscriptRow],
+        paging: RemoteTranscriptPageRequest,
+        limit: Int,
+        transcriptRevision: UInt64?,
+        chatConfiguration: RemoteChatConfiguration?
+    ) -> RemoteTranscriptPageRecord {
         switch paging {
         case let .exactItem(itemID):
-            guard let item = allItems.first(where: { $0.id == itemID }) else {
+            guard let row = rows.first(where: { $0.cursor.itemID == itemID }) else {
                 return RemoteTranscriptPageRecord(
                     sessionID: sessionID,
                     items: [],
@@ -429,17 +718,17 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
             }
             return RemoteTranscriptPageRecord(
                 sessionID: sessionID,
-                items: [item],
+                items: [row.render()],
                 transcriptRevision: transcriptRevision
             )
 
         case let .legacyForward(afterSequenceIndex):
             let start = afterSequenceIndex.map { index in
-                allItems.firstIndex(where: { $0.sequenceIndex > index }) ?? allItems.count
+                rows.firstIndex(where: { $0.cursor.sequenceIndex > index }) ?? rows.count
             } ?? 0
-            let end = min(start + limit, allItems.count)
-            let items = Array(allItems[start ..< end])
-            let hasMore = end < allItems.count
+            let end = min(start + limit, rows.count)
+            let items = rows[start ..< end].map { $0.render() }
+            let hasMore = end < rows.count
             return RemoteTranscriptPageRecord(
                 sessionID: sessionID,
                 items: items,
@@ -451,10 +740,10 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
 
         case let .recentBackward(before):
             let candidates = before.map { cursor in
-                allItems.filter { Self.cursor(for: $0) < cursor }
-            } ?? allItems
+                rows.filter { $0.cursor < cursor }
+            } ?? rows
             let pageCount = min(limit, candidates.count)
-            let items = Array(candidates.suffix(pageCount))
+            let items = candidates.suffix(pageCount).map { $0.render() }
             let hasOlder = candidates.count > pageCount
             return RemoteTranscriptPageRecord(
                 sessionID: sessionID,
@@ -469,82 +758,74 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
     }
 
     static func project(transcript: AgentTranscript, includeDetails: Bool) -> [RemoteTranscriptItem] {
-        var projected: [RemoteTranscriptItem] = []
+        transcriptRows(transcript: transcript, includeDetails: includeDetails).map { $0.render() }
+    }
+
+    private static func transcriptRows(
+        transcript: AgentTranscript, includeDetails: Bool, liveToolResults: [UUID: String] = [:]
+    ) -> [TranscriptRow] {
+        var rows: [TranscriptRow] = []
         for turn in transcript.turns {
+            let turnID = turn.id
+            let summaryOnly = turn.retentionTier != .full
             if let request = turn.request {
-                let displayText = AgentModeViewModel.mcpResidentTaskDisplayText(
-                    request.text, origin: request.userInputOrigin, attribution: request.crossSessionAttribution
+                let cursor = RemoteTranscriptCursor(
+                    sequenceIndex: request.sequenceIndex, timestamp: request.timestamp, itemID: request.id
                 )
-                projected.append(
-                    RemoteTranscriptItem(
+                rows.append(TranscriptRow(cursor: cursor) {
+                    let displayText = AgentMCPResidentTaskEnvelope.displayText(
+                        request.text, origin: request.userInputOrigin, attribution: request.crossSessionAttribution
+                    )
+                    return RemoteTranscriptItem(
                         id: request.id,
-                        turnID: turn.id,
+                        turnID: turnID,
                         timestamp: request.timestamp,
                         sequenceIndex: request.sequenceIndex,
                         kind: .request,
                         semanticKind: .userRequest,
                         role: "user",
                         text: sanitizeVisibleText(displayText),
-                        summaryOnly: turn.retentionTier != .full,
+                        summaryOnly: summaryOnly,
                         detailAvailable: false,
                         attachments: projectAttachments(request.attachments)
                     )
-                )
+                })
             }
 
-            for activity in turn.allActivities {
-                let semanticKind = semanticKind(for: activity, conclusionActivityID: turn.conclusionActivityID)
-                let detail = includeDetails ? remoteDetail(for: activity) : nil
-                let visibleText: String? = if let summary = activity.toolExecution?.summaryText,
-                                              !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                {
-                    sanitizeVisibleText(summary)
-                } else if activity.toolExecution != nil {
-                    nil
-                } else if activity.text.isEmpty {
-                    nil
-                } else {
-                    sanitizeVisibleText(activity.text)
-                }
-                projected.append(
-                    RemoteTranscriptItem(
-                        id: activity.id,
-                        turnID: turn.id,
-                        timestamp: activity.timestamp,
-                        sequenceIndex: activity.sequenceIndex,
-                        kind: semanticKind == .assistantAnswer ? .conclusion : .activity,
-                        semanticKind: semanticKind,
-                        role: activity.role.rawValue,
-                        text: visibleText,
-                        toolName: activity.toolExecution?.toolName,
-                        toolStatus: activity.toolExecution.map {
-                            $0.toolIsError == true ? AgentTranscriptToolStatus.failed.rawValue : $0.status.rawValue
-                        },
-                        summaryOnly: turn.retentionTier != .full || activity.toolExecution?.summaryOnly == true,
-                        detailAvailable: hasDetail(for: activity),
-                        detailText: detail.map(renderDetail),
-                        detail: detail,
-                        attachments: projectAttachments(activity.attachments)
+            let activities = turn.allActivities
+            let conclusionActivityID = turn.conclusionActivityID
+            for activity in activities {
+                let cursor = RemoteTranscriptCursor(
+                    sequenceIndex: activity.sequenceIndex, timestamp: activity.timestamp, itemID: activity.id
+                )
+                rows.append(TranscriptRow(cursor: cursor) {
+                    projectActivity(
+                        activity, turnID: turnID, conclusionActivityID: conclusionActivityID,
+                        summaryOnly: summaryOnly, includeDetails: includeDetails,
+                        liveToolResult: liveToolResults[activity.id]
                     )
-                )
+                })
             }
 
-            if turn.retentionTier != .full,
+            if summaryOnly,
                let summary = turn.summary,
                let text = summary.conclusionText
                ?? summary.compactConclusionText
                ?? summary.middleSummaryText
                ?? summary.requestText
             {
-                let summarySequenceIndex = turn.allActivities.map(\.sequenceIndex).max()
-                    ?? turn.request?.sequenceIndex
-                    ?? 0
-                projected.append(
+                let lastSequenceIndex = activities.map(\.sequenceIndex).max() ?? turn.request?.sequenceIndex ?? 0
+                let cursor = RemoteTranscriptCursor(
+                    sequenceIndex: lastSequenceIndex + 1,
+                    timestamp: turn.lastActivityAt ?? turn.startedAt,
+                    itemID: summary.middleSummaryItemID
+                )
+                rows.append(TranscriptRow(cursor: cursor) {
                     RemoteTranscriptItem(
-                        id: summary.middleSummaryItemID,
-                        turnID: turn.id,
-                        timestamp: turn.lastActivityAt ?? turn.startedAt,
-                        sequenceIndex: summarySequenceIndex + 1,
+                        id: cursor.itemID,
+                        turnID: turnID,
+                        timestamp: cursor.timestamp,
+                        sequenceIndex: cursor.sequenceIndex,
                         kind: .summary,
                         semanticKind: .summary,
                         role: "summary",
@@ -552,12 +833,350 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
                         summaryOnly: true,
                         detailAvailable: false
                     )
-                )
+                })
             }
         }
-        return projected.sorted {
-            cursor(for: $0) < cursor(for: $1)
+        return rows.sorted { $0.cursor < $1.cursor }
+    }
+
+    private static func projectActivity(
+        _ activity: AgentTranscriptActivity,
+        turnID: UUID,
+        conclusionActivityID: UUID?,
+        summaryOnly: Bool,
+        includeDetails: Bool,
+        liveToolResult: String?
+    ) -> RemoteTranscriptItem {
+        let questionExchange = activity.toolExecution.flatMap(recordedQuestionExchange(for:))
+        // Desktop cards also use the session's retained result after the live transcript compacts.
+        let diff = activity.toolExecution.flatMap {
+            recordedDiff(for: $0, resultJSON: liveToolResult ?? $0.resultJSON, includeDetails: includeDetails)
         }
+        let semanticKind: RemoteTranscriptSemanticKind = if questionExchange != nil {
+            .question
+        } else if diff != nil {
+            .compactActivity
+        } else {
+            semanticKind(for: activity, conclusionActivityID: conclusionActivityID)
+        }
+        let detail = includeDetails ? remoteDetail(for: activity, questionExchange: questionExchange, diffPreview: diff?.preview) : nil
+        let visibleText: String? = if let questionExchange {
+            recordedQuestionPreview(questionExchange)
+        } else if let execution = activity.toolExecution,
+                  let summary = compactToolSummary(execution)
+        {
+            sanitizeText(summary, characterLimit: 512)
+        } else if let summary = activity.toolExecution?.summaryText,
+                  !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            sanitizeVisibleText(summary)
+        } else if activity.toolExecution == nil, !activity.text.isEmpty {
+            sanitizeVisibleText(activity.text)
+        } else {
+            nil
+        }
+        return RemoteTranscriptItem(
+            id: activity.id,
+            turnID: turnID,
+            timestamp: activity.timestamp,
+            sequenceIndex: activity.sequenceIndex,
+            kind: semanticKind == .assistantAnswer ? .conclusion : .activity,
+            semanticKind: semanticKind,
+            role: activity.role.rawValue,
+            text: visibleText,
+            toolName: activity.toolExecution?.toolName,
+            toolStatus: activity.toolExecution.map {
+                $0.toolIsError == true ? AgentTranscriptToolStatus.failed.rawValue : $0.status.rawValue
+            },
+            summaryOnly: summaryOnly || activity.toolExecution?.summaryOnly == true,
+            detailAvailable: hasDetail(for: activity),
+            detailText: questionExchange == nil && diff == nil ? detail.map(renderDetail) : nil,
+            detail: detail,
+            attachments: projectAttachments(activity.attachments),
+            diffSummary: diff?.summary
+        )
+    }
+
+    private static func isAskUserTool(_ name: String?) -> Bool {
+        let legacyPrefix = "mcp__repoprompt__"
+        guard var normalized = normalizedToolCardName(name)?.lowercased() else { return false }
+        if normalized.hasPrefix(legacyPrefix) {
+            normalized.removeFirst(legacyPrefix.count)
+        }
+        return switch normalized {
+        case "ask_user", "ask_user_question", "askuserquestion": true
+        default: false
+        }
+    }
+
+    private static func recordedQuestionExchange(for execution: AgentTranscriptToolExecution) -> RemoteRecordedQuestionExchange? {
+        // Provider input can include secret fields. Only project the transcript's ask_user record.
+        guard isAskUserTool(execution.toolName),
+              let resultJSON = execution.resultJSON,
+              let exchange = AgentAskUserTranscriptExchange.decode(
+                  argsJSON: execution.argsJSON, resultJSON: resultJSON
+              )
+        else { return nil }
+
+        let questions = exchange.questions.map { question in
+            let answer = exchange.answers[question.id]
+            let skipped = exchange.skipped || answer?.skipped == true
+            return RemoteRecordedQuestionExchange.Question(
+                header: question.header.map { sanitizeText($0, characterLimit: 120) },
+                prompt: sanitizeText(question.question, characterLimit: 1200),
+                answer: skipped ? nil : answer?.text.map { sanitizeText($0, characterLimit: 1200) },
+                skipped: skipped
+            )
+        }
+        let outcome: RemoteRecordedQuestionExchange.Outcome
+        if exchange.timedOut {
+            outcome = .timedOut
+        } else if questions.allSatisfy(\.skipped) {
+            outcome = .skipped
+        } else {
+            guard questions.contains(where: { $0.answer != nil || $0.skipped }) else { return nil }
+            outcome = .answered
+        }
+        return RemoteRecordedQuestionExchange(
+            title: exchange.title.map { sanitizeText($0, characterLimit: 240) },
+            questions: questions,
+            outcome: outcome
+        )
+    }
+
+    private static func recordedQuestionPreview(_ exchange: RemoteRecordedQuestionExchange) -> String {
+        switch exchange.outcome {
+        case .skipped: return "Skipped"
+        case .timedOut: return "Timed out"
+        case .answered:
+            let previews = exchange.questions.enumerated().compactMap { index, question -> String? in
+                guard let answer = question.skipped ? "Skipped" : question.answer else { return nil }
+                let preview = answer.split(whereSeparator: \.isNewline).joined(separator: " ")
+                let label = question.header ?? (exchange.questions.count > 1 ? "Q\(index + 1)" : nil)
+                return label.map { "\($0): \(preview)" } ?? preview
+            }
+            return sanitizeText(previews.joined(separator: " · "), characterLimit: 240)
+        }
+    }
+
+    private static func recordedQuestionDetails(_ exchange: RemoteRecordedQuestionExchange) -> String {
+        var sections = [exchange.title].compactMap(\.self)
+        sections += exchange.questions.enumerated().map { index, question in
+            let answer = if question.skipped {
+                "Skipped"
+            } else if let answer = question.answer {
+                answer
+            } else {
+                exchange.outcome == .timedOut ? "Timed out" : "No answer recorded"
+            }
+            let prompt = sanitizeText(question.prompt, characterLimit: 320)
+            let response = sanitizeText(answer, characterLimit: 320)
+            return "Question \(index + 1)\n\(prompt)\nAnswer\n\(response)"
+        }
+        return sanitizeDetailText(sections.joined(separator: "\n\n"))
+    }
+
+    private typealias RecordedDiff = (summary: RemoteTranscriptDiffSummary, preview: RemoteTranscriptDiffPreview?)
+    private static let diffPreviewFileLimit = 12
+
+    private static func recordedDiff(
+        for execution: AgentTranscriptToolExecution, resultJSON: String?, includeDetails: Bool
+    ) -> RecordedDiff? {
+        guard execution.status != .failed, execution.toolIsError != true,
+              let name = normalizedToolCardName(execution.toolName)?.lowercased().components(separatedBy: "__").last,
+              name == "git" || name == "apply_edits",
+              let resultJSON = sizeLimitedToolPayload(resultJSON)
+        else { return nil }
+
+        switch name {
+        case "apply_edits":
+            return recordedEditDiff(for: execution, resultJSON: resultJSON, includeDetails: includeDetails)
+        case "git":
+            guard let result = ToolJSON.decodeResult(ToolResultDTOs.GitToolReplyDTO.self, from: resultJSON),
+                  result.op == "diff", result.error == nil
+            else { return nil }
+            return recordedGitDiff(result, includeDetails: includeDetails)
+        default:
+            return nil
+        }
+    }
+
+    private static func recordedEditDiff(
+        for execution: AgentTranscriptToolExecution, resultJSON: String?, includeDetails: Bool
+    ) -> RecordedDiff? {
+        guard let edit = ToolJSON.decodeResult(ToolResultDTOs.EditSummary.self, from: resultJSON),
+              let patch = edit.displayUnifiedDiff
+        else { return nil }
+        let args = ToolJSON.decodeArgs(ToolArgsDTOs.ApplyEditsArgs.self, from: sizeLimitedToolPayload(execution.argsJSON))
+        let path = (args?.path ?? execution.keyPaths.first).map(diffDisplayPath)
+        let summary = RemoteTranscriptDiffSummary(
+            fileCount: 1, singleFilePath: path, additions: edit.addedLines, deletions: edit.deletedLines
+        )
+        let preview = includeDetails ? boundedDiffPreview([
+            .init(path: path ?? "Diff", additions: edit.addedLines, deletions: edit.deletedLines, patch: patch)
+        ], isTruncated: false) : nil
+        return (summary, preview)
+    }
+
+    private static func recordedGitDiff(
+        _ result: ToolResultDTOs.GitToolReplyDTO, includeDetails: Bool
+    ) -> RecordedDiff? {
+        let repoDiffs = result.repos?.compactMap { repo in repo.diff.map { (repo.repoName, $0) } } ?? []
+        let diffs = result.diff.map { [(nil as String?, $0)] } ?? repoDiffs
+        let totals = result.aggregate?.totals ?? result.diff?.totals
+        guard let fileCount = totals?.files ?? result.summary?.files else { return nil }
+        let recordedFileCount = diffs.reduce(0) { $0 + ($1.1.files?.count ?? 0) }
+        let isTruncated = recordedFileCount > diffPreviewFileLimit || diffs.contains { $0.1.truncated == true }
+        let files = diffs.lazy.flatMap { repoName, diff in
+            (diff.files ?? []).lazy.map { file in (repoName, file) }
+        }
+        let summary = RemoteTranscriptDiffSummary(
+            fileCount: fileCount,
+            singleFilePath: fileCount == 1 ? files.first.map { diffDisplayPath($0.1.path) } : nil,
+            additions: totals?.insertions ?? result.summary?.insertions,
+            deletions: totals?.deletions ?? result.summary?.deletions,
+            isTruncated: isTruncated
+        )
+        let preview = includeDetails ? boundedDiffPreview(files.prefix(diffPreviewFileLimit).map { repoName, file in
+            let path = diffDisplayPath(file.path)
+            return .init(
+                path: repoName.map { sanitizeText($0, characterLimit: 120) + "/" + path } ?? path,
+                additions: file.insertions,
+                deletions: file.deletions,
+                patch: file.hunks?.map { "\($0.header)\n\($0.patch)" }.joined(separator: "\n")
+            )
+        }, isTruncated: isTruncated) : nil
+        return (summary, preview)
+    }
+
+    private static func diffDisplayPath(_ path: String) -> String {
+        let displayPath = path.hasPrefix("/") ? (path as NSString).lastPathComponent : path
+        return sanitizeText(displayPath, characterLimit: 240)
+    }
+
+    private static func boundedDiffPreview(
+        _ files: [RemoteTranscriptDiffPreview.File], isTruncated: Bool
+    ) -> RemoteTranscriptDiffPreview {
+        var remainingBytes = 12000
+        var isTruncated = isTruncated
+        let boundedFiles = files.map { file in
+            guard let patch = file.patch, !patch.isEmpty else { return file }
+            let lines = patch.split(separator: "\n", maxSplits: 400, omittingEmptySubsequences: false)
+            var redactedLines: [String] = []
+            for line in lines.prefix(400) {
+                guard line.utf8.prefix(remainingBytes + 1).count <= remainingBytes else { break }
+                let redacted = sanitizeText(String(line), characterLimit: 12000)
+                let size = redacted.utf8.count + 1
+                guard size <= remainingBytes else { break }
+                remainingBytes -= size
+                redactedLines.append(redacted)
+            }
+            if redactedLines.count < lines.count { isTruncated = true }
+            return RemoteTranscriptDiffPreview.File(
+                path: file.path, additions: file.additions, deletions: file.deletions,
+                patch: redactedLines.isEmpty ? nil : redactedLines.joined(separator: "\n")
+            )
+        }
+        return RemoteTranscriptDiffPreview(files: boundedFiles, isTruncated: isTruncated)
+    }
+
+    static func compactToolSummary(_ execution: AgentTranscriptToolExecution) -> String? {
+        guard let name = normalizedToolCardName(execution.toolName)?.lowercased() else { return nil }
+        if name == "git" || name.hasSuffix("__git") {
+            guard execution.summaryOnly else { return nil }
+            let result = ToolJSON.structuredResultObject(from: boundedToolPayload(execution.resultJSON))
+            return result.flatMap { AgentToolCardRenderSummary(summaryOnlyObject: $0)?.inlineSummaryText }
+        }
+        if name == "bash" {
+            let exitCode = execution.exitCode ?? BashToolResultParser.parse(
+                raw: boundedToolPayload(execution.resultJSON), argsJSON: nil
+            ).exitCode
+            return exitCode.map { "Shell command • Exit \($0)" } ?? "Shell command"
+        }
+        guard [
+            "read",
+            "read_file",
+            "file_search",
+            "grep",
+            "glob",
+            "list_files",
+            "apply_edits",
+            "apply_patch",
+            "edit",
+            "edit_file",
+            "write_file"
+        ].contains(name)
+        else { return nil }
+
+        // Large payloads still have their original summary and expandable, size-limited detail.
+        let args = boundedToolPayload(execution.argsJSON)
+        let rawResult = boundedToolPayload(execution.resultJSON)
+        var subject = ToolCardRouter.callSubtitle(for: name, argsJSON: args) ?? execution.keyPaths.first
+        var outcome: String?
+        switch name {
+        case "read", "read_file":
+            if let read = ToolJSON.decodeResult(ToolResultDTOs.ReadFileReply.self, from: rawResult) {
+                subject = read.displayPath ?? subject
+                if read.firstLine > 0, read.lastLine >= read.firstLine {
+                    outcome = read.firstLine == read.lastLine ? "Line \(read.firstLine)" : "Lines \(read.firstLine)–\(read.lastLine)"
+                }
+            }
+        case "file_search", "grep", "glob", "list_files":
+            if subject == nil {
+                let arguments = ToolJSON.rawObject(from: args)
+                subject = (arguments?["pattern"] ?? arguments?["query"]) as? String
+            }
+            let result = ToolJSON.structuredResultObject(from: rawResult)
+            if let count = result?["total_matches"] as? Int {
+                outcome = "\(count) \(count == 1 ? "match" : "matches")"
+            }
+        default:
+            let result = ToolJSON.structuredResultObject(from: rawResult)
+            if let patch = ToolJSON.decodeResult(ToolResultDTOs.ApplyPatchSummary.self, from: rawResult) {
+                let paths = patch.changes.map(\.path)
+                if let first = paths.first {
+                    let count = max(paths.count, patch.changeCount)
+                    subject = count == 1 ? first : "\(first) (+\(count - 1) more)"
+                }
+                if patch.summaryOnly != true {
+                    outcome = diffLineSummary(patch.changes.map(\.diff))
+                }
+            } else if let added = result?["added_lines"] as? Int, let deleted = result?["deleted_lines"] as? Int {
+                outcome = "+\(added) −\(deleted) lines"
+            } else if let total = result?["total_lines_changed"] as? Int {
+                outcome = "\(total) \(total == 1 ? "line" : "lines") changed"
+            }
+        }
+        let summary = [subject, outcome].compactMap(\.self).filter { !$0.isEmpty }.joined(separator: " • ")
+        return summary.isEmpty ? nil : summary
+    }
+
+    private static let maxToolPayloadBytes = 65536
+
+    /// Reject oversized JSON before decoding; clipping it would produce an invalid payload.
+    private static func sizeLimitedToolPayload(_ raw: String?) -> String? {
+        guard let raw, raw.utf8.prefix(maxToolPayloadBytes + 1).count <= maxToolPayloadBytes else { return nil }
+        return raw
+    }
+
+    private static func boundedToolPayload(_ raw: String?) -> String? {
+        sizeLimitedToolPayload(raw).map { sanitizeText($0, characterLimit: maxToolPayloadBytes) }
+    }
+
+    private static func diffLineSummary(_ diffs: [String]) -> String? {
+        var additions = 0
+        var deletions = 0
+        for diff in diffs {
+            var inHunk = false
+            for line in diff.split(separator: "\n", omittingEmptySubsequences: false) {
+                if line.hasPrefix("@@") { inHunk = true }
+                if line.hasPrefix("diff --git ") { inHunk = false }
+                if inHunk, line.hasPrefix("+") { additions += 1 }
+                if inHunk, line.hasPrefix("-") { deletions += 1 }
+            }
+        }
+        guard additions + deletions > 0 else { return nil }
+        return "+\(additions) −\(deletions) lines"
     }
 
     private static func projectAttachments(_ attachments: [AgentFileAttachment]) -> [RemoteTranscriptAttachment]? {
@@ -599,8 +1218,10 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         {
             return .error
         }
-        switch activity.toolExecution?.toolName?.lowercased() {
-        case "ask_user", "request_user_input":
+        let toolName = activity.toolExecution?.toolName
+        if isAskUserTool(toolName) { return .question }
+        switch toolName?.lowercased() {
+        case "request_user_input":
             return .question
         case "request_permission", "request_permissions":
             return .permission
@@ -624,9 +1245,20 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
             || execution.summaryText != nil
     }
 
-    private static func remoteDetail(for activity: AgentTranscriptActivity) -> RemoteTranscriptDetail? {
+    private static func remoteDetail(
+        for activity: AgentTranscriptActivity,
+        questionExchange: RemoteRecordedQuestionExchange?,
+        diffPreview: RemoteTranscriptDiffPreview?
+    ) -> RemoteTranscriptDetail? {
         guard hasDetail(for: activity) else { return nil }
         let execution = activity.toolExecution
+        if let questionExchange {
+            return RemoteTranscriptDetail(
+                resultJSON: recordedQuestionDetails(questionExchange),
+                toolIsError: execution?.toolIsError,
+                questionExchange: questionExchange
+            )
+        }
         return RemoteTranscriptDetail(
             argumentsJSON: execution?.argsJSON.map(sanitizeDetailText),
             resultJSON: execution?.resultJSON.map(sanitizeDetailText),
@@ -635,7 +1267,8 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
             processID: execution?.processID,
             exitCode: execution?.exitCode,
             summaryText: execution?.summaryText.map(sanitizeDetailText),
-            toolIsError: execution?.toolIsError
+            toolIsError: execution?.toolIsError,
+            diffPreview: diffPreview
         )
     }
 

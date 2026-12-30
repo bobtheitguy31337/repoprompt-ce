@@ -1,6 +1,7 @@
 import Foundation
+import RepoPromptDesignSystem
 import RepoPromptProviderQuota
-import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 import SwiftUI
 
 /// Dual gauge: the outer ring is the account-wide (weekly) window and matches the printed
@@ -84,10 +85,11 @@ private struct PieSlice: Shape {
 // One compact, passive plan-usage affordance in the Agent Mode status pill row.
 //
 // Performance contract:
-//  - The pill row passes only a value (`ProviderQuotaSettingsTarget`); quota changes re-render
+//  - The pill row passes only a value (`AgentUsagePillInput`); quota changes re-render
 //    this pill alone, never `AgentStatusPillsRow`.
 //  - It observes exactly one per-provider indicator store whose state is already rounded,
-//    account-wide, and equality-gated. No timers, IO, or settings observation here.
+//    account-wide (or explicitly grouped for Antigravity), and equality-gated. No timers, IO,
+//    or settings observation here.
 //  - Sticky: once shown it stays. Hide reasons (see `ProviderQuotaIndicatorStore`): display
 //    or source turned off, the agent has no usage target (decided by the row), or no value
 //    was ever observed. Stale / reset-passed / updating / failed dim the last value in place;
@@ -95,29 +97,34 @@ private struct PieSlice: Shape {
 //  - Right-click "Refresh usage" uses the same user-initiated path as Settings → Refresh.
 
 struct AgentUsageLimitsPill: View {
-    let target: ProviderQuotaSettingsTarget
+    let input: AgentUsagePillInput
     let windowID: Int
 
     var body: some View {
         let runtime = WindowStatesManager.shared.providerQuotaRuntime
-        let indicator = switch target {
+        let indicator = switch input.target {
         case .codex: runtime.codexIndicator
         case .claude: runtime.claudeIndicator
         case .antigravity: runtime.antigravityIndicator
         }
-        AgentUsageLimitsPillContent(target: target, windowID: windowID, indicator: indicator)
+        AgentUsageLimitsPillContent(input: input, windowID: windowID, indicator: indicator)
             // A provider switch is a different store and surface lease.
-            .id(target)
+            // Key on target (not model group) so switching Antigravity models keeps the lease alive.
+            .id(input.target)
     }
 }
 
 private struct AgentUsageLimitsPillContent: View {
-    let target: ProviderQuotaSettingsTarget
+    let input: AgentUsagePillInput
     let windowID: Int
-    @ObservedObject var indicator: ProviderQuotaIndicatorStore
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    let indicator: ProviderQuotaIndicatorStore
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
     @State private var surfaceID = UUID()
     @State private var isPopoverPresented = false
+
+    private var target: ProviderQuotaSettingsTarget {
+        input.target
+    }
 
     private var providerName: String {
         switch target {
@@ -127,12 +134,33 @@ private struct AgentUsageLimitsPillContent: View {
         }
     }
 
+    private func resolvedPresentation(now: Date) -> AgentUsageLimitsPillPresentation? {
+        guard let baseState = indicator.state else { return nil }
+        if target == .antigravity {
+            if let group = input.antigravityGroup,
+               let groupState = indicator.bucketIndicatorStates[group.bucketID]
+            {
+                return AgentUsageLimitsPillPresentation(
+                    state: groupState,
+                    providerName: "Antigravity CLI (\(group.displayName))",
+                    now: now,
+                    tooltipNote: "CLI account may differ from Agent Mode"
+                )
+            }
+            return AgentUsageLimitsPillPresentation(
+                detailsOnlyTooltip: "View Google Antigravity CLI limits by model group",
+                isUpdating: baseState.isUpdating
+            )
+        }
+        return AgentUsageLimitsPillPresentation(state: baseState, providerName: providerName, now: now)
+    }
+
     var body: some View {
         // An HStack (rather than a bare conditional) keeps appear/disappear firing while hidden,
         // so the lease is released when the row goes away.
         HStack(spacing: 0) {
-            if let state = indicator.state {
-                pill(AgentUsageLimitsPillPresentation(state: state, providerName: providerName, now: Date()))
+            if let presentation = resolvedPresentation(now: Date()) {
+                pill(presentation)
             }
         }
         .onAppear { indicator.activate(surfaceID: surfaceID) }
@@ -142,14 +170,12 @@ private struct AgentUsageLimitsPillContent: View {
     private func pill(_ presentation: AgentUsageLimitsPillPresentation) -> some View {
         let cornerRadius = AgentPillMetrics.cornerRadius()
         let height = AgentPillMetrics.height()
-        let detailsOnly = target == .antigravity
-        let tooltip = detailsOnly ? "View Google Antigravity CLI limits by model group" : presentation.tooltip
         let tint: Color = presentation.isReached ? .orange : .secondary
         return Button { isPopoverPresented.toggle() } label: {
             HStack(spacing: 4) {
                 if presentation.isReached {
                     Image(systemName: "exclamationmark.circle.fill")
-                        .font(fontScale.preset.swiftUIFont(sizeAtNormal: 11, weight: .semibold))
+                        .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .semibold))
                         .foregroundStyle(Color.orange)
                 } else if let fraction = presentation.ringFraction {
                     UsageDualGauge(
@@ -158,12 +184,12 @@ private struct AgentUsageLimitsPillContent: View {
                     )
                     .frame(width: presentation.sessionFraction == nil ? 11 : 14, height: presentation.sessionFraction == nil ? 11 : 14)
                 }
-                Text(detailsOnly ? "Usage" : presentation.label)
-                    .font(fontScale.preset.swiftUIFont(sizeAtNormal: 11, weight: .medium))
+                Text(presentation.label)
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .medium))
                     .monospacedDigit()
                     .foregroundStyle(tint)
             }
-            .opacity(!detailsOnly && presentation.isDimmed ? 0.55 : 1)
+            .opacity(presentation.isDimmed ? 0.55 : 1)
             .padding(.horizontal, 7)
             .frame(height: height)
             .agentPillSurface(cornerRadius: cornerRadius, strokeColor: Color.secondary.opacity(0.15), lineWidth: 0.5)
@@ -172,9 +198,9 @@ private struct AgentUsageLimitsPillContent: View {
         .contextMenu {
             Button("Refresh usage") { indicator.refresh() }
         }
-        .hoverTooltip(tooltip, .top)
+        .hoverTooltip(presentation.tooltip, .top)
         .accessibilityLabel("\(providerName) plan usage")
-        .accessibilityValue(tooltip)
+        .accessibilityValue(presentation.tooltip)
         .popover(isPresented: $isPopoverPresented, arrowEdge: .top) {
             ProviderUsageQuotaSection(
                 provider: target,

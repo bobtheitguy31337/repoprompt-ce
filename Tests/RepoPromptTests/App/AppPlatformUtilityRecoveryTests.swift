@@ -1,13 +1,59 @@
 import AppKit
-import Combine
 import Compression
 import CryptoKit
 import Darwin
 import Foundation
+import Observation
 import os
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptSecureStorage
 import XCTest
+
+final class AppDeepLinkOversightTests: XCTestCase {
+    private let a = "80000000-0000-4000-8000-00000000000A"
+    private let b = "80000000-0000-4000-8000-00000000000B"
+
+    func testAcceptsBothSchemesAndPreservesFirstSeenOrder() throws {
+        let link = "op=link:\(a):\(b)"
+        let unlink = "op=unlink:\(b):\(a)"
+        let observer = try XCTUnwrap(UUID(uuidString: a))
+        let target = try XCTUnwrap(UUID(uuidString: b))
+        let forward = AgentOversightDeepLinkOperation(action: .link, pair: .init(observer: observer, target: target))
+        let reverse = AgentOversightDeepLinkOperation(action: .unlink, pair: forward.pair.reverse)
+        XCTAssertEqual(try parse("?\(link)"), .route(.agentOversight([forward])))
+        let batch = try parse("?\(unlink)&\(link)")
+        XCTAssertEqual(batch, .route(.agentOversight([reverse, forward])))
+        XCTAssertEqual(try parse("?\(unlink)&\(link)&\(link.lowercased())", scheme: "repoprompt"), batch)
+        XCTAssertNotEqual(try parse("?\(link)&\(unlink)"), batch)
+    }
+
+    func testRejectsEntireInvalidBatchIncludingRawCountBeforeDeduplication() throws {
+        let link = "op=link:\(a):\(b)"
+        for query in [
+            "",
+            "?",
+            "?op",
+            "?op=",
+            "?\(link)&extra=1",
+            "?\(link)&op=",
+            "?op=link:bad:\(b)",
+            "?op=link:\(a)%00junk:\(b)",
+            "?op=link:\(a):\(b)%00junk",
+            "?op=unlink:\(a):\(a.lowercased())",
+            "?op=other:\(a):\(b)",
+            "?\(link)&op=unlink:\(a):\(b)",
+            "?" + Array(repeating: link, count: 26).joined(separator: "&")
+        ] {
+            XCTAssertEqual(try parse(query), .invalidOversightRoute, query)
+        }
+        XCTAssertEqual(try parse("?" + Array(repeating: link, count: 25).joined(separator: "&")), try parse("?\(link)"))
+    }
+
+    private func parse(_ query: String, scheme: String = "repoprompt-ce") throws -> AppDeepLinkURLParseResult {
+        try AppDeepLinkRoute.parse(url: XCTUnwrap(URL(string: "\(scheme)://agent/oversight\(query)")))
+    }
+}
 
 final class AppPlatformUtilityRecoveryTests: XCTestCase {
     @MainActor
@@ -137,8 +183,8 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         opener.requestWindowForQueuedURLs(hasLiveWindows: false, hasPendingURLs: true)
         opener.requestWindowForQueuedURLs(hasLiveWindows: false, hasPendingURLs: true)
         XCTAssertTrue(opener.pendingURLWindowRequest)
-        opener.install { opened += 1 }
-        opener.install { opened += 1 }
+        opener.install { _ in opened += 1 }
+        opener.install { _ in opened += 1 }
         XCTAssertEqual(opened, 1)
         opener.requestWindowForQueuedURLs(hasLiveWindows: false, hasPendingURLs: true)
         XCTAssertEqual(opened, 1)
@@ -155,13 +201,13 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         var opened = 0
         opener.requestWindowForQueuedURLs(hasLiveWindows: false, hasPendingURLs: true)
         opener.mainWindowRegistered()
-        opener.install { opened += 1 }
+        opener.install { _ in opened += 1 }
         XCTAssertEqual(opened, 0)
         opener.resetForTesting()
         opener.requestWindowForQueuedURLs(hasLiveWindows: false, hasPendingURLs: true)
         opener.requestMainWindowFromDock()
         opener.mainWindowRegistered()
-        opener.install { opened += 1 }
+        opener.install { _ in opened += 1 }
         XCTAssertEqual(opened, 1)
     }
 
@@ -174,8 +220,8 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
                 opener.resetForTesting()
                 var commandsOpened = 0
                 var windowOpened = 0
-                let commandsInstall = { opener.install { commandsOpened += 1 } }
-                let windowInstall = { opener.install { windowOpened += 1 } }
+                let commandsInstall = { opener.install { _ in commandsOpened += 1 } }
+                let windowInstall = { opener.install { _ in windowOpened += 1 } }
                 if urlRequest {
                     opener.requestWindowForQueuedURLs(hasLiveWindows: false, hasPendingURLs: true)
                 } else {
@@ -300,6 +346,22 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         )
     }
 
+    func testCanonicalSessionLookupURLRoundTripsAndOmitsMissingWorkspace() throws {
+        let workspaceID = try XCTUnwrap(UUID(uuidString: "11111111-1111-1111-1111-111111111111"))
+        let sessionID = try XCTUnwrap(UUID(uuidString: "33333333-3333-3333-3333-333333333333"))
+        XCTAssertNil(AgentSessionDeepLink.canonicalSessionURL(workspaceID: nil, sessionID: sessionID))
+        let url = try XCTUnwrap(AgentSessionDeepLink.canonicalSessionURL(workspaceID: workspaceID, sessionID: sessionID))
+        XCTAssertEqual(url.absoluteString, "repoprompt-ce://agent/session?workspace_id=\(workspaceID)&session_id=\(sessionID)")
+        guard case let .route(.sessionLookup(route)) = AppDeepLinkRoute.parse(url: url) else {
+            return XCTFail("Expected session lookup route")
+        }
+        XCTAssertEqual(route.workspaceID, workspaceID)
+        XCTAssertEqual(route.sessionID, sessionID)
+        XCTAssertFalse(route.opensWorkspace)
+        XCTAssertNil(route.windowID)
+        XCTAssertNil(route.interactionID)
+    }
+
     func testAgentSessionDeepLinkURLRoundTripsAndRejectsInvalidScopedRoutes() throws {
         let route = try AgentSessionDeepLinkRoute(
             windowID: 7,
@@ -339,7 +401,7 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
             XCTAssertEqual(route.tabID, expectedTab)
             XCTAssertEqual(route.sessionID, expectedSession)
         }
-        for suffix in ["&workspace_id=\(workspace)", "&tab_id", "&tab_id=bad", "&session_id=\(session)"] {
+        for suffix in ["&workspace_id=\(workspace)", "&tab_id", "&tab_id=bad", "&session_id=bad&tab_id=\(tab)"] {
             let url = try XCTUnwrap(URL(string: base + suffix))
             XCTAssertEqual(AppDeepLinkRoute.parse(url: url), .invalidWorkspaceRoute)
             await router.route(url: url)
@@ -348,6 +410,42 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         let url = try XCTUnwrap(URL(string: base))
         await router.route(url: url)
         XCTAssertEqual(manager.pendingURLs, [url])
+    }
+
+    @MainActor
+    func testTablessSessionURLsValidateAndQueueForMainScene() async throws {
+        let workspace = UUID()
+        let session = UUID()
+        let interaction = UUID()
+        let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        let router = AppDeepLinkRouter(windowStatesManager: manager)
+        for scheme in ["repoprompt-ce", "repoprompt"] {
+            for endpoint in ["workspace/open", "agent/session"] {
+                let base = "\(scheme)://\(endpoint)?workspace_id=\(workspace)&session_id=\(session)&window_id=23"
+                let url = try XCTUnwrap(URL(string: base + "&interaction_id=\(interaction)"))
+                guard case let .route(.sessionLookup(route)) = AppDeepLinkRoute.parse(url: url) else {
+                    return XCTFail("Expected a session lookup route")
+                }
+                XCTAssertEqual(route.workspaceID, workspace)
+                XCTAssertEqual(route.sessionID, session)
+                XCTAssertEqual(route.windowID, 23)
+                XCTAssertEqual(route.interactionID, endpoint == "agent/session" ? interaction : nil)
+                await router.route(url: url)
+                XCTAssertEqual(manager.pendingURLs.last, url)
+                for suffix in ["&session_id=\(session)", "&workspace_id=bad", "&window_id=bad"] {
+                    let invalid = try XCTUnwrap(URL(string: base + suffix))
+                    XCTAssertEqual(AppDeepLinkRoute.parse(url: invalid), .invalidSessionLookupRoute)
+                    await router.route(url: invalid)
+                    XCTAssertEqual(manager.pendingURLs.last, url)
+                }
+            }
+        }
+        XCTAssertEqual(manager.pendingURLs.count, 4)
+        let missing = try XCTUnwrap(URL(string: "repoprompt-ce://agent/session?workspace_id=\(workspace)"))
+        XCTAssertEqual(AppDeepLinkRoute.parse(url: missing), .invalidScopedRoute)
+        var notification = AgentSessionDeepLinkRoute(workspaceID: workspace, tabID: UUID(), sessionID: session).notificationUserInfo
+        notification.removeValue(forKey: AppDeepLinkRouteUserInfoKey.tabID)
+        XCTAssertNil(AppDeepLinkRoute.parse(notificationUserInfo: notification))
     }
 
     @MainActor
@@ -1036,7 +1134,11 @@ private enum TipHistoryZIPFixture {
             central += integer(UInt32(item.link ? 0xA1FF_0000 : 0x81A4_0000)) + integer(offset)
             central += name + item.extra
         }
-        let end = integer(UInt32(0x0605_4B50)) + integer(UInt16(0)) + integer(UInt16(0)) + integer(UInt16(items.count)) + integer(UInt16(items.count)) + integer(UInt32(central.count)) + integer(UInt32(local.count)) + integer(UInt16(0))
+        var end = integer(UInt32(0x0605_4B50))
+        end += integer(UInt16(0)) + integer(UInt16(0))
+        end += integer(UInt16(items.count)) + integer(UInt16(items.count))
+        end += integer(UInt32(central.count)) + integer(UInt32(local.count))
+        end += integer(UInt16(0))
         return local + central + end
     }
 }
@@ -1634,6 +1736,45 @@ final class TipHistoryStoreTests: XCTestCase {
         await waitUntil { store.catalogState != .loading }
     }
 
+    func testDownloadNoticeUsesCommittedConfirmationAndReusesOnePanel() async throws {
+        let fetcher = TipHistoryControlledFetcher(), store = makeStore(fetcher)
+        try await load(store, fetcher: fetcher, data: envelope([6, 5, 2]))
+        var firstTags: [String?] = []
+        var visibility: [Bool] = []
+        let controller = TipHistoryDownloadNoticeController(store: store) { store in
+            firstTags.append(store.confirmationEntry?.tag)
+            return { visibility.append($0) }
+        }
+        defer { withExtendedLifetime(controller) {} }
+
+        /// The controller delivers state on the main queue after the observed value changes.
+        func deliverChanges() async {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+        }
+
+        await deliverChanges()
+        XCTAssertTrue(firstTags.isEmpty)
+        store.requestDownload(tag: tag(2))
+        XCTAssertEqual(store.confirmationEntry?.tag, tag(2))
+        store.confirmationEntry = nil
+        await deliverChanges()
+        XCTAssertTrue(firstTags.isEmpty, "A cancelled request must not create the panel")
+
+        store.requestDownload(tag: tag(2))
+        await deliverChanges()
+        XCTAssertEqual(firstTags, [tag(2)])
+        XCTAssertEqual(visibility, [true])
+
+        store.confirmationEntry = nil
+        await deliverChanges()
+        store.requestDownload(tag: tag(2))
+        await deliverChanges()
+        XCTAssertEqual(firstTags, [tag(2)])
+        XCTAssertEqual(visibility, [true, false, true])
+    }
+
     func testDisclosureOnlyCacheExplicitRefreshAndFailureKeepSelection() async throws {
         let fetcher = TipHistoryControlledFetcher(), store = makeStore(fetcher)
         await assertCount(fetcher, 0)
@@ -1656,6 +1797,51 @@ final class TipHistoryStoreTests: XCTestCase {
         await waitUntil { await fetcher.count() == 4 }
         await fetcher.fail(3, TipHistoryLoadError.timeout)
         await store.shutdown()
+    }
+
+    func testUpdaterAvailabilityRefreshCoalescesAndCannotCrossChannelOrShutdown() async throws {
+        let fetcher = TipHistoryControlledFetcher(), store = makeStore(fetcher)
+        try await load(store, fetcher: fetcher, data: envelope([6, 5, 2]))
+        let rowsChanged = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = store.rows
+        } onChange: {
+            rowsChanged.withLock { $0 = true }
+        }
+        let first = try XCTUnwrap(store.scheduleAvailabilityRefresh())
+        notice = AvailableUpdateNotice(channel: .tip, version: "1", buildNumber: "7", shortCommitSHA: nil, date: nil, releaseNotes: nil)
+        let second = try XCTUnwrap(store.scheduleAvailabilityRefresh())
+        XCTAssertEqual(first, second)
+        XCTAssertFalse(rowsChanged.withLock { $0 })
+        await first.value
+        await second.value
+        XCTAssertTrue(rowsChanged.withLock { $0 })
+        XCTAssertEqual(store.rows.last?.availability, .unavailable(.historyBehindInstalled))
+
+        let behindChanged = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            XCTAssertTrue(store.historyBehindLatestNotice)
+        } onChange: {
+            behindChanged.withLock { $0 = true }
+        }
+        let stale = try XCTUnwrap(store.scheduleAvailabilityRefresh())
+        channel = .stable
+        store.channelDidChange(channel)
+        XCTAssertTrue(stale.isCancelled)
+        XCTAssertNil(store.scheduleAvailabilityRefresh())
+        XCTAssertTrue(store.rows.isEmpty)
+        channel = .tip
+        XCTAssertTrue(behindChanged.withLock { $0 })
+        XCTAssertFalse(store.historyBehindLatestNotice)
+        store.channelDidChange(channel)
+        await stale.value
+        XCTAssertTrue(store.rows.isEmpty)
+
+        let pending = try XCTUnwrap(store.scheduleAvailabilityRefresh())
+        await store.shutdown()
+        await pending.value
+        XCTAssertTrue(pending.isCancelled)
+        XCTAssertNil(store.scheduleAvailabilityRefresh())
     }
 
     func testOutOfOrderHeadAndChannelCancellationCannotPublish() async throws {
@@ -1890,23 +2076,27 @@ final class TipHistoryStoreTests: XCTestCase {
     func testSynchronousSubscriberCancellationOnCommittingPreventsRename() async throws {
         let fetcher = TipHistoryControlledFetcher(), worker = TipHistoryControlledDownloader()
         var commits = 0
-        var cancelledOnCommit = false
+        let cancelledOnCommit = OSAllocatedUnfairLock(initialState: false)
         let store = makeStore(fetcher, downloader: worker) { _, destination, _ in
             commits += 1
             return destination
         }
         try await load(store, fetcher: fetcher, data: envelope([6, 5, 2]))
-        let subscription = store.$downloadState.sink { state in
-            guard case .committing = state else { return }
-            cancelledOnCommit = true
-            store.cancelDownload()
-        }
-        defer { subscription.cancel() }
         store.beginDownload(tag: tag(6))
         await waitUntil { await worker.count() == 1 }
+        // The controlled worker sends no progress. Its next transition is committing.
+        withObservationTracking {
+            _ = store.downloadState
+        } onChange: {
+            let first = cancelledOnCommit.withLock { cancelled in
+                defer { cancelled = true }
+                return !cancelled
+            }
+            if first { MainActor.assumeIsolated { store.cancelDownload() } }
+        }
         await worker.finish(0)
         await waitUntil { (store.debugPublishedSnapshot()["owned_task_count"] as? Int) == 0 }
-        XCTAssertTrue(cancelledOnCommit)
+        XCTAssertTrue(cancelledOnCommit.withLock { $0 })
         XCTAssertEqual(commits, 0)
         XCTAssertEqual(store.downloadState, .idle)
         await store.shutdown()

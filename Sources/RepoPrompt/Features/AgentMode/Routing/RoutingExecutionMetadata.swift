@@ -1,35 +1,7 @@
 import Foundation
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
-
-/// An opaque provider value. An advertised value is not necessarily executable by this app.
-struct ExecutionEffortID: Hashable {
-    let rawValue: String
-}
-
-struct RoutingExecutionEffort: Equatable {
-    let id: ExecutionEffortID
-    let executableTarget: AgentRoutingExecutableTarget?
-
-    var isExecutable: Bool {
-        executableTarget != nil
-    }
-}
-
-struct RoutingExecutionModelMetadata: Equatable {
-    let provider: AgentProviderKind
-    let baseModelRaw: String
-    let displayName: String
-    let isProviderDefault: Bool
-    let catalogOrder: Int
-    let advertisedOptionRawValues: [String]
-    let defaultEffortID: ExecutionEffortID?
-    let efforts: [RoutingExecutionEffort]
-
-    var baseTarget: AgentRoutingExecutableTarget {
-        .init(agentRaw: provider.rawValue, modelRaw: baseModelRaw, reasoningEffortRaw: nil, modelParameters: [])
-    }
-}
 
 /// One immutable provider-catalog read for a complete model-then-effort transaction.
 /// Equality of scope fences application when the surface, availability or catalog changes.
@@ -110,6 +82,7 @@ struct RoutingExecutionMetadataAdapter {
     private static func models(for provider: AgentProviderKind, options: [AgentModelOption]) -> [RoutingExecutionModelMetadata] {
         struct Entry {
             var raw: String
+            var baseTargetModelRaw: String?
             var displayName: String
             var isDefault: Bool
             var order: Int
@@ -121,14 +94,16 @@ struct RoutingExecutionMetadataAdapter {
         var order: [String] = []
         var entries: [String: Entry] = [:]
         for (index, option) in options.enumerated() where !option.isPlaceholderDefault {
-            let base = option.effortVariant?.baseModelRaw ?? option.rawValue
+            let antigravitySpec = provider == .antigravity ? AntigravityModelSpecifier(raw: option.rawValue) : nil
+            let base = option.effortVariant?.baseModelRaw ?? antigravitySpec?.baseModel ?? option.rawValue
             guard !base.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
             let key = base
             if entries[key] == nil {
                 order.append(key)
                 entries[key] = Entry(
                     raw: base,
-                    displayName: option.effortVariant == nil ? option.displayName : base,
+                    baseTargetModelRaw: provider == .antigravity ? option.rawValue : nil,
+                    displayName: (option.effortVariant == nil && antigravitySpec?.effortRaw == nil) ? option.displayName : base,
                     isDefault: false,
                     order: index,
                     effortRawValues: [],
@@ -138,7 +113,7 @@ struct RoutingExecutionMetadataAdapter {
                 )
             }
             guard var entry = entries[key] else { continue }
-            if option.effortVariant == nil { entry.displayName = option.displayName }
+            if option.effortVariant == nil, antigravitySpec?.effortRaw == nil { entry.displayName = option.displayName }
             entry.isDefault = entry.isDefault || option.isProviderDefault
             entry.optionRawValues.append(option.rawValue)
             entry.defaultEffortRaw = entry.defaultEffortRaw
@@ -154,6 +129,20 @@ struct RoutingExecutionMetadataAdapter {
                     reasoningEffortRaw: provider == .codexExec ? variant.reasoningEffort.rawValue : nil,
                     modelParameters: []
                 )
+            } else if let antigravitySpec, let effort = antigravitySpec.effortRaw {
+                entry.effortRawValues.append(effort)
+                entry.variantTargets[effort] = .init(
+                    agentRaw: provider.rawValue,
+                    modelRaw: option.rawValue,
+                    reasoningEffortRaw: nil,
+                    modelParameters: []
+                )
+                // Prefer `-high` as the representative advertised default target for Antigravity,
+                // falling back to `-medium` or the first advertised option.
+                if effort == "high" || (effort == "medium" && entry.variantTargets["high"] == nil) {
+                    entry.baseTargetModelRaw = option.rawValue
+                    entry.defaultEffortRaw = effort
+                }
             }
             entries[key] = entry
         }
@@ -173,6 +162,7 @@ struct RoutingExecutionMetadataAdapter {
             return .init(
                 provider: provider,
                 baseModelRaw: entry.raw,
+                baseTargetModelRaw: entry.baseTargetModelRaw,
                 displayName: entry.displayName,
                 isProviderDefault: entry.isDefault,
                 catalogOrder: entry.order,
@@ -197,6 +187,10 @@ struct RoutingExecutionMetadataAdapter {
         if provider == .claudeCode,
            let known = ClaudeCodeEffortLevel.parse(raw), known.rawValue == raw
         {
+            return variant
+        }
+        if provider == .antigravity {
+            // Antigravity effort variants are exact advertised compound IDs (e.g. gemini-4-neon-high).
             return variant
         }
         // ACP and future effort values remain visible metadata until their execution bridge

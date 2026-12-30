@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 
@@ -34,6 +35,7 @@ enum ClaudeCodeAIModelCatalog {
         ModelDefinition(runtimeModelRaw: "claude-mythos-5-1", displayName: "Mythos 5.1 (Restricted)", supportedEfforts: [.low, .medium, .high, .xhigh, .max]),
         ModelDefinition(runtimeModelRaw: "opus[1m]", displayName: "Opus Latest (1M)", supportedEfforts: [.low, .medium, .high, .xhigh, .max]),
         ModelDefinition(runtimeModelRaw: "opus", displayName: "Opus Latest", supportedEfforts: [.low, .medium, .high, .xhigh, .max]),
+        ModelDefinition(runtimeModelRaw: "claude-opus-5-6", displayName: "Opus 5.6", supportedEfforts: [.low, .medium, .high, .xhigh, .max]),
         ModelDefinition(runtimeModelRaw: "claude-opus-5-5", displayName: "Opus 5.5", supportedEfforts: [.low, .medium, .high, .xhigh, .max]),
         ModelDefinition(runtimeModelRaw: "claude-opus-5", displayName: "Opus 5", supportedEfforts: [.low, .medium, .high, .xhigh, .max]),
         ModelDefinition(runtimeModelRaw: "claude-opus-4-8", displayName: "Opus 4.8", supportedEfforts: [.low, .medium, .high, .xhigh, .max]),
@@ -49,6 +51,16 @@ enum ClaudeCodeAIModelCatalog {
         ModelDefinition(runtimeModelRaw: "haiku", displayName: "Haiku Latest", supportedEfforts: []),
         ModelDefinition(runtimeModelRaw: "claude-haiku-4-5-20251001", displayName: "Haiku 4.5", supportedEfforts: [])
     ]
+
+    private static var discoveredDefinitions: [ModelDefinition] {
+        ClaudeDiscoveredModelStore.current.models.entries.map {
+            ModelDefinition(runtimeModelRaw: $0.id, displayName: $0.displayName, supportedEfforts: $0.efforts)
+        }
+    }
+
+    private static func displayName(of definition: ModelDefinition) -> String {
+        ClaudeDiscoveredModelStore.current.models.labeled(definition.displayName, alias: definition.runtimeModelRaw)
+    }
 
     static func normalizedSpecifier(_ specifier: String) -> String {
         normalizedClaudeCodeModelIdentitySpecifier(specifier)
@@ -84,6 +96,9 @@ enum ClaudeCodeAIModelCatalog {
             return nil
         }
         guard let definition = definition(forBaseModelRaw: baseModel) else {
+            if parsed.explicitEffortLevel == nil, ClaudeDiscoveredModels.isUnknownConcreteID(baseModel) {
+                return .claudeCodeModel(specifier: baseModel)
+            }
             return validatedAgentCatalogEffortModel(specifier: normalized)
         }
         if let effort = parsed.explicitEffortLevel {
@@ -127,17 +142,18 @@ enum ClaudeCodeAIModelCatalog {
                 return "Claude Code \(catalogDisplayName)"
             }
             let trimmed = specifier.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? "Claude Code" : "Claude Code \(trimmed)"
+            let name = ClaudeDiscoveredModelStore.current.models.displayName(forBaseModelRaw: trimmed) ?? trimmed
+            return name.isEmpty ? "Claude Code" : "Claude Code \(name)"
         }
         if let effort = parsed.explicitEffortLevel {
-            return "Claude Code \(definition.displayName) \(effort.displayName)"
+            return "Claude Code \(displayName(of: definition)) \(effort.displayName)"
         }
-        return "Claude Code \(definition.displayName)"
+        return "Claude Code \(displayName(of: definition))"
     }
 
     static func modelsForPicker() -> [AIModel] {
         var models: [AIModel] = [.claudeCode]
-        for definition in modelDefinitions {
+        for definition in modelDefinitions + discoveredDefinitions {
             if let legacyModel = legacyModel(forBaseModelRaw: definition.runtimeModelRaw) {
                 models.append(legacyModel)
             } else {
@@ -201,17 +217,13 @@ enum ClaudeCodeAIModelCatalog {
                 return nil
             }
             let specifier = ClaudeModelSpecifier(raw: rawSpecifier)
-            guard let definition = definition(forBaseModelRaw: specifier.baseModel),
-                  let index = modelDefinitions.firstIndex(of: definition)
-            else {
-                return nil
-            }
+            guard let definition = definition(forBaseModelRaw: specifier.baseModel) else { return nil }
             return Entry(
                 model: model,
                 baseModelRaw: definition.runtimeModelRaw,
-                groupDisplayName: definition.displayName,
+                groupDisplayName: displayName(of: definition),
                 optionDisplayName: specifier.explicitEffortLevel?.displayName ?? "Default",
-                index: index,
+                index: baseSortRank(definition.runtimeModelRaw),
                 effort: specifier.explicitEffortLevel
             )
         }
@@ -300,17 +312,14 @@ enum ClaudeCodeAIModelCatalog {
         return lhsKey.rawValue.localizedCaseInsensitiveCompare(rhsKey.rawValue) == .orderedAscending
     }
 
-    static func modelPrecedes(_ lhs: AIModel, _ rhs: AIModel) -> Bool {
-        precedes(lhsKey: sortKey(for: lhs), lhs: lhs, rhsKey: sortKey(for: rhs), rhs: rhs)
-    }
-
     private static func definition(forBaseModelRaw raw: String?) -> ModelDefinition? {
         guard let raw else { return nil }
         let normalized = normalizedSpecifier(raw)
         guard !normalized.isEmpty else { return nil }
-        return modelDefinitions.first {
+        let matches: (ModelDefinition) -> Bool = {
             $0.runtimeModelRaw.caseInsensitiveCompare(normalized) == .orderedSame
         }
+        return modelDefinitions.first(where: matches) ?? discoveredDefinitions.first(where: matches)
     }
 
     private static func legacyModel(forBaseModelRaw raw: String) -> AIModel? {

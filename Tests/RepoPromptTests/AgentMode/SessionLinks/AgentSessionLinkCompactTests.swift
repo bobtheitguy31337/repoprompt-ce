@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 @_spi(TestSupport) @testable import RepoPromptApp
@@ -9,6 +10,97 @@ import RepoPromptInstrumentation
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import XCTest
+
+@MainActor
+final class TestLinkExecutionCommands: AgentSessionLinkExecutionCommands {
+    let input: AgentSessionProviderInputRuntime
+    private let workspaceIDValue: UUID?
+    private let isAvailableCheck: @MainActor () -> Bool
+    private let inputWorkspaceHandler: (@MainActor (AgentTabSession, AgentSessionRuntimeStore.Command?) async throws -> AgentSessionProviderInputRuntime.WorkspaceSource?)?
+    private let initialThreadInputHandler: (@MainActor (AgentTabSession, AgentSessionRuntimeStore.Command?) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput?)?
+    private let startHandler: @MainActor (
+        AgentSessionRuntimeStore.Command,
+        String,
+        [AgentFileAttachment],
+        AgentDirectRunStartOptions,
+        AgentRunStartOutcomeRecorder?,
+        AgentProviderSwitchSendPreparation?
+    ) async -> CodexAgentModeCoordinator.NativeSendOutcome?
+    private let managedInputEnvironmentHandler: (@MainActor (AgentTabSession) -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment?)?
+
+    init(
+        scope: AgentSessionRuntimeStore.Scope,
+        workspaceID: UUID?,
+        isAvailable: @escaping @MainActor () -> Bool = { true },
+        inputWorkspace: (@MainActor (AgentTabSession, AgentSessionRuntimeStore.Command?) async throws -> AgentSessionProviderInputRuntime.WorkspaceSource?)? = nil,
+        initialThreadInput: (@MainActor (AgentTabSession, AgentSessionRuntimeStore.Command?) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput?)? = nil,
+        managedInputEnvironment: (@MainActor (AgentTabSession) -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment?)? = nil,
+        start: @escaping @MainActor (
+            AgentSessionRuntimeStore.Command,
+            String,
+            [AgentFileAttachment],
+            AgentDirectRunStartOptions,
+            AgentRunStartOutcomeRecorder?,
+            AgentProviderSwitchSendPreparation?
+        ) async -> CodexAgentModeCoordinator.NativeSendOutcome?
+    ) {
+        input = scope.providerInput(skillCatalog: AgentSkillCatalog(), perfRecorder: NoopAgentModePerfRecorder())
+        workspaceIDValue = workspaceID
+        isAvailableCheck = isAvailable
+        inputWorkspaceHandler = inputWorkspace
+        initialThreadInputHandler = initialThreadInput
+        managedInputEnvironmentHandler = managedInputEnvironment
+        startHandler = start
+    }
+
+    func isAvailable() -> Bool {
+        isAvailableCheck()
+    }
+
+    func modelAvailability() -> AgentModelCatalog.AvailabilityContext? {
+        .init()
+    }
+
+    func workspaceID(_: AgentTabSession) -> UUID? {
+        workspaceIDValue
+    }
+
+    func inputWorkspace(
+        _ session: AgentTabSession,
+        _ command: AgentSessionRuntimeStore.Command?
+    ) async throws -> AgentSessionProviderInputRuntime.WorkspaceSource? {
+        try await inputWorkspaceHandler?(session, command)
+    }
+
+    func initialThreadInput(
+        _ session: AgentTabSession,
+        _ command: AgentSessionRuntimeStore.Command?
+    ) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput? {
+        try await initialThreadInputHandler?(session, command)
+    }
+
+    func start(
+        _ command: AgentSessionRuntimeStore.Command,
+        _ initialMessage: String,
+        _ attachments: [AgentFileAttachment],
+        _ directStartOptions: AgentDirectRunStartOptions,
+        _ startOutcome: AgentRunStartOutcomeRecorder?,
+        _ providerSwitchPreparation: AgentProviderSwitchSendPreparation?
+    ) async -> CodexAgentModeCoordinator.NativeSendOutcome? {
+        await startHandler(
+            command,
+            initialMessage,
+            attachments,
+            directStartOptions,
+            startOutcome,
+            providerSwitchPreparation
+        )
+    }
+
+    func managedInputEnvironment(_ session: AgentTabSession) -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment? {
+        managedInputEnvironmentHandler?(session)
+    }
+}
 
 /// Live-view-model coverage for the overseer `compact` transaction.
 ///
@@ -375,22 +467,18 @@ final class AgentSessionLinkCompactTransactionTests: XCTestCase {
         session.installRunID(UUID())
         session.runState = .running
         scope.replaceSessions([session.tabID: session])
-        let links = scope.makeLinkExecution(routeID: 401, commands: .init(
-            isAvailable: { true }, modelAvailability: { .init() }, workspaceID: { _ in workspaceID },
-            input: scope.providerInput(skillCatalog: AgentSkillCatalog(), perfRecorder: NoopAgentModePerfRecorder()),
-            workspacePaths: { [] }, inputWorkspace: { _, _ in nil }, initialThreadInput: { _, _ in nil },
-            modelDisplayName: { $0.selectedModelRaw },
-            start: { _, _, _, _, _, _ in XCTFail("A refused terminal must not start a provider")
-                return nil
-            },
-            settleSelfCompact: { _ in XCTFail("Runtime settlement must not call the legacy adapter") },
-            selfCompactBlocksWake: { _ in XCTFail("Runtime wake state must not call the legacy adapter")
-                return true
-            },
-            selfCompactHoldsWakeAcquisition: { _ in XCTFail("Runtime wake state must not call the legacy adapter")
-                return true
-            }
-        ), diagnostics: NoopAgentSessionLinkCatalogEventSink())
+        let links = scope.makeLinkExecution(
+            routeID: 401,
+            commands: TestLinkExecutionCommands(
+                scope: scope,
+                workspaceID: workspaceID,
+                start: { _, _, _, _, _, _ in
+                    XCTFail("A refused terminal must not start a provider")
+                    return nil
+                }
+            ),
+            diagnostics: NoopAgentSessionLinkCatalogEventSink()
+        )
         let endpoint = try XCTUnwrap(links.agentSessionLinkObserverEndpoint(tabID: session.tabID))
         let ownership = session.beginRunAttempt(source: "test.runtimeOnlySelfCompact")
         guard case .scheduled = try links.agentSelfCompactSchedule(
@@ -507,24 +595,26 @@ final class AgentSessionLinkCompactTransactionTests: XCTestCase {
             var births = 0
             session.selfCompactState.active?.phase = .dispatchingCompact
             let coordinator = AgentSelfCompactNativeCompletionCoordinator(
-                load: { session.selfCompactState }, store: { session.selfCompactState = $0 },
-                isCurrentOwner: { _ in !scope.isRetiring },
-                dispatchNote: { id, admissible in
-                    XCTAssertTrue(admissible())
-                    session.selfCompactState.active?.phase = .dispatchingNote
-                    let dispatch = AgentSelfCompactionDispatchID(requestID: id, stage: .note)
-                    XCTAssertTrue(session.selfCompactState.noteWillAttempt(dispatch))
-                    await noteGate.pause() // Physical producer deliberately ignores task cancellation.
-                    producerReturns += 1
-                    if session.selfCompactState.active?.id == id {
-                        XCTAssertTrue(session.selfCompactState.noteTransportFailed(dispatch))
+                host: SessionSelfCompactNativeCompletionTestHost(
+                    session: session,
+                    isCurrentOwner: { _ in !scope.isRetiring },
+                    dispatchNote: { id, admissible in
+                        XCTAssertTrue(admissible())
+                        session.selfCompactState.active?.phase = .dispatchingNote
+                        let dispatch = AgentSelfCompactionDispatchID(requestID: id, stage: .note)
+                        XCTAssertTrue(session.selfCompactState.noteWillAttempt(dispatch))
+                        await noteGate.pause() // Physical producer deliberately ignores task cancellation.
+                        producerReturns += 1
+                        if session.selfCompactState.active?.id == id {
+                            XCTAssertTrue(session.selfCompactState.noteTransportFailed(dispatch))
+                        }
+                        return false
+                    },
+                    producerStarted: { id, task in
+                        births += 1
+                        links.trackSelfCompactProducer(task, for: session, requestID: id)
                     }
-                    return false
-                },
-                producerStarted: { id, task in
-                    births += 1
-                    links.trackSelfCompactProducer(task, for: session, requestID: id)
-                }
+                )
             )
             XCTAssertTrue(coordinator.bindCompact(.init(requestID: requestID, stage: .compact), runID: revision.expectedRunID, runAttemptID: revision.ownership.attemptID))
             coordinator.compactTurnSettled(revision: revision, publication: .accepted(successorEpoch: nil), teardownSettled: { true })
@@ -552,7 +642,7 @@ final class AgentSessionLinkCompactTransactionTests: XCTestCase {
                 XCTAssertFalse(session.selfCompactState.releaseForRuntimeTeardown(), "An attempted note remains ambiguous until its sender returns")
             }
             var finalWake = false
-            let observation = session.monitorObservationSignal.sink {
+            let observation = session.observeMonitorObservationSignal {
                 if !links.hasPendingSelfCompactEffects(for: session, requestID: requestID) { finalWake = true }
             }
             defer { observation.cancel() }
@@ -836,7 +926,7 @@ final class AgentSessionLinkCompactTransactionTests: XCTestCase {
         await gate.waitUntilEntered()
         XCTAssertNotNil(fixture.session.selfCompactAdmissionPendingID)
         var observedClearedAdmission = false
-        let observation = fixture.session.monitorObservationSignal.sink {
+        let observation = fixture.session.observeMonitorObservationSignal {
             if fixture.session.selfCompactAdmissionPendingID == nil { observedClearedAdmission = true }
         }
         defer { observation.cancel() }
@@ -889,7 +979,7 @@ final class AgentSessionLinkCompactTransactionTests: XCTestCase {
         // finalizer must neither clear that producer nor publish a false cleared-blocker event.
         fixture.session.selfCompactAdmissionPendingID = successorID
         var observedFalseClear = false
-        let observation = fixture.session.monitorObservationSignal.sink {
+        let observation = fixture.session.observeMonitorObservationSignal {
             if fixture.session.selfCompactAdmissionPendingID == nil { observedFalseClear = true }
         }
         defer {
@@ -1669,6 +1759,39 @@ final class AgentSessionLinkCompactTransactionTests: XCTestCase {
         XCTAssertEqual(fixture.session.items.last?.text, AgentChatItem.overseerCompactionRequestText)
     }
 
+    func testManagedCodexOverseerCompactionCompletionMarksReconnectForNextTurn() async throws {
+        for shouldManage in [true, false] {
+            let fixture = try makeFixture(agent: .codexExec, shouldManageCodexTooling: shouldManage)
+            fixture.session.codexConversationID = "lifecycle"
+
+            let outcome = await compact(fixture)
+            guard case let .delivered(delivery) = outcome else {
+                return XCTFail("shouldManage=\(shouldManage): expected delivered compact, got \(outcome)")
+            }
+            XCTAssertEqual(delivery.deliveryState, .runStarted)
+            let controller = try XCTUnwrap(fixture.session.codexController)
+
+            await fixture.viewModel.test_codexCoordinator.test_handleCodexNativeEvent(
+                .turnStarted(turnID: "overseer-compact-1"),
+                session: fixture.session,
+                sourceController: controller
+            )
+            await fixture.viewModel.test_codexCoordinator.test_handleCodexNativeEvent(
+                .turnCompleted(turnID: "overseer-compact-1", status: .completed),
+                session: fixture.session,
+                sourceController: controller
+            )
+
+            XCTAssertNotNil(fixture.session.contextCompactedAt, "shouldManage=\(shouldManage)")
+            XCTAssertEqual(
+                fixture.session.codexTurnState.compactionReconnect?.threadID,
+                shouldManage ? "lifecycle" : nil,
+                "Managed Codex sessions must reconnect after overseer compaction to re-apply MCP overrides"
+            )
+            await fixture.viewModel.test_codexCoordinator.shutdownCodexSession(fixture.session)
+        }
+    }
+
     /// Regression: a dispatched compaction whose provider lifecycle events never arrive must
     /// still settle — the stall watchdog reconciles through `thread/read` instead of leaving
     /// the lane `running` forever (cold Codex compact hang, 2026-10-01).
@@ -1779,7 +1902,7 @@ final class AgentSessionLinkCompactClaudeDispatchTests: XCTestCase {
         return (viewModel, session, inventory, tabID)
     }
 
-    private func intent(for session: AgentModeViewModel.TabSession) throws -> ClaudeAgentModeCoordinator.NativeSessionIntent {
+    private func intent(for session: AgentModeViewModel.TabSession) throws -> ClaudeNativeSessionIntent {
         if session.runID == nil { session.installRunID(UUID()) }
         let runID = try XCTUnwrap(session.runID)
         session.runState = .running
@@ -1971,13 +2094,16 @@ final class AgentSessionLinkCompactClaudeDispatchTests: XCTestCase {
         let dispatchID = try armSelfNote(session: session, note: "private continuation")
         session.selfCompactDispatchIsCurrent = { false } // Another tab bound after note pipeline admission.
         session.selfCompactNativeCompletion = AgentSelfCompactNativeCompletionCoordinator(
-            load: { session.selfCompactState },
-            store: { session.selfCompactState = $0 },
-            isCurrentOwner: { _ in false },
-            dispatchNote: { _, _ in XCTFail("No second note dispatch")
-                return false
-            }
+            host: SessionSelfCompactNativeCompletionTestHost(
+                session: session,
+                isCurrentOwner: { _ in false },
+                dispatchNote: { _, _ in
+                    XCTFail("No second note dispatch")
+                    return false
+                }
+            )
         )
+        defer { session.selfCompactNativeCompletion = nil }
 
         let outcome = await viewModel.test_claudeCoordinator.test_sendClaudeNativeMessage(
             session: session, text: AgentSelfCompactNoteEnvelope.frame("private continuation"),

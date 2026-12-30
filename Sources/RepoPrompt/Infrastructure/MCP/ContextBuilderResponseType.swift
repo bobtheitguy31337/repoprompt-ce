@@ -1,12 +1,10 @@
 import Foundation
 import MCP
+import RepoPromptShared
 
-enum ContextBuilderResponseType: String {
-    case plan
-    case question
-    case review
-    case clarify
+typealias ContextBuilderResponseType = RepoPromptContextBuilderResponseType
 
+extension ContextBuilderResponseType {
     static func parse(from value: Value?) throws -> ContextBuilderResponseType? {
         guard let raw = value?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty else { return nil }
@@ -35,19 +33,6 @@ enum ContextBuilderResponseType: String {
             "review"
         case .clarify:
             nil
-        }
-    }
-
-    func supportsPresetMode(_ preset: ModelPreset) -> Bool {
-        switch self {
-        case .plan:
-            preset.supportedModes?.plan ?? true
-        case .review:
-            preset.supportedModes?.review ?? true
-        case .question:
-            preset.supportedModes?.chat ?? true
-        case .clarify:
-            false
         }
     }
 }

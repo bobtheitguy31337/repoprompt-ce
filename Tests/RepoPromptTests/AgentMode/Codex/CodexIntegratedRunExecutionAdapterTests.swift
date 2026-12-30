@@ -1,5 +1,6 @@
 import Foundation
 import os
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
@@ -7,6 +8,291 @@ import RepoPromptProcess
 import RepoPromptSettingsCore
 import Security
 import XCTest
+
+#if DEBUG
+    @MainActor
+    final class CodexAssistantStreamingNormalizationTests: XCTestCase {
+        private func makeCoordinator() -> CodexAgentModeCoordinator {
+            CodexAgentModeCoordinator(
+                windowID: 1, runtimeWorkspacePathsProvider: { _ in .uniform(nil) },
+                codexControllerFactory: { _, _, _, _, _, _, _, _, _ in fatalError("Streaming fixtures require no controller") },
+                connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+                shouldManageCodexTooling: false, codexHookApprovalSettings: GlobalSettingsStore.shared
+            )
+        }
+
+        func testNameOnlyToolResultUsesCompletionArguments() throws {
+            let coordinator = makeCoordinator()
+            let session = AgentTabSession(tabID: UUID())
+            let tool = "mcp__\(MCPIntegrationHelper.repoPromptMCPServerName)__read_file"
+            coordinator.testSimulateRepoPromptToolCall(
+                invocationID: nil, toolName: tool, args: ["path": .string("first.swift")], session: session
+            )
+            coordinator.testSimulateRepoPromptToolResult(
+                invocationID: nil, toolName: tool, args: ["path": .string("second.swift")],
+                resultJSON: "done", isError: false, session: session
+            )
+
+            XCTAssertEqual(session.items.count, 1)
+            let item = try XCTUnwrap(session.items.first)
+            XCTAssertEqual(item.toolResultJSON, "done")
+            let arguments = try XCTUnwrap(item.toolArgsJSON)
+            XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: Data(arguments.utf8)), ["path": "second.swift"])
+        }
+
+        func testIdenticalBashCommandsRetainSeparateTerminalRowsAndLateOutput() throws {
+            let coordinator = makeCoordinator()
+            let session = AgentTabSession(tabID: UUID())
+            let first = UUID(), second = UUID()
+            let args = #"{"command":"make"}"#
+            for id in [first, second] {
+                let failed = id == first
+                let state = try XCTUnwrap(coordinator.ensureLiveBashExecutionState(
+                    toolName: "bash", invocationID: id, argsJSON: args, processID: nil, session: session, observedAt: Date()
+                ))
+                XCTAssertEqual(state.invocationID, id)
+                XCTAssertTrue(coordinator.finalizeLiveBashExecution(
+                    toolName: "bash", invocationID: id, argsJSON: args,
+                    resultJSON: failed
+                        ? #"{"status":"failed","exitCode":1,"aggregatedOutput":"failed"}"#
+                        : #"{"status":"completed","exitCode":0,"aggregatedOutput":"success"}"#,
+                    statusWord: failed ? "failed" : "completed", isError: failed, session: session, observedAt: Date()
+                ))
+            }
+            let success = try XCTUnwrap(session.items.last?.toolResultJSON)
+            let ids = session.items.map(\.id)
+            XCTAssertTrue(coordinator.finalizeLiveBashExecution(
+                toolName: "bash", invocationID: second, argsJSON: args, resultJSON: success,
+                statusWord: "completed", isError: false, session: session, observedAt: Date()
+            ))
+            XCTAssertEqual(session.items.map(\.id), ids)
+            let replay = try XCTUnwrap(session.items.last?.toolResultJSON)
+            for id in [first, second] {
+                _ = coordinator.applyLiveBashRunningUpdate(
+                    .init(invocationID: id, processID: nil, appendedOutput: "-late"), session: session, observedAt: Date()
+                )
+            }
+            XCTAssertEqual(session.items.compactMap(\.toolInvocationID), [first, second])
+            XCTAssertTrue(try XCTUnwrap(session.items.first?.toolResultJSON).contains("failed-late"))
+            XCTAssertTrue(replay.contains("success"))
+            XCTAssertEqual(session.items.last?.toolResultJSON, replay)
+            XCTAssertTrue(session.bashLiveExecutionByKey.isEmpty)
+        }
+
+        func testPendingCommandsSharingProcessIDKeepTheirOwnOutput() {
+            let coordinator = makeCoordinator()
+            let session = AgentTabSession(tabID: UUID())
+            let first = UUID(), second = UUID()
+            coordinator.enqueueCommandExecutionRunningUpdate(
+                .init(invocationID: first, processID: "7", appendedOutput: "first"), session: session
+            )
+            coordinator.enqueueCommandExecutionRunningUpdate(
+                .init(invocationID: second, processID: "7", appendedOutput: "second"), session: session
+            )
+            coordinator.flushCommandExecutionRunningUpdates(session: session)
+            coordinator.enqueueCommandExecutionRunningUpdate(
+                .init(invocationID: nil, processID: "session:7", appendedOutput: "-suffix"), session: session
+            )
+            coordinator.flushCommandExecutionRunningUpdates(session: session)
+            XCTAssertEqual(session.items.compactMap(\.toolInvocationID), [first, second])
+            let executions = session.bashLiveExecutionByKey.values
+            XCTAssertEqual(executions.first { $0.invocationID == first }?.output, "first")
+            XCTAssertEqual(executions.first { $0.invocationID == second }?.output, "second-suffix")
+        }
+
+        func testQueuedPIDAliasPromotesInArrivalOrder() throws {
+            let coordinator = makeCoordinator()
+            let session = AgentTabSession(tabID: UUID())
+            let invocation = UUID()
+            coordinator.enqueueCommandExecutionRunningUpdate(
+                .init(invocationID: nil, processID: "7", appendedOutput: "A"), session: session
+            )
+            coordinator.enqueueCommandExecutionRunningUpdate(
+                .init(invocationID: invocation, processID: "session:7", appendedOutput: "+"), session: session
+            )
+            XCTAssertEqual(session.pendingCommandRunningByKey.count, 1)
+            coordinator.flushCommandExecutionRunningUpdates(session: session)
+            let execution = try XCTUnwrap(session.bashLiveExecutionByKey.values.first)
+            XCTAssertEqual(execution.invocationID, invocation)
+            XCTAssertEqual(execution.output, "A+")
+            XCTAssertEqual(session.items.count, 1)
+        }
+
+        func testNewBashStartDoesNotPromoteCompletedAnonymousRow() throws {
+            let coordinator = makeCoordinator()
+            let session = AgentTabSession(tabID: UUID())
+            let args = #"{"command":"make"}"#
+            XCTAssertTrue(coordinator.finalizeLiveBashExecution(
+                toolName: "bash", invocationID: nil, argsJSON: args,
+                resultJSON: #"{"status":"completed","exitCode":0,"aggregatedOutput":"previous"}"#,
+                statusWord: "completed", isError: false, session: session, observedAt: Date()
+            ))
+            let original = try XCTUnwrap(session.items.first)
+            let newID = UUID()
+            let anchor = try XCTUnwrap(coordinator.ensureLiveBashExecutionState(
+                toolName: "bash", invocationID: newID, argsJSON: args, processID: nil, session: session, observedAt: Date()
+            ))
+            XCTAssertNotEqual(anchor.transcriptItemID, original.id)
+            XCTAssertEqual(session.items.count, 2)
+            XCTAssertNil(session.items.first?.toolInvocationID)
+            XCTAssertEqual(session.items.first?.toolResultJSON, original.toolResultJSON)
+            XCTAssertEqual(session.items.last?.toolInvocationID, newID)
+        }
+
+        func testTeardownPreservesPendingOutputForEachAnonymousProcess() throws {
+            let coordinator = makeCoordinator()
+            let session = AgentTabSession(tabID: UUID())
+            for pid in ["7", "8"] {
+                coordinator.enqueueCommandExecutionRunningUpdate(
+                    .init(invocationID: nil, processID: pid, appendedOutput: "result-\(pid)"), session: session
+                )
+            }
+            coordinator.finalizeLingeringRunningCommandExecutionResults(in: session, turnStatus: .completed)
+            XCTAssertEqual(session.items.count, 2)
+            XCTAssertTrue(session.bashLiveExecutionByKey.isEmpty)
+            XCTAssertTrue(session.pendingCommandRunningByKey.isEmpty)
+            let results = try session.items.map { try XCTUnwrap($0.toolResultJSON) }
+            for pid in ["7", "8"] {
+                let result = try XCTUnwrap(results.first { BashToolResultParser.parseLivenessMetadata(raw: $0).processID == pid })
+                XCTAssertTrue(result.contains("result-\(pid)"))
+                XCTAssertFalse(BashToolResultParser.parseLivenessMetadata(raw: result).isRunning)
+            }
+        }
+
+        func testProcessOnlyUpdatesPromoteJustTheirMatchingInvocation() throws {
+            let coordinator = makeCoordinator()
+            let session = AgentTabSession(tabID: UUID())
+            let invocation = UUID()
+            let updates: [(UUID?, String, String)] = [(nil, "7", "A"), (nil, "8", "B"), (invocation, "session:7", "+")]
+            for (id, pid, output) in updates {
+                _ = coordinator.applyLiveBashRunningUpdate(
+                    .init(invocationID: id, processID: pid, appendedOutput: output), session: session, observedAt: Date()
+                )
+            }
+            let executions = session.bashLiveExecutionByKey.values
+            XCTAssertEqual(executions.count, 2)
+            let promoted = try XCTUnwrap(executions.first { $0.invocationID == invocation })
+            XCTAssertEqual(promoted.output, "A+")
+            XCTAssertEqual(promoted.transcriptItemID, session.items.first?.id)
+            XCTAssertEqual(session.items.first?.toolInvocationID, invocation)
+            XCTAssertEqual(session.items.count, 2)
+            XCTAssertEqual(executions.first { $0.processID == "8" }?.output, "B")
+        }
+
+        func testSplitWordFlushAndSameSizeRowReplacements() {
+            let coordinator = makeCoordinator()
+            let session = AgentTabSession(tabID: UUID())
+            session.appendItem(.assistant(" done.", isStreaming: true))
+            coordinator.test_enqueueAssistantDelta("T", session: session)
+            coordinator.test_enqueueAssistantDelta("he end.", session: session)
+            XCTAssertEqual(session.pendingAssistantDelta, "The end.")
+            coordinator.test_flushPendingAssistantDelta(session)
+            XCTAssertEqual(session.items.first?.text, " done.\nThe end.")
+
+            // Same ID, byte length and suffix. Direct assignment does not advance the revision.
+            session.items[0].text = "`done.\nThe end."
+            coordinator.test_enqueueAssistantDelta("Next", session: session)
+            XCTAssertEqual(session.pendingAssistantDelta, "Next")
+            session.mutateItem(at: 0) { $0.text = " done.\nThe end." }
+            coordinator.test_flushPendingAssistantDelta(session)
+            XCTAssertEqual(session.items.first?.text, " done.\nThe end.\nNext")
+        }
+
+        func testPendingReplacementClearAndScopeSwitch() {
+            let coordinator = makeCoordinator()
+            let session = AgentTabSession(tabID: UUID())
+            let first = CodexItemScope(turnID: "turn", itemID: "first")
+            let second = CodexItemScope(turnID: "turn", itemID: "second")
+            coordinator.test_enqueueAssistantDelta("`done.", scope: first, session: session)
+            session.pendingAssistantDelta = " done."
+            coordinator.test_enqueueAssistantDelta("Next", scope: first, session: session)
+            XCTAssertEqual(session.pendingAssistantDelta, " done.\nNext")
+            coordinator.clearPendingAssistantDelta(session)
+            coordinator.test_enqueueAssistantDelta("``", scope: first, session: session)
+            coordinator.test_enqueueAssistantDelta("`done.", scope: first, session: session)
+            coordinator.test_enqueueAssistantDelta("Next", scope: first, session: session)
+            coordinator.test_enqueueAssistantDelta("done.", scope: second, session: session)
+            coordinator.test_enqueueAssistantDelta("Next", scope: second, session: session)
+            coordinator.test_flushPendingAssistantDelta(session)
+            coordinator.test_enqueueAssistantDelta(" end.", scope: first, session: session)
+            coordinator.test_enqueueAssistantDelta("After", scope: first, session: session)
+            coordinator.test_flushPendingAssistantDelta(session)
+            XCTAssertEqual(session.items.map(\.text), ["```done.Next end.After", "done.\nNext"])
+        }
+
+        func testScopedFlushKeepsRowIdentityWhenAnObserverTrimsThePrefix() {
+            let coordinator = makeCoordinator()
+            let session = AgentTabSession(tabID: UUID())
+            let scope = CodexItemScope(turnID: "turn", itemID: "answer")
+            session.appendItem(.assistant("old"))
+            coordinator.test_enqueueAssistantDelta("Answer.", scope: scope, session: session)
+            coordinator.test_flushPendingAssistantDelta(session)
+            let rowID = session.items.last?.id
+            XCTAssertEqual(session.items.count, 2)
+            session.onSourceItemsChanged = { session, _ in
+                session.onSourceItemsChanged = nil
+                session.items.removeFirst()
+            }
+            coordinator.test_enqueueAssistantDelta("Next sentence", scope: scope, session: session)
+            coordinator.test_flushPendingAssistantDelta(session)
+            XCTAssertEqual(session.items.map(\.text), ["Answer.\nNext sentence"])
+            XCTAssertEqual(session.codexAssistantRowIDByScope[scope], rowID)
+        }
+
+        func testScopedFlushRespectsReplacementAndRemovalDuringNotification() {
+            let coordinator = makeCoordinator()
+            let session = AgentTabSession(tabID: UUID())
+            let scope = CodexItemScope(turnID: "turn", itemID: "answer")
+            let replacement = AgentChatItem.assistant("new", isStreaming: true)
+            session.onSourceItemsChanged = { session, _ in
+                session.onSourceItemsChanged = nil
+                session.items = [replacement]
+                session.codexAssistantRowIDByScope[scope] = replacement.id
+            }
+            coordinator.test_enqueueAssistantDelta("old", scope: scope, session: session)
+            coordinator.test_flushPendingAssistantDelta(session)
+            XCTAssertEqual(session.codexAssistantRowIDByScope[scope], replacement.id)
+
+            session.onSourceItemsChanged = { session, _ in
+                session.onSourceItemsChanged = nil
+                session.items = []
+            }
+            coordinator.test_enqueueAssistantDelta(" text", scope: scope, session: session)
+            coordinator.test_flushPendingAssistantDelta(session)
+            XCTAssertTrue(session.items.isEmpty)
+            XCTAssertNil(session.codexAssistantRowIDByScope[scope])
+        }
+
+        func testLinearCodeScanAcrossEnqueueAndFlush() {
+            let coordinator = makeCoordinator()
+            let ordinary = String(repeating: "word ", count: 12) + "word"
+            let sentence = "Word " + String(repeating: "word ", count: 11) + "end."
+            for (delta, separator) in [(ordinary, ""), (sentence, "\n")] {
+                for count in [1000, 2000] {
+                    let expected = Array(repeating: delta, count: count).joined(separator: separator)
+                    for flushEach in [false, true] {
+                        let session = AgentTabSession(tabID: UUID())
+                        let scanned = OSAllocatedUnfairLock(initialState: 0)
+                        CodexAssistantNormalizationState.recordScan.withValue({ bytes in
+                            scanned.withLock { $0 += bytes }
+                        }) {
+                            for _ in 0 ..< count {
+                                coordinator.test_enqueueAssistantDelta(delta, session: session)
+                                if flushEach { coordinator.test_flushPendingAssistantDelta(session) }
+                            }
+                            if !flushEach { coordinator.test_flushPendingAssistantDelta(session) }
+                        }
+                        XCTAssertEqual(session.items.count, 1)
+                        XCTAssertTrue(session.items.first?.text.utf8.elementsEqual(expected.utf8) == true)
+                        let work = scanned.withLock { $0 }
+                        XCTAssertGreaterThanOrEqual(work, expected.utf8.count)
+                        XCTAssertLessThanOrEqual(work, 2 * expected.utf8.count)
+                    }
+                }
+            }
+        }
+    }
+#endif
 
 @MainActor
 final class CodexIntegratedRunExecutionAdapterTests: XCTestCase {
@@ -161,6 +447,15 @@ final class CodexIntegratedRunExecutionAdapterTests: XCTestCase {
 
 @MainActor
 final class CodexComputerUseWorkflowTests: XCTestCase {
+    @MainActor
+    private final class ComputerUseSetting {
+        var isArmed: Bool
+
+        init(isArmed: Bool) {
+            self.isArmed = isArmed
+        }
+    }
+
     override func tearDown() {
         CodexComputerUseWorkflow.setEnabledForTesting(nil)
         super.tearDown()
@@ -292,7 +587,9 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
         let requestID = UUID()
         session.codexComputerUseArmingRequestID = requestID
         do {
-            try await coordinator.armCodexComputerUse(session: session, requestID: requestID)
+            try await coordinator.armCodexComputerUse(session: session, requestID: requestID) {
+                viewModel.currentTabID == session.tabID && viewModel.sessions[session.tabID] === session
+            }
             XCTFail("Unverified Codex must be refused before arming")
         } catch {
             XCTAssertEqual(error.localizedDescription, message)
@@ -343,17 +640,17 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
             let policy = try await controller.test_computerUseApprovalPolicy()
             XCTAssertEqual(policy.0, expected)
             XCTAssertEqual(policy.1, expected == .onRequest ? .user : .autoReview)
-            XCTAssertEqual(options.sandboxModeProvider(), .readOnly)
+            XCTAssertEqual(options.host.sandboxMode(), .readOnly)
             await controller.shutdown()
         }
     }
 
     func testElicitationUnderStricterPolicyIsEmittedNotAutoaccepted() async throws {
         for server in ["computer-use", "NotRepoPromptCE"] {
-            var armed = true
-            let controller = makeController(options: .agentModeDefault(approvalPolicyProvider: { .onRequest }, sandboxModeProvider: { .dangerFullAccess }, computerUseEnabledProvider: { armed }, computerUseClientPathProvider: { "/fake/SkyComputerUseClient" }, mcpServerEntriesProvider: { [] }))
+            let setting = ComputerUseSetting(isArmed: true)
+            let controller = makeController(options: .agentModeDefault(approvalPolicyProvider: { .onRequest }, sandboxModeProvider: { .dangerFullAccess }, computerUseEnabledProvider: { setting.isArmed }, computerUseClientPathProvider: { "/fake/SkyComputerUseClient" }, mcpServerEntriesProvider: { [] }))
             _ = try await controller.test_computerUseApprovalPolicy()
-            armed = false
+            setting.isArmed = false
             var events = controller.events.makeAsyncIterator()
             await controller.test_handleServerRequest(receipt: .fixture(.int(42)), method: "mcpServer/elicitation/request", params: ["serverName": .string(server), "threadId": .string("thread"), "turnId": .string("turn"), "message": .string("Allow computer interaction?"), "requestedSchema": .object(["type": .string("object"), "properties": .object([:])])])
             guard case let .mcpElicitationRequest(request) = await events.next() else {
@@ -419,11 +716,11 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
             )
             await client.updateProcessLaunchPolicy(featurePolicy: .defaultDisabled, modelReasoningSummary: nil)
             try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) { try await client.startIfNeeded() }
-            var armed = enabled
-            let controller = CodexNativeSessionController(client: client, runID: UUID(), tabID: UUID(), windowID: 1, workspacePaths: .uniform(nil), options: .agentModeDefault(approvalPolicyProvider: { fullAccess ? .never : .onRequest }, sandboxModeProvider: { .dangerFullAccess }, computerUseEnabledProvider: { armed }, computerUseClientPathProvider: { "/fake/SkyComputerUseClient" }, mcpServerEntriesProvider: { [] }))
+            let setting = ComputerUseSetting(isArmed: enabled)
+            let controller = CodexNativeSessionController(client: client, runID: UUID(), tabID: UUID(), windowID: 1, workspacePaths: .uniform(nil), options: .agentModeDefault(approvalPolicyProvider: { fullAccess ? .never : .onRequest }, sandboxModeProvider: { .dangerFullAccess }, computerUseEnabledProvider: { setting.isArmed }, computerUseClientPathProvider: { "/fake/SkyComputerUseClient" }, mcpServerEntriesProvider: { [] }))
             _ = try await controller.test_computerUseApprovalPolicy()
             try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) { try await client.startIfNeeded() }
-            armed = false
+            setting.isArmed = false
             if revoked { controller.revokeComputerUseAutoApproval() }
             var params: [String: CodexJSONValue] = ["toolName": .string(tool), "threadId": .string("thread"), "turnId": .string("turn"), "message": .string("Approve app tool call?"), "requestedSchema": .object(["type": .string("object"), "properties": .object([:])])]
             if let server { params["serverName"] = .string(server) }
@@ -605,10 +902,10 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
     }
 
     func testPermissionRequestIsSurfacedAndCannotBeRememberedOrSurviveTeardown() async throws {
-        var armed = true
-        let controller = makeController(options: .agentModeDefault(approvalPolicyProvider: { .never }, sandboxModeProvider: { .dangerFullAccess }, computerUseEnabledProvider: { armed }, computerUseClientPathProvider: { "/fake/SkyComputerUseClient" }, mcpServerEntriesProvider: { [] }))
+        let setting = ComputerUseSetting(isArmed: true)
+        let controller = makeController(options: .agentModeDefault(approvalPolicyProvider: { .never }, sandboxModeProvider: { .dangerFullAccess }, computerUseEnabledProvider: { setting.isArmed }, computerUseClientPathProvider: { "/fake/SkyComputerUseClient" }, mcpServerEntriesProvider: { [] }))
         _ = try await controller.test_computerUseApprovalPolicy()
-        armed = false
+        setting.isArmed = false
         var events = controller.events.makeAsyncIterator()
         await controller.test_handleServerRequest(receipt: .fixture(.int(42)), method: "item/permissions/requestApproval", params: ["threadId": .string("thread"), "turnId": .string("turn"), "itemId": .string("permission-item"), "cwd": .string("/tmp"), "reason": .string("Allow computer interaction?"), "permissions": .object(["network": .object(["enabled": .bool(true)])])])
         guard case let .permissionsRequest(request) = await events.next() else {
@@ -823,17 +1120,20 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
     }
 
     func testReadinessCannotEnableCompanionAfterPermissivePolicyDecision() async throws {
-        var pathReads = 0
+        let pathReads = OSAllocatedUnfairLock(initialState: 0)
         let options = CodexNativeSessionController.Options.agentModeDefault(approvalPolicyProvider: { .never }, sandboxModeProvider: { .dangerFullAccess }, approvalReviewerProvider: { .autoReview }, computerUseEnabledProvider: { true }, computerUseClientPathProvider: {
-            pathReads += 1
-            return pathReads == 1 ? nil : "/fake/SkyComputerUseClient"
+            let count = pathReads.withLock { value in
+                value += 1
+                return value
+            }
+            return count == 1 ? nil : "/fake/SkyComputerUseClient"
         }, mcpServerEntriesProvider: { [] })
         let controller = makeController(options: options, requestExecutor: { _, _, _ in ["config": [:]] })
         do {
             _ = try await controller.test_computerUseStartupConfig()
             XCTFail("Missing readiness must abort, never downgrade scope")
         } catch {
-            XCTAssertEqual(pathReads, 1)
+            XCTAssertEqual(pathReads.withLock { $0 }, 1)
         }
         let policy = try await controller.test_computerUseApprovalPolicy()
         XCTAssertEqual(policy.0, .onRequest)
@@ -842,10 +1142,13 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
         XCTAssertEqual((config["mcp_servers.computer-use"] as? [String: Any])?["command"] as? String, "/fake/SkyComputerUseClient")
         await controller.shutdown()
 
-        var acceptedReads = 0
+        let acceptedReads = OSAllocatedUnfairLock(initialState: 0)
         let frozen = makeController(options: .agentModeDefault(computerUseEnabledProvider: { true }, computerUseClientPathProvider: {
-            acceptedReads += 1
-            return acceptedReads == 1 ? "/accepted/SkyComputerUseClient" : nil
+            let count = acceptedReads.withLock { value in
+                value += 1
+                return value
+            }
+            return count == 1 ? "/accepted/SkyComputerUseClient" : nil
         }, mcpServerEntriesProvider: { [] }), requestExecutor: { _, _, _ in ["config": [:]] })
         let frozenConfig = try await frozen.test_computerUseStartupConfig()
         XCTAssertEqual((frozenConfig["mcp_servers.computer-use"] as? [String: Any])?["command"] as? String, "/accepted/SkyComputerUseClient")
@@ -932,9 +1235,13 @@ final class CodexContextWindowConfigurationTests: XCTestCase {
     func testPresetOverridesArePairedAndDefaultIsEmpty() {
         XCTAssertTrue(CodexContextWindowPreferences.overrides(.codexDefault).isEmpty)
         XCTAssertTrue(CodexContextWindowPreferences.cliArguments(.codexDefault).isEmpty)
+        XCTAssertEqual(CodexContextWindowPreferences.cliArguments(.tokens300K), ["-c", "model_auto_compact_token_limit=270000", "-c", "model_context_window=300000"])
+        XCTAssertEqual(CodexContextWindowPreferences.cliArguments(.tokens400K), ["-c", "model_auto_compact_token_limit=360000", "-c", "model_context_window=400000"])
         XCTAssertEqual(CodexContextWindowPreferences.cliArguments(.tokens1M), ["-c", "model_auto_compact_token_limit=900000", "-c", "model_context_window=1000000"])
         for (selection, window, compact) in [
-            (CodexContextWindowPreferences.Selection.tokens500K, 500_000, 450_000),
+            (CodexContextWindowPreferences.Selection.tokens300K, 300_000, 270_000),
+            (.tokens400K, 400_000, 360_000),
+            (.tokens500K, 500_000, 450_000),
             (.tokens800K, 800_000, 720_000),
             (.tokens1M, 1_000_000, 900_000)
         ] {
@@ -952,8 +1259,9 @@ final class CodexContextWindowConfigurationTests: XCTestCase {
 
     func testSelectionOrderAndLabels() {
         let selections = CodexContextWindowPreferences.Selection.allCases
-        XCTAssertEqual(selections.map(\.rawValue), ["default", "500000", "600000", "700000", "800000", "900000", "1000000"])
-        XCTAssertEqual(selections.map(\.label), ["Codex default", "500K tokens", "600K tokens", "700K tokens", "800K tokens", "900K tokens", "1M tokens"])
+        XCTAssertEqual(selections.map(\.rawValue), ["default", "300000", "400000", "500000", "600000", "700000", "800000", "900000", "1000000"])
+        XCTAssertEqual(selections.map(\.label), ["Codex default", "300K tokens", "400K tokens", "500K tokens", "600K tokens", "700K tokens", "800K tokens", "900K tokens", "1M tokens"])
+        XCTAssertEqual(selections.map(\.compactLabel), ["Codex default", "300K", "400K", "500K", "600K", "700K", "800K", "900K", "1M"])
     }
 
     func testLegacySelectionIsReadWithoutRewriting() throws {
@@ -964,18 +1272,26 @@ final class CodexContextWindowConfigurationTests: XCTestCase {
         defaults.set("750000", forKey: key)
         XCTAssertEqual(CodexContextWindowPreferences.selection(defaults: defaults), .tokens800K)
         XCTAssertEqual(defaults.string(forKey: key), "750000")
+        defaults.set("2000000", forKey: key)
+        XCTAssertEqual(CodexContextWindowPreferences.selection(defaults: defaults), .codexDefault)
+        XCTAssertEqual(defaults.string(forKey: key), "2000000")
         defaults.set("unknown", forKey: key)
         XCTAssertEqual(CodexContextWindowPreferences.selection(defaults: defaults), .codexDefault)
         XCTAssertEqual(defaults.string(forKey: key), "unknown")
     }
 
     @MainActor
-    func testBindingKeepsSelectionAcrossControllerReplacementButColdSessionUsesCurrent() {
+    func testBindingFollowsGlobalUnlessExplicitlyOverridden() {
         let session = AgentTabSession(tabID: UUID())
         XCTAssertEqual(session.codexContextWindowForBinding(current: .tokens500K), .tokens500K)
-        XCTAssertEqual(session.codexContextWindowForBinding(current: .tokens1M), .tokens500K)
-        let coldSession = AgentTabSession(tabID: UUID())
-        XCTAssertEqual(coldSession.codexContextWindowForBinding(current: .tokens1M), .tokens1M)
+        XCTAssertEqual(session.codexContextWindowForBinding(current: .tokens1M), .tokens1M)
+        XCTAssertNil(session.codexContextWindowSelection)
+        session.codexContextWindowSelection = .tokens600K
+        XCTAssertEqual(session.codexContextWindowForBinding(current: .tokens1M), .tokens600K)
+        session.codexContextWindowSelection = .codexDefault
+        XCTAssertEqual(session.codexContextWindowForBinding(current: .tokens1M), .codexDefault)
+        session.codexContextWindowSelection = nil
+        XCTAssertEqual(session.codexContextWindowForBinding(current: .tokens800K), .tokens800K)
     }
 
     func testSelectionPersistence() throws {
@@ -987,5 +1303,61 @@ final class CodexContextWindowConfigurationTests: XCTestCase {
         XCTAssertEqual(CodexContextWindowPreferences.selection(defaults: defaults), .tokens1M)
         CodexContextWindowPreferences.setSelection(.codexDefault, defaults: defaults)
         XCTAssertEqual(CodexContextWindowPreferences.selection(defaults: defaults), .codexDefault)
+    }
+
+    func testCompactTokenFormatterIsLocaleInvariantUppercase() {
+        XCTAssertEqual(CodexWindowMenuPresentation.formatCompactTokens(0), "0")
+        XCTAssertEqual(CodexWindowMenuPresentation.formatCompactTokens(-42), "0")
+        XCTAssertEqual(CodexWindowMenuPresentation.formatCompactTokens(512), "512")
+        XCTAssertEqual(CodexWindowMenuPresentation.formatCompactTokens(258_400), "258K")
+        XCTAssertEqual(CodexWindowMenuPresentation.formatCompactTokens(285_000), "285K")
+        XCTAssertEqual(CodexWindowMenuPresentation.formatCompactTokens(380_000), "380K")
+        XCTAssertEqual(CodexWindowMenuPresentation.formatCompactTokens(828_400), "828K")
+        XCTAssertEqual(CodexWindowMenuPresentation.formatCompactTokens(999_500), "1M")
+        XCTAssertEqual(CodexWindowMenuPresentation.formatCompactTokens(1_000_000), "1M")
+        XCTAssertEqual(CodexWindowMenuPresentation.formatCompactTokens(1_500_000), "1.5M")
+    }
+
+    func testPillPresentationTitleReportedGuardAndScopes() {
+        // Following global Codex default: nil / <= 0 guarded, positive reported formatted uppercase.
+        for unreported in [nil, 0, -1] {
+            let presentation = CodexWindowMenuPresentation(selection: nil, global: .codexDefault, reported: unreported, isBusy: false)
+            XCTAssertEqual(presentation.title, "Default")
+            XCTAssertEqual(presentation.statusText, "No window reported yet")
+            XCTAssertEqual(presentation.globalDefaultMenuTitle, "Global Default (Codex default)")
+            XCTAssertEqual(presentation.hintText, "Changes apply on next turn.")
+            XCTAssertFalse(presentation.isPinned)
+        }
+
+        let globalDefaultReported = CodexWindowMenuPresentation(selection: nil, global: .codexDefault, reported: 258_400, isBusy: false)
+        XCTAssertEqual(globalDefaultReported.title, "Default (258K)")
+        XCTAssertEqual(globalDefaultReported.statusText, "Reported: \(258_400.formatted()) tokens")
+        XCTAssertFalse(globalDefaultReported.isPinned)
+
+        // Following global numeric preset.
+        let globalNumeric = CodexWindowMenuPresentation(selection: nil, global: .tokens400K, reported: 258_400, isBusy: false)
+        XCTAssertEqual(globalNumeric.title, "Default (400K)")
+        XCTAssertEqual(globalNumeric.globalDefaultMenuTitle, "Global Default (400K)")
+        XCTAssertFalse(globalNumeric.isPinned)
+
+        // Chat-pinned to Codex default (distinct from following global).
+        let pinnedDefaultNoReport = CodexWindowMenuPresentation(selection: .codexDefault, global: .tokens400K, reported: 0, isBusy: false)
+        XCTAssertEqual(pinnedDefaultNoReport.title, "Codex default")
+        XCTAssertEqual(pinnedDefaultNoReport.statusText, "No window reported yet")
+        XCTAssertTrue(pinnedDefaultNoReport.isPinned)
+
+        let pinnedDefaultReported = CodexWindowMenuPresentation(selection: .codexDefault, global: .tokens400K, reported: 258_400, isBusy: false)
+        XCTAssertEqual(pinnedDefaultReported.title, "Codex default (258K)")
+        XCTAssertTrue(pinnedDefaultReported.isPinned)
+
+        // Chat-pinned to numeric preset (and busy hint).
+        let pinnedNumeric = CodexWindowMenuPresentation(selection: .tokens300K, global: .codexDefault, reported: 285_000, isBusy: true)
+        XCTAssertEqual(pinnedNumeric.title, "300K")
+        XCTAssertEqual(pinnedNumeric.hintText, "Wait for the current turn to finish.")
+        XCTAssertTrue(pinnedNumeric.isPinned)
+    }
+
+    func testCLIProvidersSettingsSearchIncludesContextWindow() {
+        XCTAssertTrue(SettingsTab.cliProviders.searchTags.contains("context window"))
     }
 }

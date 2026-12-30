@@ -1,4 +1,7 @@
+import Combine
 import Foundation
+import Observation
+import RepoPromptAgentRuntime
 import RepoPromptInstrumentation
 import SwiftUI
 
@@ -11,7 +14,6 @@ struct AgentTranscriptUISnapshot: Equatable {
     var renderEntries: AgentTranscriptRenderEntries?
     var isHydrated: Bool
     var presentationRevision: Int
-    var displayMaskRevision: UInt64 = 0
     var followBindingState: AgentModeViewModel.ActiveTranscriptFollowBindingState
     var activeSessionLoadInProgressTabID: UUID?
     var activeBashLiveExecutionByItemID: [UUID: AgentModeViewModel.BashLiveExecutionState]
@@ -20,6 +22,11 @@ struct AgentTranscriptUISnapshot: Equatable {
     var archivedBlocks: [AgentTranscriptRenderBlock]
     var panePresentation: AgentTranscriptPanePresentation
     var paneTarget: AgentTranscriptPaneTarget
+
+    /// A restored transcript may have only folded, archived history and no visible rows.
+    var showsNavigationRail: Bool {
+        panePresentation == .transcript
+    }
 
     static let empty = AgentTranscriptUISnapshot(
         currentTabID: nil,
@@ -32,7 +39,7 @@ struct AgentTranscriptUISnapshot: Equatable {
         runtimeFooterByItemID: [:],
         fallbackFollowArmingState: .armed,
         archivedBlocks: [],
-        panePresentation: .restoring,
+        panePresentation: .resolving,
         paneTarget: .unresolved
     )
 
@@ -44,10 +51,24 @@ struct AgentTranscriptUISnapshot: Equatable {
     /// compared directly because they can change independently of the
     /// transcript presentation (follow state, live bash, runtime footers,
     /// archived blocks, etc.).
+    private static func renderBlocksEqual(
+        _ lhs: [AgentTranscriptRenderBlock],
+        _ rhs: [AgentTranscriptRenderBlock]
+    ) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        if lhs.isEmpty { return true }
+        let sameStorage = lhs.withUnsafeBufferPointer { lhsBuffer in
+            rhs.withUnsafeBufferPointer { rhsBuffer in
+                lhsBuffer.baseAddress == rhsBuffer.baseAddress
+            }
+        }
+        if sameStorage { return true }
+        return lhs == rhs
+    }
+
     static func == (lhs: AgentTranscriptUISnapshot, rhs: AgentTranscriptUISnapshot) -> Bool {
         lhs.currentTabID == rhs.currentTabID
             && lhs.presentationRevision == rhs.presentationRevision
-            && lhs.displayMaskRevision == rhs.displayMaskRevision
             && lhs.presentation.tabID == rhs.presentation.tabID
             && lhs.isHydrated == rhs.isHydrated
             && lhs.followBindingState == rhs.followBindingState
@@ -55,7 +76,7 @@ struct AgentTranscriptUISnapshot: Equatable {
             && lhs.fallbackFollowArmingState == rhs.fallbackFollowArmingState
             && lhs.activeBashLiveExecutionByItemID == rhs.activeBashLiveExecutionByItemID
             && lhs.runtimeFooterByItemID == rhs.runtimeFooterByItemID
-            && lhs.archivedBlocks == rhs.archivedBlocks
+            && renderBlocksEqual(lhs.archivedBlocks, rhs.archivedBlocks)
             && lhs.panePresentation == rhs.panePresentation
             && lhs.paneTarget == rhs.paneTarget
     }
@@ -66,16 +87,32 @@ struct AgentTranscriptDisclosureScope {
     let workspaceID: UUID?
     let tabID: UUID?
     let itemID: UUID
+    var isTool = false
 
     @MainActor
     func binding(for control: String, fallback: Binding<Bool>, recordsChoice: Bool = true) -> Binding<Bool> {
-        let key = AgentTranscriptUIStore.DisclosureKey(workspaceID: workspaceID, tabID: tabID, itemID: itemID, control: control)
+        let key = AgentTranscriptDisclosureStore.Key(workspaceID: workspaceID, tabID: tabID, itemID: itemID, control: control, isTool: isTool)
         return Binding(
-            get: { store.disclosureChoice(for: key) ?? fallback.wrappedValue },
+            get: {
+                if let choice = store.disclosures.disclosureChoice(for: key) {
+                    return choice
+                }
+                if isTool, let bulk = store.disclosures.activeBulkToolFoldTarget(for: tabID, workspaceID: workspaceID) {
+                    return bulk
+                }
+                // Manual assistant choices live in the scope. Clearing one with Expand all
+                // must also clear its effect in a row that remains mounted.
+                if tabID != nil, control == AgentTranscriptDisclosureStore.assistantMessage,
+                   store.disclosures.activeBulkToolFoldTarget(for: tabID, workspaceID: workspaceID) != nil
+                {
+                    return true
+                }
+                return fallback.wrappedValue
+            },
             set: {
                 if recordsChoice {
-                    store.setDisclosureChoice($0, for: key)
-                } else if store.disclosureChoice(for: key) != nil {
+                    store.disclosures.setDisclosureChoice($0, for: key)
+                } else if store.disclosures.disclosureChoice(for: key) != nil {
                     return
                 }
                 fallback.wrappedValue = $0
@@ -85,19 +122,21 @@ struct AgentTranscriptDisclosureScope {
 
     @MainActor
     func hasChoice(for control: String) -> Bool {
-        store.disclosureChoice(for: .init(workspaceID: workspaceID, tabID: tabID, itemID: itemID, control: control)) != nil
+        store.disclosures.disclosureChoice(for: .init(workspaceID: workspaceID, tabID: tabID, itemID: itemID, control: control, isTool: isTool)) != nil
     }
 }
 
 extension EnvironmentValues {
     @Entry var agentTranscriptDisclosureScope: AgentTranscriptDisclosureScope? = nil
+    @Entry var agentTranscriptBulkToolDisclosureRevision: UInt64 = 0
 }
 
-/// The mounted row invalidates locally; only explicit interaction creates a retained choice.
+/// Only explicit interaction creates a retained choice.
 @MainActor
 @propertyWrapper
 struct AgentTranscriptDisclosure: DynamicProperty {
     @Environment(\.agentTranscriptDisclosureScope) private var scope
+    @Environment(\.agentTranscriptBulkToolDisclosureRevision) private var bulkToolDisclosureRevision
     @State private var initialValue: Bool
     @State private var localChange: Bool?
     private let control: String
@@ -108,7 +147,9 @@ struct AgentTranscriptDisclosure: DynamicProperty {
     }
 
     var wrappedValue: Bool {
-        get { projectedValue.wrappedValue }
+        get {
+            projectedValue.wrappedValue
+        }
         nonmutating set {
             binding(recordsChoice: false).wrappedValue = newValue
         }
@@ -123,38 +164,57 @@ struct AgentTranscriptDisclosure: DynamicProperty {
     }
 
     private func binding(recordsChoice: Bool) -> Binding<Bool> {
+        // Read revision via both environment and direct `@Observable` store access so
+        // `$isExpanded` (ToolCards) and `isExpanded` (`CollapsibleAssistantTranscriptContent`)
+        // always invalidate on bulk expand/fold even beneath `.equatable()` row wrappers.
+        _ = bulkToolDisclosureRevision
+        _ = scope?.store.disclosures.revision
         let fallback = Binding(get: { localChange ?? initialValue }, set: { localChange = $0 })
         return scope?.binding(for: control, fallback: fallback, recordsChoice: recordsChoice) ?? fallback
     }
 }
 
 @MainActor
-final class AgentTranscriptUIStore: ObservableObject {
-    var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
-    @Published private(set) var snapshot: AgentTranscriptUISnapshot = .empty
-
-    struct DisclosureKey: Hashable {
-        let workspaceID: UUID?
-        let tabID: UUID?
-        let itemID: UUID
-        let control: String
+@Observable
+final class AgentTranscriptUIStore {
+    @ObservationIgnored var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
+    @ObservationIgnored private let paneTargetSubject = CurrentValueSubject<AgentTranscriptPaneTarget, Never>(
+        AgentTranscriptUISnapshot.empty.paneTarget
+    )
+    #if DEBUG
+        @ObservationIgnored private let snapshotUpdatesForTesting = PassthroughSubject<AgentTranscriptUISnapshot, Never>()
+    #endif
+    private(set) var snapshot: AgentTranscriptUISnapshot = .empty {
+        didSet {
+            if snapshot.paneTarget != oldValue.paneTarget {
+                paneTargetSubject.send(snapshot.paneTarget)
+            }
+            #if DEBUG
+                snapshotUpdatesForTesting.send(snapshot)
+            #endif
+        }
     }
 
-    /// Only user-operated disclosures are recorded; reading a row does not populate this map.
-    private var disclosureChoices: [UUID: [DisclosureKey: Bool]] = [:]
-
-    func disclosureChoice(for key: DisclosureKey) -> Bool? {
-        guard let tabID = key.tabID else { return nil }
-        return disclosureChoices[tabID]?[key]
+    var paneTargetChanges: AnyPublisher<AgentTranscriptPaneTarget, Never> {
+        paneTargetSubject.eraseToAnyPublisher()
     }
 
-    func setDisclosureChoice(_ value: Bool, for key: DisclosureKey) {
-        guard let tabID = key.tabID else { return }
-        disclosureChoices[tabID, default: [:]][key] = value
-    }
+    #if DEBUG
+        func observeSnapshotsForTesting(
+            emitCurrent: Bool = true,
+            _ observer: @escaping (AgentTranscriptUISnapshot) -> Void
+        ) -> AnyCancellable {
+            if emitCurrent {
+                return snapshotUpdatesForTesting.prepend(snapshot).sink(receiveValue: observer)
+            }
+            return snapshotUpdatesForTesting.sink(receiveValue: observer)
+        }
+    #endif
 
-    func clearDisclosureChoices(for tabID: UUID) {
-        disclosureChoices.removeValue(forKey: tabID)
+    let disclosures: AgentTranscriptDisclosureStore
+
+    init(disclosures: AgentTranscriptDisclosureStore? = nil) {
+        self.disclosures = disclosures ?? AgentTranscriptDisclosureStore()
     }
 
     func update(_ snapshot: AgentTranscriptUISnapshot) {
@@ -165,8 +225,23 @@ final class AgentTranscriptUIStore: ObservableObject {
             return
         }
         var snapshot = snapshot
+        let recentAssistantIDs = snapshot.presentation.metadata.recentAssistantItemIDs
+        let sameTabScope = self.snapshot.currentTabID == snapshot.currentTabID
+            && self.snapshot.presentation.tabID == snapshot.presentation.tabID
+            && self.snapshot.paneTarget == snapshot.paneTarget
         if snapshot.renderEntries == nil {
-            snapshot.renderEntries = .init(blocks: snapshot.presentation.visibleBlocks)
+            if sameTabScope,
+               let existing = self.snapshot.renderEntries,
+               existing.matches(blocks: snapshot.presentation.visibleBlocks, recentAssistantItemIDs: recentAssistantIDs)
+            {
+                snapshot.renderEntries = existing
+            } else {
+                snapshot.renderEntries = .init(
+                    blocks: snapshot.presentation.visibleBlocks,
+                    recentAssistantItemIDs: recentAssistantIDs,
+                    reusing: sameTabScope ? self.snapshot.renderEntries : nil
+                )
+            }
         }
         #if DEBUG
             perfRecorder.recordStoreUpdate(

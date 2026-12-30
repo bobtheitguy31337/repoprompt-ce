@@ -238,6 +238,15 @@ SWIFT_BUILD_ARGS=(-c "$CONF")
 if sentry_linking_enabled; then
     SWIFT_BUILD_ARGS+=(-debug-info-format dwarf)
 fi
+if (( ! IS_RELEASE )) && [[ -f "$CONTROL_PLANE_SCRIPTS_DIR/build_speed_flags.py" ]]; then
+    FAST_DEBUG_FLAG_ARGS=(debug-args --config "$CONF")
+    if sentry_linking_enabled; then
+        FAST_DEBUG_FLAG_ARGS+=(--sentry)
+    fi
+    while IFS= read -r flag_token; do
+        [[ -n "$flag_token" ]] && SWIFT_BUILD_ARGS+=("$flag_token")
+    done < <(python3 "$CONTROL_PLANE_SCRIPTS_DIR/build_speed_flags.py" "${FAST_DEBUG_FLAG_ARGS[@]}")
+fi
 PUBLIC_UNIVERSAL_RELEASE=0
 ARCHITECTURE_POLICY="matching"
 if (( IS_RELEASE )) && (( ! USE_LOCAL_SELF_SIGNED_RELEASE )); then
@@ -308,6 +317,12 @@ generate_sentry_debug_symbols(){
         [[ -f "$BUILD_DIR/$exe" ]] || fail "Missing built executable for dSYM generation: $BUILD_DIR/$exe"
         run xcrun dsymutil "$BUILD_DIR/$exe" -o "$SENTRY_SYMBOLS_DIR/$exe.dSYM"
     done
+    if (( PUBLIC_UNIVERSAL_RELEASE )); then
+        local sparkle_dsym="$ROOT_DIR/Vendor/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/dSYMs/Sparkle.framework.dSYM"
+        [[ -f "$sparkle_dsym/Contents/Resources/DWARF/Sparkle" ]] ||
+            fail "Missing vendored Sparkle framework dSYM payload: $sparkle_dsym"
+        run ditto "$sparkle_dsym" "$SENTRY_SYMBOLS_DIR/Sparkle.framework.dSYM"
+    fi
     printf 'Sentry debug symbols: %s\n' "$SENTRY_SYMBOLS_DIR"
 }
 generate_sentry_debug_symbols

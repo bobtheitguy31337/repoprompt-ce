@@ -87,7 +87,8 @@ extension AppDomainRuntimeComposition {
             let result = try await domainRuntime.toolRegistry.registerWithResult(
                 registrationID: service.domainRegistrationID,
                 scope: registrationScope(for: service),
-                bindings: bindings
+                bindings: bindings,
+                routeToolSupport: (service as? MCPAppToolCatalogRegistration)?.routeToolSupport ?? .unrestricted
             )
             guard result.disposition != .unchanged else { return result }
 
@@ -103,7 +104,7 @@ extension AppDomainRuntimeComposition {
                     publicationState
                 )
             #endif
-            await ServerNetworkManager.shared.broadcastToolListChanged()
+            await notifyToolListChanged(for: result.impact)
             return result
         } catch {
             appDomainRegistrationLog.error(
@@ -115,19 +116,23 @@ extension AppDomainRuntimeComposition {
 
     @MainActor
     func unregister(_ service: any Service) async {
-        let removal = await runtime.toolRegistry.unregister(
+        let result = await runtime.toolRegistry.unregisterWithResult(
             registrationID: service.domainRegistrationID
         )
-        if removal == .removed {
-            await ServerNetworkManager.shared.broadcastToolListChanged()
+        if result.removal == .removed {
+            await notifyToolListChanged(for: result.impact)
         }
     }
 
     func unregister(_ handle: MCPDomainToolRegistrationHandle, in domainRuntime: MCPDomainRuntime? = nil) async {
-        let removal = await (domainRuntime ?? runtime).toolRegistry.unregister(handle)
-        if removal == .removed {
-            await ServerNetworkManager.shared.broadcastToolListChanged()
+        let result = await (domainRuntime ?? runtime).toolRegistry.unregisterWithResult(handle)
+        if result.removal == .removed {
+            await notifyToolListChanged(for: result.impact)
         }
+    }
+
+    private func notifyToolListChanged(for impact: MCPDomainToolRegistryMutationImpact) async {
+        await ServerNetworkManager.shared.broadcastToolListChanged(affectedWindowIDs: impact.scopedWindowIDs)
     }
 
     @MainActor

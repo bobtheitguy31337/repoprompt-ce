@@ -87,16 +87,7 @@ The bridge responsibilities above predate the M8 split described earlier. Keep p
 
 ## Static dependency setup
 
-The provider package lives in-repo at `Packages/RepoPromptAgentProviders/` and is composed into the root manifest with SwiftPM's path-dependency form:
-
-```swift
-// Package.swift (root)
-.package(path: "Packages/RepoPromptAgentProviders"),
-
-// RepoPromptClaudeProvider and RepoPromptApp target dependencies
-// The RepoPrompt executable shell depends only on RepoPromptApp.
-.product(name: "RepoPromptClaudeCompatibleProvider", package: "RepoPromptAgentProviders"),
-```
+The root `Package.swift` declares `RepoPromptClaudeCompatibleProvider` as a target over `Packages/RepoPromptAgentProviders/Sources/RepoPromptClaudeCompatibleProvider`. `RepoPromptClaudeProvider` and `RepoPromptApp` depend on that target by name. Both manifests use the same source files and Swift 5 language mode.
 
 The package itself exposes a single library product today:
 
@@ -127,7 +118,7 @@ make dev-provider-test
 
 When the provider package is later moved to its own repository, the plan is:
 
-1. Replace the path dependency in the root `Package.swift` with a versioned remote dependency:
+1. Replace the root target in `Package.swift` with a versioned remote package and depend on its library product:
    ```swift
    .package(url: "https://github.com/.../RepoPromptAgentProviders.git", from: "x.y.z"),
    ```
@@ -297,7 +288,10 @@ RepoPrompt CE cannot impose one MCP tool-call timeout across external ACP provid
 
 `AgentProviderKind.grokBuild` drives `grok agent --no-leader stdio` (ACP protocolVersion 1). Verified wire facts as of grok 1.0.3 (2026-08-13):
 
-- Model advertisement is a top-level `SessionModelState` (`models` in `session/new`/`session/load` responses), not modern `configOptions`; explicit selection goes through `session/set_model` (`{sessionId, modelId}`). The controller consults the provider's `ACPDirectSessionModelProvider` conformance only when no modern model selector exists; malformed modern selectors never fall back.
+- Model advertisement is a top-level `SessionModelState` (`models` in `session/new`/`session/load` responses), not modern `configOptions`; explicit selection goes through `session/set_model` (`{sessionId, modelId}`). When Grok advertises both `models` and `configOptions`, the direct provider reads `models` to preserve exact effort values. Later configuration reports can update the applied effort.
+- The Grok provider parses the reply to `session/set_model`. Grok 1.0.x returns `_meta.model` with `{"Ok": id}` or `{"Err": …}`. A success confirms only the base model. The unified Grok CLI (observed on 2.0.13 and 2.0.21) returns `_meta.modelState`. Its `currentModelId` must match the requested base. For an effort selection, the matching entry in `availableModels` must be unique. An omitted effort leaves the effort unconfirmed. A present `_meta.reasoningEffort` must match the exact value sent, since Grok can echo the previous value when it ignores a requested effort.
+- A malformed or conflicting reply clears the current model and effort and stops the prompt. This includes a reply carrying both acknowledgement formats or both `result` and `error`. A legacy refusal or the unified CLI’s `-32602` error with `Invalid params` and a nonempty `Cannot use this model: …` detail preserves the existing selection. An unknown session also uses `-32602`, so the code alone is insufficient.
+- On 2.0.21 the acknowledgement precedes the `model_changed` and `config_option_update` notifications. A newer same-model effort report takes precedence over the acknowledgement. A selection still pending at shutdown cannot replace or clear the published model.
 - Usage arrives in the `session/prompt` response `_meta.usage` (same field names as the ACP-standard top-level `usage`); Grok emits no `usage_update` notifications.
 - Full access is a launch flag (`grok agent --always-approve --no-leader stdio`), never controller-side permission-option auto-selection; `enable-always-approve` is denylisted from every option picker.
 - Auth: RPCE never sends ACP `authenticate`. Grok checks a model key (`api_key`/`env_key`), then a configured auth-provider branch, then an eligible session token, then `XAI_API_KEY`, subject to `[auth] preferred_method` and `disable_api_key_auth`. The auth-provider branch does not fall through when its cached token is absent. RPCE reads a stored key from the existing `.grokAPI` keychain account at provider construction and passes it as the launch-environment `XAI_API_KEY`. Credential order is source-only at Grok 1.0.45 (`2bdd1d6a`), not live-tested.
@@ -385,6 +379,23 @@ The recommended pattern when adding (for example) a hypothetical `acmeAgent` fam
 8. **Add tests.**
    - Package-level tests for pure logic in the new product.
    - Root app tests under `Tests/RepoPromptTests/` for: adapter-to-controller wiring, model catalog snapshots (option order, defaults, raw values), launch-environment resolution, and any new permission/binding rules.
+
+## Subscription account authority in MCP and delegation
+
+Provider and model roles, model parameters, workspace/worktree provenance and delegation
+grants do not authorize a subscription account. The dark rollout leaves ordinary legacy
+starts unchanged; no MCP operation enumerates or selects a saved subscription profile.
+Authorized status and transcript reads remain available for managed records. Input,
+control activation and provider execution on those records refuse while verification is
+closed; a missing or unreadable binding must not trigger an ambient retry.
+
+Before managed activation, same-provider child starts must carry the caller's verified
+admission, not the provider's Settings default. Cross-provider delegated starts must not
+select a managed default. App-backed external starts may use a managed default only after
+an explicit local opt-in on that already-authorized surface; headless hosts remain
+legacy-only. Steering or resuming an existing session must use the target's saved binding
+and exact existing grant, not the caller's account or the current default. These are
+activation requirements, not capabilities provided by the dark rollout.
 
 ## Validation
 

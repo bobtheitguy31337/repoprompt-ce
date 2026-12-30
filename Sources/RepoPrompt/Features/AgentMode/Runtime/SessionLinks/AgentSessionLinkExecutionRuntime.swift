@@ -1,9 +1,76 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import RepoPromptMCPServer
 import RepoPromptSettingsCore
+
+/// Typed execution-command delegate injected into `AgentSessionLinkExecutionRuntime`.
+/// Replaces per-host closure bags with direct protocol dispatch.
+@MainActor
+protocol AgentSessionLinkExecutionCommands: AnyObject {
+    var input: AgentSessionProviderInputRuntime { get }
+    var workspaceCaptureOrder: AgentSessionProviderInputRuntime.WorkspaceCaptureOrder { get }
+    /// Command-owner lifetime, not link consent or endpoint currency.
+    func isAvailable() -> Bool
+    func modelAvailability() -> AgentModelCatalog.AvailabilityContext?
+    func workspaceID(_ session: AgentTabSession) -> UUID?
+    func workspacePaths() -> [String]
+    /// Nil command is reserved for the existing unbound local-draft recovery path.
+    /// Canonical hosts require the supplied command and never elect a replacement writer.
+    func inputWorkspace(
+        _ session: AgentTabSession,
+        _ command: AgentSessionRuntimeStore.Command?
+    ) async throws -> AgentSessionProviderInputRuntime.WorkspaceSource?
+    func initialThreadInput(
+        _ session: AgentTabSession,
+        _ command: AgentSessionRuntimeStore.Command?
+    ) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput?
+    func modelDisplayName(_ session: AgentTabSession) -> String
+    func start(
+        _ command: AgentSessionRuntimeStore.Command,
+        _ initialMessage: String,
+        _ attachments: [AgentFileAttachment],
+        _ directStartOptions: AgentDirectRunStartOptions,
+        _ startOutcome: AgentRunStartOutcomeRecorder?,
+        _ providerSwitchPreparation: AgentProviderSwitchSendPreparation?
+    ) async -> CodexAgentModeCoordinator.NativeSendOutcome?
+    /// Capture resource currency from the writer's own host at managed Steer admission.
+    func managedInputEnvironment(_ session: AgentTabSession) -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment?
+}
+
+extension AgentSessionLinkExecutionCommands {
+    var workspaceCaptureOrder: AgentSessionProviderInputRuntime.WorkspaceCaptureOrder {
+        .afterSkillExpansion
+    }
+
+    func workspacePaths() -> [String] {
+        []
+    }
+
+    func inputWorkspace(
+        _: AgentTabSession,
+        _: AgentSessionRuntimeStore.Command?
+    ) async throws -> AgentSessionProviderInputRuntime.WorkspaceSource? {
+        nil
+    }
+
+    func initialThreadInput(
+        _: AgentTabSession,
+        _: AgentSessionRuntimeStore.Command?
+    ) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput? {
+        nil
+    }
+
+    func modelDisplayName(_ session: AgentTabSession) -> String {
+        session.selectedModelRaw
+    }
+
+    func managedInputEnvironment(_: AgentTabSession) -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment? {
+        nil
+    }
+}
 
 /// Scope-owned provider-input composition and wake scheduling. Membership authority, passive
 /// delivery, claim accounting and wake reservations retain their existing, disjoint owners.
@@ -14,29 +81,6 @@ final class AgentSessionLinkExecutionRuntime {
     typealias TabSession = AgentTabSession
     typealias AgentComposerSubmitClaim = AgentSessionComposerSubmitClaim
     typealias ProviderSwitchSendPreparation = AgentProviderSwitchSendPreparation
-
-    struct Commands {
-        /// Command-owner lifetime, not link consent or endpoint currency. During the legacy
-        /// adapter phase this preserves the old all-or-nothing late-hook behavior after VM loss.
-        /// A nonvisual host supplies its own lifetime independently of presentation.
-        let isAvailable: @MainActor () -> Bool
-        let modelAvailability: @MainActor () -> AgentModelCatalog.AvailabilityContext?
-        let workspaceID: @MainActor (AgentTabSession) -> UUID?
-        let input: AgentSessionProviderInputRuntime
-        let workspacePaths: @MainActor () -> [String]
-        /// Nil command is reserved for the existing unbound local-draft recovery path.
-        /// Canonical hosts require the supplied command and never elect a replacement writer.
-        let inputWorkspace: @MainActor (AgentTabSession, AgentSessionRuntimeStore.Command?) async throws -> AgentSessionProviderInputRuntime.WorkspaceSource?
-        let initialThreadInput: @MainActor (AgentTabSession, AgentSessionRuntimeStore.Command?) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput?
-        let modelDisplayName: @MainActor (AgentTabSession) -> String
-        let start: @MainActor (AgentSessionRuntimeStore.Command, String, [AgentFileAttachment], AgentDirectRunStartOptions, AgentRunStartOutcomeRecorder?, AgentProviderSwitchSendPreparation?) async -> CodexAgentModeCoordinator.NativeSendOutcome?
-        let settleSelfCompact: @MainActor (AgentTabSession) -> Void
-        let selfCompactBlocksWake: @MainActor (AgentTabSession) -> Bool
-        let selfCompactHoldsWakeAcquisition: @MainActor (AgentTabSession) -> Bool
-        /// Capture resource currency from the writer's own host at managed Steer admission.
-        var managedInputEnvironment: @MainActor (AgentTabSession) -> ManagedInputEnvironment? = { _ in nil }
-        var workspaceCaptureOrder: AgentSessionProviderInputRuntime.WorkspaceCaptureOrder = .afterSkillExpansion
-    }
 
     private(set) weak var scope: AgentSessionRuntimeStore.Scope?
     struct PendingSendEffect {
@@ -53,24 +97,30 @@ final class AgentSessionLinkExecutionRuntime {
 
     var pendingSelfCompactEffects: [UUID: SelfCompactEffect] = [:]
     var pendingSendEffects: [UUID: PendingSendEffect] = [:]
-    /// Provider producers join separately from terminal-save effects to avoid a terminal cycle.
-    var pendingManagedInputEffects: [UUID: PendingSendEffect] = [:]
     var pendingStopEffects: [UUID: PendingSendEffect] = [:]
     let routeID: Int
-    let commands: Commands
+    let commands: any AgentSessionLinkExecutionCommands
     let catalogDiagnosticsSink: any AgentSessionLinkCatalogEventSink
     var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
     weak var codexCoordinator: CodexAgentModeCoordinator?
     /// Required host-owned drain probe. Absence blocks terminal dispatch.
     var activeMCPToolProbe: (@MainActor (UUID) -> Bool)?
-    /// Display labels are optional and never participate in authority or receipt qualification.
-    var displayProps: (@MainActor (DomainAgentSessionLinkEndpointIdentity) -> AgentMonitorPillProps?)?
 
-    init(scope: AgentSessionRuntimeStore.Scope, routeID: Int, commands: Commands, diagnostics: any AgentSessionLinkCatalogEventSink) {
+    private var automaticWakePauseObservation: SettingsSubscription?
+
+    init(
+        scope: AgentSessionRuntimeStore.Scope,
+        routeID: Int,
+        commands: any AgentSessionLinkExecutionCommands,
+        diagnostics: any AgentSessionLinkCatalogEventSink
+    ) {
         self.scope = scope
         self.routeID = routeID
         self.commands = commands
         catalogDiagnosticsSink = diagnostics
+        automaticWakePauseObservation = GlobalSettingsStore.shared.observeAutomaticWakePauseChanges { [weak self] paused in
+            self?.agentSessionLinkAutomaticWakePauseDidChange(paused)
+        }
     }
 
     var sessions: [UUID: AgentTabSession] {
@@ -89,7 +139,7 @@ final class AgentSessionLinkExecutionRuntime {
 
     #if DEBUG
         /// Occupies the boundary between completed off-actor materialization and release.
-        var test_afterSessionLinkTranscriptPageMaterialized: (@MainActor () async -> Void)?
+        var test_afterSessionLinkTranscriptPageMaterialized: (@MainActor (_ cacheHit: Bool) async -> Void)?
         var test_endpointRead: (() -> Void)?
         var test_selfCompactAfterSupport: (() async -> Void)?
         var test_beforeRoutineIdleFollowUpStart: ((AgentTabSession, UUID) -> Bool)?
@@ -101,6 +151,7 @@ final class AgentSessionLinkExecutionRuntime {
         var test_agentSessionLinkLocalInputDecoration: ((AgentSessionLinkPromptRenderResult) -> AgentSessionLinkLocalInputDecoration?)?
         var test_agentSessionLinkLocalInputReadProof: ((AgentSessionLinkLocalInputDecoration) async -> Bool)?
         var test_agentSessionLinkManagedMetadataProof: ((DomainAgentSessionLinkEndpointIdentity, [DomainAgentSessionManagedObservationRequirement]) async -> [DomainAgentSessionLinkCommitAuthorization]?)?
+        var test_agentSessionLinkOverseerMessageProof: ((AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent) async -> DomainOverseerMessageWithdrawal?)?
     #endif
 
     func agentSessionLinkObserverEndpoint(tabID: UUID) -> DomainAgentSessionLinkEndpointIdentity? {
@@ -128,9 +179,26 @@ final class AgentSessionLinkExecutionRuntime {
               case let .unique(writer) = scope.resolveWriter(
                   sessionID: endpoint.sessionID, expectedWorkspaceID: endpoint.workspaceID
               ), writer.scope === scope, writer.session.tabID == endpoint.tabID,
-              agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint
+              agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
+              case let .success(command) = writer.admitCommand()
         else { return nil }
-        return try? writer.admitCommand().get()
+        return command
+    }
+
+    func publishMonitorProjection(
+        _ props: AgentMonitorPillProps, to endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) {
+        guard let scope, props.endpoint == endpoint,
+              agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
+              let session = scope.sessions[endpoint.tabID],
+              scope.presentation.storeMonitorProjection(props, for: endpoint)
+        else { return }
+        scope.presentation.oversightProjectionChanged(session)
+    }
+
+    func prepareForLinkActivation(_ endpoint: DomainAgentSessionLinkEndpointIdentity) async {
+        guard admit(endpoint: endpoint) != nil else { return }
+        await codexCoordinator?.awaitCodexComputerUseRetirement(for: endpoint.tabID)
     }
 
     func hasCurrentRunCatalogRouteTokenInCurrentMCPServer(_ token: AgentSessionLinkRunCatalogRouteToken, tabID: UUID) -> Bool {

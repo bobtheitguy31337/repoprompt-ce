@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import XCTest
@@ -8,6 +9,21 @@ import XCTest
 /// Resolution is a pure decision over a candidate set, so the "exactly one live eligible top-level
 /// match" rule is exercised here without constructing windows.
 final class AgentSessionLinkEndpointResolverTests: XCTestCase {
+    @MainActor
+    func testLoadedSessionRestoresBeforeFocusingOnlyTheTarget() {
+        for minimized in [false, true] {
+            for backgrounded in [false, true] {
+                var effects: [String] = []
+                AppDeepLinkRouter.revealLoadedSession(
+                    minimized: minimized, backgrounded: backgrounded,
+                    deminiaturize: { effects.append("reveal") },
+                    restore: { effects.append("restore") }, focus: { effects.append("focus") }
+                )
+                XCTAssertEqual(effects, (minimized ? ["reveal"] : []) + [backgrounded ? "restore" : "focus"])
+            }
+        }
+    }
+
     @MainActor
     func testAttributionLiveSourceRoutesToItsExactWindowAndSession() async {
         let sourceID = UUID()
@@ -249,6 +265,7 @@ final class AgentSessionLinkEndpointResolverTests: XCTestCase {
         let unavailable: [(String, AgentSessionRestorationReadiness)] = [
             ("unbound", .unbound),
             ("pending", .pending(token)),
+            ("interrupted", .interrupted(token)),
             ("preparing", .creating(token, .init(
                 workspaceID: candidate.workspaceID, ownerID: ownerID, phase: .preparing
             ))),
@@ -293,6 +310,11 @@ final class AgentSessionLinkEndpointResolverTests: XCTestCase {
             )
             XCTAssertTrue(AgentSessionCopyIDPolicy.isOfferable(candidate))
         }
+
+        let interruptedMessage = try XCTUnwrap(AgentSessionRestorationReadiness.interrupted(token).operationAdmissionFailureMessage)
+        XCTAssertNotEqual(interruptedMessage, AgentSessionRestorationReadiness.pending(token).operationAdmissionFailureMessage)
+        XCTAssertTrue(interruptedMessage.localizedCaseInsensitiveContains("interrupted"))
+        XCTAssertTrue(interruptedMessage.localizedCaseInsensitiveContains("retry"))
     }
 
     func testUnknownSessionIsNotFound() {

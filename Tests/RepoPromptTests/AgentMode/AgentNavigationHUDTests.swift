@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import SwiftUI
@@ -7,52 +9,6 @@ import XCTest
 @MainActor
 final class AgentNavigationHUDTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
-
-    private func rows(count: Int) -> [AgentModeViewModel.SidebarSession] {
-        (0 ..< count).map { index in
-            let tabID = UUID()
-            let sessionID = UUID()
-            let title = "Session \(index) café implementation"
-            return AgentModeViewModel.SidebarSession(
-                id: tabID, tabID: tabID, title: title, lastUserMessageAt: now,
-                activityDate: now, isPinned: false, sessionID: sessionID,
-                parentSessionID: nil, depth: 0, isMCPControlled: true,
-                searchFieldSource: AgentSessionSearchFieldSource(
-                    title: title, runState: .completed, isMCPControlled: true,
-                    sessionID: sessionID, tabID: tabID, entryID: sessionID,
-                    lastRunStateRaw: "completed", agentKindRaw: "claudeCode",
-                    agentModelRaw: "model", agentReasoningEffortRaw: "high", autoEditEnabled: true
-                )
-            )
-        }
-    }
-
-    func testSnapshotBuild519Rows() throws {
-        guard ProcessInfo.processInfo.environment["RPCE_RUN_PERF_BENCHMARKS"] == "1" else {
-            throw XCTSkip("Set RPCE_RUN_PERF_BENCHMARKS=1 to run the opt-in snapshot benchmark")
-        }
-        let rows = rows(count: 519)
-        let workspaceID = UUID()
-        var samples: [Double] = []
-        var searchSamples: [Double] = []
-        for _ in 0 ..< 7 {
-            let start = ContinuousClock.now
-            let items = AgentNavigationHUDSnapshotBuilder.currentWindowItems(
-                rows: rows, currentTabID: rows.first?.tabID, windowID: 1,
-                workspaceID: workspaceID, workspaceTitle: "Workspace", windowTitle: "Window"
-            )
-            let elapsed = start.duration(to: .now)
-            samples.append(Double(elapsed.components.seconds) * 1000 + Double(elapsed.components.attoseconds) / 1e15)
-            let searchStart = ContinuousClock.now
-            let fields = items.map(\.searchFields)
-            let searchElapsed = searchStart.duration(to: .now)
-            searchSamples.append(Double(searchElapsed.components.seconds) * 1000 + Double(searchElapsed.components.attoseconds) / 1e15)
-            XCTAssertEqual(items.count, rows.count)
-            XCTAssertEqual(fields.count, rows.count)
-            XCTAssertTrue(AgentSessionSearchMatcher.matches(query: .parse("cafe"), fields: items[0].searchFields))
-        }
-        print("HUD_BENCHMARK_519 raw_snapshot_ms=\(samples) query_only_fields_ms=\(searchSamples)")
-    }
 
     private func item(
         title: String, depth: Int = 0, overseeing: Int = 0, overseen: Bool = false,
@@ -169,6 +125,59 @@ final class AgentNavigationHUDTests: XCTestCase {
         vm.query = "hidden"
         XCTAssertEqual(vm.filteredItems.map(\.title), ["Hidden"])
         XCTAssertEqual(vm.test_searchFieldsMaterializationCount, 2)
+    }
+
+    func testNewApprovalNotifiesThePresenterWhileNavigationIsOpen() async throws {
+        _ = NSApplication.shared
+        let targetWindowID = 7777
+        let unrelatedWindowID = 3
+        let manager = WorkspaceApprovalManager.shared
+        let clientID = "window-overlay-\(UUID().uuidString)"
+        try XCTSkipIf(manager.settings.shouldAutoApprove(operation: .addFolder, clientID: clientID))
+        let request = WorkspaceApprovalRequest(
+            clientID: clientID, operation: .addFolder, workspaceName: "Overlay",
+            workspaceID: UUID(), folderPath: "/tmp/workspace-approval-overlay", windowID: nil
+        )
+        let hud = AgentNavigationHUDViewModel()
+        hud.present(mode: .currentWindow) { mode, _ in
+            AgentNavigationHUDSnapshot(mode: mode, title: mode.title, items: [])
+        }
+        let notified = expectation(description: "The overlay displaced the HUD")
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: WorkspaceApprovalOverlayPresenter(windowID: unrelatedWindowID) {
+            hud.dismiss()
+            notified.fulfill()
+        })
+        window.contentView = host
+        defer {
+            manager.cancelPending(requestID: request.id)
+            window.contentView = nil
+            window.close()
+        }
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+        XCTAssertTrue(hud.isPresented)
+        let presented = expectation(description: "Request reached the presenter")
+        let cancelObservation = manager.observePendingRequestForTesting(requestID: request.id) {
+            presented.fulfill()
+        }
+        defer { cancelObservation() }
+        let pending = Task { await manager.requestApproval(for: request) }
+        await fulfillment(of: [presented], timeout: 5)
+        host.layoutSubtreeIfNeeded()
+        await fulfillment(of: [notified], timeout: 5)
+        XCTAssertFalse(hud.isPresented)
+        XCTAssertEqual(manager.presentedRequest(inWindowID: targetWindowID)?.id, request.id)
+        XCTAssertEqual(manager.presentedRequest(inWindowID: unrelatedWindowID)?.id, request.id)
+
+        manager.resolveApproval(requestID: request.id, respondingWindowID: unrelatedWindowID, allow: false)
+        let result = await pending.value
+        XCTAssertFalse(result.isApproved)
+        XCTAssertNil(manager.presentedRequest(inWindowID: unrelatedWindowID))
     }
 
     func testShellIsPresentedBeforeSnapshotWorkAndDismissCancelsPendingLoad() async {

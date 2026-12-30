@@ -26,6 +26,34 @@ final class MCPServerExecutionBoundaryTests: XCTestCase {
         }
     }
 
+    func testCancellationWhileFormattingAbortsDeferredPublicationBeforeUnwind() async throws {
+        let fixture = try await ServerExecutionFixture.make(tool: "read_file")
+        let handoff = MCPToolPublicationHandoff()
+        let barrier = ServerPublicationBarrier()
+        let formatting = expectation(description: "formatting held")
+        let aborted = expectation(description: "publication aborted")
+        try handoff.install(commit: { XCTFail("Cancelled publication cannot commit") }, abort: { aborted.fulfill() })
+        let request = Task {
+            try await fixture.invoke(publicationHandoff: handoff) {
+                formatting.fulfill()
+                await barrier.hold()
+            }
+        }
+        await fulfillment(of: [formatting], timeout: 2)
+        request.cancel()
+        await fulfillment(of: [aborted], timeout: 2)
+        await barrier.release()
+        do {
+            _ = try await request.value
+            XCTFail("The aborted handoff must not publish a success result")
+        } catch {
+            XCTAssertTrue(error is CancellationError, "\(error)")
+        }
+        let order = await fixture.checks.snapshot()
+        XCTAssertFalse(order.contains("notify"))
+        await fixture.cleanup()
+    }
+
     func testRevocationAtEitherDispatchFenceNeverEntersProvider() async throws {
         for failureIndex in 1 ... 6 {
             let fixture = try await ServerExecutionFixture.make(tool: "read_file", failAt: failureIndex)
@@ -40,6 +68,42 @@ final class MCPServerExecutionBoundaryTests: XCTestCase {
             XCTAssertEqual(checks.count, failureIndex)
             await fixture.cleanup()
         }
+    }
+
+    func testCallStalledAtSecondFenceFailsAloneAndNeverEntersProvider() async throws {
+        let barrier = ServerPublicationBarrier()
+        let stalled = ServerStallSignal()
+        let settled = expectation(description: "withdrawn call settled")
+        // Check 6 is the window hop of the fence that the watchdog supervises.
+        let fixture = try await ServerExecutionFixture.make(tool: "manage_selection", holdAt: 6) {
+            await stalled.signal()
+            await barrier.hold()
+        }
+        do {
+            _ = try await fixture.invoke(
+                environment: .init(now: { .zero }, sleep: { _ in await stalled.wait() }),
+                sink: ServerSettlementSink { settled.fulfill() }
+            )
+            XCTFail("The stalled call must fail")
+        } catch {
+            XCTAssertEqual(error as? MCPToolExecutionWatchdogError, .executionNotStarted)
+            let failure = try XCTUnwrap(MCPServerExecutionFailure.classify(
+                error, toolName: "manage_selection",
+                selectedExecutionContract: MCPToolExecutionContractCatalog.contract(for: "manage_selection"),
+                promptExportOperationID: "", promptExportExecutionEnvelope: nil, promptExportMutationObservation: nil
+            ))
+            XCTAssertFalse(failure.shouldForceDisconnect)
+            XCTAssertEqual(failure.errorMetadata["mutation_state"], .string("not_applied"))
+            XCTAssertEqual(failure.errorMetadata["retryable"], .bool(true))
+        }
+        let active = await fixture.limiters.hasInFlightCalls()
+        XCTAssertFalse(active, "The withdrawn call must not hold its lane")
+        XCTAssertEqual(fixture.withdrawnCalls.unsettledCount(fixture.connectionID), 1)
+        await barrier.release()
+        await fulfillment(of: [settled], timeout: 5)
+        XCTAssertEqual(fixture.withdrawnCalls.unsettledCount(fixture.connectionID), 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.effectURL.path))
+        await fixture.cleanup()
     }
 
     func testCapturedResolutionCannotRebindAfterRegistrationRetires() async throws {
@@ -95,18 +159,62 @@ final class MCPServerExecutionBoundaryTests: XCTestCase {
     }
 }
 
+private actor ServerPublicationBarrier {
+    private var waiting: CheckedContinuation<Void, Never>?
+    private var released = false
+
+    func hold() async {
+        if !released { await withCheckedContinuation { waiting = $0 } }
+    }
+
+    func release() {
+        released = true
+        waiting?.resume()
+        waiting = nil
+    }
+}
+
+private actor ServerStallSignal {
+    private var signalled = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func signal() {
+        signalled = true
+        waiters.forEach { $0.resume() }
+        waiters.removeAll()
+    }
+
+    func wait() async {
+        if !signalled { await withCheckedContinuation { waiters.append($0) } }
+    }
+}
+
+private struct ServerSettlementSink: MCPToolExecutionEventSink {
+    let didSettle: @Sendable () -> Void
+
+    func record(_ event: MCPToolExecutionDiagnosticEvent) {
+        if event.phase == .detachedSettled { didSettle() }
+    }
+}
+
 private actor ServerBoundaryChecks {
     private var events: [String] = []
     private var queryCount = 0
     private let failAt: Int?
-    init(failAt: Int? = nil) {
+    private let holdAt: Int?
+    private let hold: @Sendable () async -> Void
+    init(failAt: Int? = nil, holdAt: Int? = nil, hold: @escaping @Sendable () async -> Void = {}) {
         self.failAt = failAt
+        self.holdAt = holdAt
+        self.hold = hold
     }
 
-    func check(_ name: String) -> Bool {
+    func check(_ name: String) async -> Bool {
         events.append(name)
         queryCount += 1
-        return queryCount != failAt
+        let query = queryCount
+        if query == holdAt { await hold() }
+        return query != failAt
     }
 
     func record(_ name: String) {
@@ -128,6 +236,7 @@ private final class ServerExecutionFixture: @unchecked Sendable {
     let connectionID = UUID()
     let invocationID = UUID()
     let limiters = MCPDomainConnectionCallLimiters()
+    let withdrawnCalls = MCPWithdrawnCallLedger()
     let checks: ServerBoundaryChecks
     let marker = NSObject()
     let runRoutingRegistrationID = UUID()
@@ -135,9 +244,9 @@ private final class ServerExecutionFixture: @unchecked Sendable {
     var captured: MCPServerResolvedInvocation!
     var authorization: MCPToolDispatchAuthorization!
 
-    private init(tool: String, failAt: Int?) {
+    private init(tool: String, failAt: Int?, holdAt: Int?, hold: @escaping @Sendable () async -> Void) {
         self.tool = tool
-        checks = ServerBoundaryChecks(failAt: failAt)
+        checks = ServerBoundaryChecks(failAt: failAt, holdAt: holdAt, hold: hold)
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("m7-server-\(UUID())")
         effectURL = directory.appendingPathComponent("provider-effect")
         runtime = MCPDomainRuntime(configuration: .init(
@@ -151,8 +260,11 @@ private final class ServerExecutionFixture: @unchecked Sendable {
         ))
     }
 
-    static func make(tool: String, failAt: Int? = nil) async throws -> ServerExecutionFixture {
-        let fixture = ServerExecutionFixture(tool: tool, failAt: failAt)
+    static func make(
+        tool: String, failAt: Int? = nil, holdAt: Int? = nil,
+        hold: @escaping @Sendable () async -> Void = {}
+    ) async throws -> ServerExecutionFixture {
+        let fixture = ServerExecutionFixture(tool: tool, failAt: failAt, holdAt: holdAt, hold: hold)
         try FileManager.default.createDirectory(at: fixture.directory, withIntermediateDirectories: true)
         try await fixture.runtime.start()
         let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definitions.first { $0.name == tool })
@@ -209,7 +321,12 @@ private final class ServerExecutionFixture: @unchecked Sendable {
         return fixture
     }
 
-    func invoke() async throws -> CallTool.Result {
+    func invoke(
+        publicationHandoff: MCPToolPublicationHandoff? = nil,
+        environment: MCPToolExecutionWatchdogEnvironment = .continuous(),
+        sink: any MCPToolExecutionEventSink = NoopMCPToolExecutionEventSink(),
+        beforeFormatting: @escaping @Sendable () async -> Void = {}
+    ) async throws -> CallTool.Result {
         let admissionClass = try XCTUnwrap(MCPDomainToolCatalog.admissionClass(for: tool))
         let identity = MCPDomainToolCatalog.operationIdentity(for: tool, input: .missing)
         return try await limiters.withPermit(lane: admissionClass.connectionLane) {
@@ -253,8 +370,9 @@ private final class ServerExecutionFixture: @unchecked Sendable {
                 ),
                 effects: .init(),
                 codeStructureSettlementRegistry: .init(),
-                executionWatchdogEnvironment: .continuous(),
-                executionSink: NoopMCPToolExecutionEventSink(),
+                withdrawnCalls: self.withdrawnCalls,
+                executionWatchdogEnvironment: environment,
+                executionSink: sink,
                 handlerPhaseRecorder: NoopMCPToolExecutionHandlerPhaseRecorderFactory().make(origin: .zero, now: { .zero }),
                 executionTraceOrigin: .zero,
                 evidenceOperationIdentity: identity,
@@ -285,7 +403,10 @@ private final class ServerExecutionFixture: @unchecked Sendable {
                 toolName: self.tool,
                 supervisor: supervisor,
                 gate: gate,
-                beforeFormatting: { await checks.record("format") },
+                beforeFormatting: {
+                    await checks.record("format")
+                    await beforeFormatting()
+                },
                 beforeObservers: { await checks.record("observers") },
                 format: { value in
                     XCTAssertEqual(value, .string("effect"))
@@ -307,7 +428,7 @@ private final class ServerExecutionFixture: @unchecked Sendable {
                 try await supervisor.dispatch({ bridge, context in
                     try await self.captured.invoke(context: context, providerEntry: bridge, diagnosticSink: { _ in })
                 }, invocationContext: context)
-            }, windowScoped: true, release: { lease?.release() })
+            }, windowScoped: true, publicationHandoff: publicationHandoff, release: { lease?.release() })
         }
     }
 

@@ -1,4 +1,6 @@
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
+import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import RepoPromptFoundation
 import RepoPromptInstrumentation
@@ -189,8 +191,13 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
         try "---\ndescription: Runtime skill\n---\nInspect $ARGUMENTS".write(to: commands.appendingPathComponent("compact.md"), atomically: true, encoding: .utf8)
         let catalog = AgentSkillCatalog(homeDirectoryURL: root.appendingPathComponent("home"))
         let input = AgentSessionProviderInputRuntime(skillCatalog: catalog)
+        let plain = "Inspect a file and explain /compact in plain text."
+        let ordinary = await input.expandSlashSkillInvocationIfNeeded(plain, agentKind: .claudeCode, workspacePaths: [root.path])
+        XCTAssertEqual(ordinary, plain)
+        XCTAssertNil(catalog.resolve(name: "compact"), "A plain message should not wait on skill discovery")
         let native = await input.expandSlashSkillInvocationIfNeeded("/compact retain this", agentKind: .claudeCode, workspacePaths: [root.path])
         XCTAssertEqual(native, "/compact retain this")
+        XCTAssertNil(catalog.resolve(name: "compact"), "The native maintenance command does not need local skill discovery")
         let expanded = await input.expandSlashSkillInvocationIfNeeded("/skill:compact retain this", agentKind: .claudeCode, workspacePaths: [root.path])
         XCTAssertTrue(expanded.contains("<selected_skill_context name=\"compact\""), expanded)
         XCTAssertTrue(expanded.contains("<user_instructions>\nretain this\n</user_instructions>"), expanded)
@@ -465,7 +472,7 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
             codemapAutoEnabled: false
         )
 
-        let updated = AgentModeViewModel.selectionByPromotingPathsToFullSelection(
+        let updated = StoredSelectionPathPromotion.promotingPathsToFullSelection(
             staleSelection,
             paths: [logicalPath],
             lookupContext: lookupContext
@@ -720,6 +727,27 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
         )
     }
 
+    func testRemovingRestoredFileChipRecognizesUnescapedColon() {
+        for mentions in ["@dir/foo:notes.swift", "@dir/foo:notes.swift @dir/foo\\:notes.swift"] {
+            let text = AgentFileMentionText.removingTaggedMention(
+                displayName: "foo:notes.swift", relativePath: "dir/foo:notes.swift",
+                from: "Read \(mentions) before continuing", isEligibleModel: { _ in false }
+            )
+            XCTAssertEqual(text, "Read before continuing")
+            let inferred = AgentUserTurnPreparationPolicy.extractTaggedPaths(from: text)
+            XCTAssertTrue(inferred.isEmpty)
+        }
+    }
+
+    func testRemovingEscapedFileChipPreservesSameNamedModel() {
+        let path = "claudeCode:opus"
+        let text = AgentFileMentionText.removingTaggedMention(
+            displayName: path, relativePath: path,
+            from: "Compare @claudeCode\\:opus @claudeCode:opus", isEligibleModel: { $0 == path }
+        )
+        XCTAssertEqual(text, "Compare @claudeCode:opus")
+    }
+
     func testAgentFileMentionRemovalRemovesPathfulInlineMention() {
         let path = "aAtila/skills/engineering/tidy-first/SKILL.md"
         let text = "Review @\(path) before continuing"
@@ -727,7 +755,11 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
         let reduced = AgentFileMentionText.removingTaggedMention(
             displayName: path,
             relativePath: path,
-            from: text
+            from: text,
+            isEligibleModel: { _ in
+                XCTFail("Plain file paths need no model catalog")
+                return false
+            }
         )
 
         XCTAssertEqual(reduced, "Review before continuing")

@@ -1,13 +1,10 @@
 import Foundation
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 
 @MainActor
 extension AgentModeViewModel {
-    func toggleAutoEdit() {
-        setAutoEditEnabled(!autoEditEnabled)
-    }
-
     func setAutoEditEnabled(_ enabled: Bool) {
         guard let tabID = currentTabID else {
             ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(enabled)
@@ -89,6 +86,8 @@ extension AgentModeViewModel {
 
     func setProviderPermissionLevel(_ id: AgentProviderPermissionLevelID) {
         let providerID = providerBindingService.setPermissionLevel(id)
+        // Secure Antigravity writes refresh every window through the store notification.
+        guard providerID != .antigravity || providerBindingService.preferences.securePermissions == nil else { return }
         providerPreferenceDidChange(providerID, bumpProviderBindingRevision: false)
     }
 
@@ -144,6 +143,9 @@ extension AgentModeViewModel {
     ) {
         if bumpProviderBindingRevision {
             providerBindingService.bumpRevision(for: providerID)
+        }
+        if providerBindingService.preferences.securePermissions == nil {
+            runtimeHost.applyProviderPermissionPreferenceChange(providerID)
         }
         providerBindingService.providerPreferenceChanged(
             providerID: providerID,

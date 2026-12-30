@@ -5,13 +5,14 @@
 //  Created by RepoPrompt MCP integration
 //
 
+import RepoPromptDesignSystem
 import RepoPromptSettingsCore
 import SwiftUI
 
 /// A comprehensive MCP server status dashboard view.
 /// Shows connections, tool activity, and auto-approve management.
 struct MCPStatusView: View {
-    @ObservedObject var server: MCPServerViewModel
+    let server: MCPServerViewModel
     let windowID: Int
     @Environment(\.dismiss) private var dismiss
 
@@ -377,7 +378,7 @@ struct MCPStatusView: View {
 
     // MARK: - Auto-Approve Section
 
-    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
+    private let globalSettings = GlobalSettingsStore.shared
 
     private var approvalModeDescription: String {
         if globalSettings.mcpStrictConnectionApproval() {

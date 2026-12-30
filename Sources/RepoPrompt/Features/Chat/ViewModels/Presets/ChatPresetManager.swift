@@ -1,36 +1,38 @@
 import Foundation
+import Observation
 import SwiftUI
 
 /// Manager for chat presets - handles both built-in and user-defined chat presets
 @MainActor
-class ChatPresetManager: ObservableObject {
+@Observable
+class ChatPresetManager {
     // MARK: - Singleton
 
     static let shared = ChatPresetManager()
 
-    // MARK: - Published Properties
+    // MARK: - Observed Properties
 
-    @Published private(set) var userPresets: [ChatPreset] = [] {
+    private(set) var userPresets: [ChatPreset] = [] {
         didSet {
             rebuildAllPresetsCache()
         }
     }
 
-    @Published private var presetVisibility: [UUID: Bool] = [:]
-    @Published private(set) var overrides: [UUID: ChatPresetOverrides] = [:] {
+    private var presetVisibility: [UUID: Bool] = [:]
+    private(set) var overrides: [UUID: ChatPresetOverrides] = [:] {
         didSet {
             rebuildAllPresetsCache()
         }
     }
 
-    @Published private(set) var persistenceErrorMessage: String?
+    private(set) var persistenceErrorMessage: String?
 
     // MARK: - Storage
 
-    private let presetFileStore: PresetFileStore
+    @ObservationIgnored private let presetFileStore: PresetFileStore
 
     /// All presets (built-in + user), with overrides applied to built-ins
-    @Published private(set) var allPresets: [ChatPreset] = []
+    private(set) var allPresets: [ChatPreset] = []
 
     // MARK: - Initialization
 
@@ -152,32 +154,6 @@ class ChatPresetManager: ObservableObject {
         presetVisibility[preset.id] ?? true
     }
 
-    /// Load visibility settings from Application Support JSON.
-    private func loadVisibility() {
-        presetVisibility = presetFileStore.loadWorkflowPresets().chatVisibility
-    }
-
-    /// Create a chat preset from current settings
-    func createPresetFromSettings(
-        name: String,
-        mode: ChatPresetMode,
-        modelPresetName: String? = nil,
-        description: String? = nil,
-        icon: String? = nil
-    ) -> ChatPreset {
-        let preset = ChatPreset(
-            name: name,
-            mode: mode,
-            modelPresetName: modelPresetName,
-            description: description,
-            icon: icon,
-            isBuiltIn: false
-        )
-
-        add(preset)
-        return preset
-    }
-
     // MARK: - Default Preset Selection
 
     /// Get the default preset for a given mode
@@ -191,23 +167,6 @@ class ChatPresetManager: ObservableObject {
         case .review:
             builtInPresets.first { $0.name == "Review" }
         }
-    }
-
-    /// Get a suggested preset based on context
-    func suggestedPreset(hasGitChanges: Bool, fileCount: Int, hasXMLContent: Bool) -> ChatPreset? {
-        // If there are git changes, suggest review
-        if hasGitChanges {
-            return builtInPresets.first { $0.name == "Review" }
-        }
-
-        // XML content no longer switches Oracle into edit mode; keep Chat unless another read-only mode fits.
-        // If many files, suggest planning
-        if fileCount > 10 {
-            return builtInPresets.first { $0.name == "Plan" }
-        }
-
-        // Default to chat
-        return builtInPresets.first { $0.name == "Chat" }
     }
 
     // MARK: - Validation
@@ -234,14 +193,6 @@ class ChatPresetManager: ObservableObject {
 
     // MARK: - Model Preset Integration
 
-    /// Validate that a chat preset's model reference is valid
-    /// This will need to be connected to ModelPresetsManager when available
-    func validateModelReference(for preset: ChatPreset) -> Bool {
-        // TODO: Check against ModelPresetsManager
-        // For now, return true if no model specified (use default)
-        preset.modelPresetName == nil || !preset.modelPresetName!.isEmpty
-    }
-
     // MARK: - Copy Preset Integration
 
     // Removed: chat presets no longer reference copy presets
@@ -251,11 +202,6 @@ class ChatPresetManager: ObservableObject {
     /// Check if a preset has overrides
     func hasOverrides(_ id: UUID) -> Bool {
         overrides[id] != nil && !overrides[id]!.isEmpty
-    }
-
-    /// Get overrides for a preset
-    func getOverrides(_ id: UUID) -> ChatPresetOverrides? {
-        overrides[id]
     }
 
     /// Update or insert overrides for a preset
@@ -270,13 +216,6 @@ class ChatPresetManager: ObservableObject {
                 overrides[override.presetID] = trimmed
             }
         }
-    }
-
-    /// Update overrides using a mutation closure
-    func updateOverrides(for id: UUID, mutate: (inout ChatPresetOverrides) -> Void) {
-        var override = overrides[id] ?? ChatPresetOverrides.empty(for: id)
-        mutate(&override)
-        upsertOverrides(override)
     }
 
     /// Clear all overrides for a preset
@@ -317,12 +256,6 @@ class ChatPresetManager: ObservableObject {
             storedPromptIds: overrides.storedPromptIds ?? base.storedPromptIds,
             useStoredPromptsAsSystem: overrides.useStoredPromptsAsSystem ?? base.useStoredPromptsAsSystem
         )
-    }
-
-    /// Load overrides from Application Support JSON.
-    private func loadOverrides() {
-        let overridesList = presetFileStore.loadWorkflowPresets().chatOverrides
-        overrides = Dictionary(overridesList.map { ($0.presetID, $0) }, uniquingKeysWith: { _, new in new })
     }
 
     func clearPersistenceError() {

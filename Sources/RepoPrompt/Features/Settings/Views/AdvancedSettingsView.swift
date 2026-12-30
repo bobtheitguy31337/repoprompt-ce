@@ -1,5 +1,7 @@
+import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 import RepoPromptWorkspaceContext
 
 //
@@ -24,10 +26,10 @@ import SwiftUI
 struct AdvancedSettingsView: View {
     // MARK: - View Models
 
-    @ObservedObject var fileManager: WorkspaceFilesViewModel
-    @ObservedObject var promptViewModel: PromptViewModel
-    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
-    let windowState: WindowState
+    let fileManager: WorkspaceFilesViewModel
+    @Bindable var promptViewModel: PromptViewModel
+    private let globalSettings = GlobalSettingsStore.shared
+    let windowID: Int
 
     private var historyIdleThresholdDoubleBinding: Binding<Double> {
         Binding(
@@ -96,16 +98,6 @@ struct AdvancedSettingsView: View {
     ) {
         store(value)
         globalSettings.postFileSystemPreferencesDidChange(key: key)
-    }
-
-    init(
-        fileManager: WorkspaceFilesViewModel,
-        promptViewModel: PromptViewModel,
-        windowState: WindowState
-    ) {
-        self.fileManager = fileManager
-        self.promptViewModel = promptViewModel
-        self.windowState = windowState
     }
 
     var body: some View {
@@ -330,7 +322,7 @@ struct AdvancedSettingsView: View {
                 NotificationCenter.default.post(
                     name: .showKeyboardShortcutsSettingsTab,
                     object: nil,
-                    userInfo: ["windowID": windowState.windowID]
+                    userInfo: ["windowID": windowID]
                 )
             }
             .buttonStyle(CustomButtonStyle())

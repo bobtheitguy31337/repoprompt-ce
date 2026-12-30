@@ -1,15 +1,19 @@
 import Combine
 import Foundation
+import Observation
 import RepoPromptDomainRuntime
+import RepoPromptWorkspaceCore
 
 /// Library membership is a persisted choice, never inferred from a display name.
 protocol WorkspaceMenuItem {
     var id: UUID { get }
     var name: String { get }
+    var repoPaths: [String] { get }
     var lastUsed: Date { get }
     var isSystemWorkspace: Bool { get }
     var isHiddenInMenus: Bool { get }
     var isTemporaryWorkspace: Bool { get }
+    var consolidatedIntoWorkspaceID: UUID? { get }
 }
 
 extension WorkspaceModel: WorkspaceMenuItem {}
@@ -23,18 +27,23 @@ extension DomainWorkspaceMetadata: WorkspaceMenuItem {
     }
 }
 
+extension DomainWorkspaceCatalogEntry: WorkspaceMenuItem {
+    var workspaceColor: WorkspaceColor? {
+        color.flatMap(WorkspaceColor.init(rawValue:))
+    }
+
+    var isTemporaryWorkspace: Bool {
+        WorkspaceLibraryClassification.isTemporary(isEphemeral: isEphemeral, isSavedWorkspace: isSavedWorkspace, repoPaths: repoPaths)
+    }
+}
+
 enum WorkspaceLibraryClassification {
     static func isTemporary(isEphemeral: Bool, isSavedWorkspace: Bool?, repoPaths: [String]) -> Bool {
-        if isEphemeral { return true }
-        if let isSavedWorkspace { return !isSavedWorkspace }
-        return !repoPaths.isEmpty && repoPaths.allSatisfy { rawPath in
-            let path = URL(fileURLWithPath: (rawPath as NSString).expandingTildeInPath).standardizedFileURL.path
-            let components = URL(fileURLWithPath: path).pathComponents
-            return path.hasPrefix("/tmp/") || path.hasPrefix("/private/tmp/")
-                || path.hasPrefix(FileManager.default.temporaryDirectory.standardizedFileURL.path + "/")
-                || components.contains(".repoprompt-worktrees")
-                || zip(components, components.dropFirst()).contains { $0 == ".codex" && $1 == "worktrees" }
-        }
+        WorkspaceLifecycleKind.classify(
+            isEphemeral: isEphemeral,
+            isSavedWorkspace: isSavedWorkspace,
+            repoPaths: repoPaths
+        ) == .scratch
     }
 }
 
@@ -72,21 +81,31 @@ enum WorkspaceChooserQuery: Equatable {
         rawSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    func applying(to presentation: WorkspaceChooserPresentation) -> WorkspaceChooserPresentation {
-        guard case let .ready(catalog, refresh) = presentation else { return presentation }
-        let rows: [WorkspaceModel]
+    func candidates<Item: WorkspaceMenuItem>(in items: [Item]) -> [Item] {
         switch self {
-        case let .compact(maxRecent):
-            rows = Array(WorkspaceMenuPolicy.items(in: catalog.workspaces).prefix(maxRecent))
+        case .compact:
+            return WorkspaceMenuPolicy.items(in: items)
         case let .expanded(collection, _):
             let search = trimmedSearchText
-            rows = WorkspaceMenuPolicy.items(in: catalog.workspaces, query: .init(includeTemporary: true)).filter {
+            return WorkspaceMenuPolicy.items(in: items, query: .init(includeTemporary: true)).filter {
                 $0.isTemporaryWorkspace == (collection == .temporary)
                     && (
                         search.isEmpty || $0.name.localizedCaseInsensitiveContains(search)
                             || $0.repoPaths.contains { $0.localizedCaseInsensitiveContains(search) }
                     )
             }
+        }
+    }
+
+    func applying(to presentation: WorkspaceChooserPresentation) -> WorkspaceChooserPresentation {
+        guard case let .ready(catalog, refresh) = presentation else { return presentation }
+        let candidates = candidates(in: catalog.workspaces)
+        var rows = candidates.filter { catalog.openingAvailability(for: $0) == .available }
+        if case let .compact(maxRecent) = self { rows = Array(rows.prefix(maxRecent)) }
+        if rows.isEmpty, refresh == .current,
+           candidates.contains(where: { catalog.openingAvailability(for: $0) == nil })
+        {
+            return .loading
         }
         return .ready(.init(workspaces: rows, source: catalog.source), refresh: refresh)
     }
@@ -152,11 +171,11 @@ enum WorkspaceChooserPresentation: Equatable {
 }
 
 /// Stores full, current clearance witnesses without invalidating the chooser for witness-only reports.
-/// Healthy complete stamp-only updates still reach the subject, but do not invalidate the manager.
-/// Real changes retain @Published's synchronous preassignment delivery; newer reentrant writes win.
+/// Healthy complete stamp-only updates still reach the subject, but do not invalidate Observation.
+/// Real changes retain synchronous preassignment delivery; newer reentrant writes win.
 @MainActor
-@propertyWrapper
-final class WorkspaceChooserPublication {
+final class WorkspaceChooserPublication: Observation.Observable {
+    private let _$observationRegistrar = ObservationRegistrar()
     private var value: WorkspaceChooserPresentation
     private let publications: CurrentValueSubject<WorkspaceChooserPresentation, Never>
     private var writeGeneration: UInt64 = 0
@@ -166,47 +185,127 @@ final class WorkspaceChooserPublication {
         publications = CurrentValueSubject(wrappedValue)
     }
 
-    @available(*, unavailable, message: "Use on an ObservableObject instance")
-    var wrappedValue: WorkspaceChooserPresentation {
-        get { fatalError() }
-        set { fatalError() }
+    var current: WorkspaceChooserPresentation {
+        get {
+            _$observationRegistrar.access(self, keyPath: \.current)
+            return value
+        }
+        set {
+            writeGeneration += 1
+            let generation = writeGeneration
+            // Compare to the announced value, which can lead the getter during synchronous delivery.
+            if !publications.value.hasEquivalentUI(to: newValue) {
+                let invalidatesObservation = !publications.value.hasOnlyCompleteAuthorityStampChange(to: newValue)
+                defer {
+                    if invalidatesObservation {
+                        _$observationRegistrar.didSet(self, keyPath: \.current)
+                    }
+                }
+                if invalidatesObservation {
+                    _$observationRegistrar.willSet(self, keyPath: \.current)
+                    guard generation == writeGeneration else { return }
+                }
+                publications.send(newValue)
+                guard generation == writeGeneration else { return }
+                value = newValue
+            } else {
+                guard generation == writeGeneration else { return }
+                value = newValue
+            }
+        }
     }
 
-    var projectedValue: AnyPublisher<WorkspaceChooserPresentation, Never> {
-        Deferred { [self] in
+    var publisher: AnyPublisher<WorkspaceChooserPresentation, Never> {
+        publications.replayingCommittedValue(of: self) { $0.value }
+    }
+}
+
+private extension CurrentValueSubject where Failure == Never {
+    /// A silent witness change or a nested preassignment can leave the last emission
+    /// out of sync with storage. Seed each subscription from the owner at delivery time.
+    @MainActor
+    func replayingCommittedValue<Owner: AnyObject>(
+        of owner: Owner?,
+        read: @escaping @MainActor (Owner) -> Output
+    ) -> AnyPublisher<Output, Never> {
+        Deferred { [weak owner] in
             var initial = true
-            return publications.map { [weak self] publication in
-                // The subject's last emission may predate a silent witness update.
-                if initial {
-                    initial = false
-                    return self?.value ?? publication
-                }
-                return publication
-            }.eraseToAnyPublisher()
+            return self.map { [weak owner] publication in
+                guard initial else { return publication }
+                initial = false
+                guard let owner else { return publication }
+                return read(owner)
+            }
         }.eraseToAnyPublisher()
     }
+}
 
-    static subscript<Owner: ObservableObject>(
-        _enclosingInstance owner: Owner,
-        wrapped wrappedKeyPath: ReferenceWritableKeyPath<Owner, WorkspaceChooserPresentation>,
-        storage storageKeyPath: ReferenceWritableKeyPath<Owner, WorkspaceChooserPublication>
-    ) -> WorkspaceChooserPresentation where Owner.ObjectWillChangePublisher == ObservableObjectPublisher {
-        get { owner[keyPath: storageKeyPath].value }
-        set {
-            let storage = owner[keyPath: storageKeyPath]
-            storage.writeGeneration += 1
-            let generation = storage.writeGeneration
-            // Compare to the announced value, which can lead the getter during synchronous delivery.
-            if !storage.publications.value.hasEquivalentUI(to: newValue) {
-                if !storage.publications.value.hasOnlyCompleteAuthorityStampChange(to: newValue) {
-                    owner.objectWillChange.send()
-                }
-                guard generation == storage.writeGeneration else { return }
-                storage.publications.send(newValue)
-            }
-            guard generation == storage.writeGeneration else { return }
-            storage.value = newValue
-        }
+/// Combine event bridge for non-view consumers of `WorkspaceManagerViewModel`.
+/// Preserves synchronous preassignment (`willSet`) delivery for Combine subscribers.
+@MainActor
+final class WorkspaceManagerEventBus {
+    private weak var manager: WorkspaceManagerViewModel?
+    let chooserPublication = WorkspaceChooserPublication(wrappedValue: .loading)
+    private let workspacesSubject = CurrentValueSubject<[WorkspaceModel], Never>([])
+    private let activeWorkspaceIDSubject = CurrentValueSubject<UUID?, Never>(nil)
+    private let activeWorkspaceSwitchSubject = CurrentValueSubject<WorkspaceSwitchActivity?, Never>(nil)
+    private let domainWorkspaceAuthorityIssueSubject = CurrentValueSubject<DomainWorkspaceAuthorityIssue?, Never>(nil)
+
+    init(manager: WorkspaceManagerViewModel) {
+        self.manager = manager
+    }
+
+    var workspacesChanges: AnyPublisher<[WorkspaceModel], Never> {
+        workspacesSubject.replayingCommittedValue(of: manager) { $0.workspaces }
+    }
+
+    var activeWorkspaceIDChanges: AnyPublisher<UUID?, Never> {
+        activeWorkspaceIDSubject.replayingCommittedValue(of: manager) { $0.activeWorkspaceID }
+    }
+
+    var activeWorkspaceSwitchChanges: AnyPublisher<WorkspaceSwitchActivity?, Never> {
+        activeWorkspaceSwitchSubject.replayingCommittedValue(of: manager) { $0.activeWorkspaceSwitch }
+    }
+
+    var domainWorkspaceAuthorityIssueChanges: AnyPublisher<DomainWorkspaceAuthorityIssue?, Never> {
+        domainWorkspaceAuthorityIssueSubject.replayingCommittedValue(of: manager) { $0.domainWorkspaceAuthorityIssue }
+    }
+
+    var workspaceChooserPresentationChanges: AnyPublisher<WorkspaceChooserPresentation, Never> {
+        chooserPublication.publisher
+    }
+
+    var workspaceMetadataChanges: AnyPublisher<Void, Never> {
+        Publishers.Merge(
+            workspacesSubject.dropFirst().map { _ in () },
+            activeWorkspaceIDSubject.dropFirst().map { _ in () }
+        )
+        .eraseToAnyPublisher()
+    }
+
+    var workspaceSelectionOrSwitchChanges: AnyPublisher<Void, Never> {
+        Publishers.Merge3(
+            activeWorkspaceIDSubject.dropFirst().map { _ in () },
+            workspacesSubject.dropFirst().map { _ in () },
+            activeWorkspaceSwitchSubject.dropFirst().map { _ in () }
+        )
+        .eraseToAnyPublisher()
+    }
+
+    func sendWorkspaces(_ workspaces: [WorkspaceModel]) {
+        workspacesSubject.send(workspaces)
+    }
+
+    func sendActiveWorkspaceID(_ id: UUID?) {
+        activeWorkspaceIDSubject.send(id)
+    }
+
+    func sendActiveWorkspaceSwitch(_ activity: WorkspaceSwitchActivity?) {
+        activeWorkspaceSwitchSubject.send(activity)
+    }
+
+    func sendDomainWorkspaceAuthorityIssue(_ issue: DomainWorkspaceAuthorityIssue?) {
+        domainWorkspaceAuthorityIssueSubject.send(issue)
     }
 }
 
@@ -219,7 +318,11 @@ private extension WorkspaceChooserPresentation {
               case let .authority(rhsStamp) = rhs.source,
               lhsStamp.isComplete, rhsStamp.isComplete
         else { return false }
-        return lhs.workspaces == rhs.workspaces && lhsStamp != rhsStamp
+        return lhs.workspaces == rhs.workspaces
+            && lhs.openingTargets == rhs.openingTargets
+            && lhs.openingEvidence == rhs.openingEvidence
+            && lhs.unavailableDocuments == rhs.unavailableDocuments
+            && lhsStamp != rhsStamp
     }
 
     func hasEquivalentUI(to other: Self) -> Bool {
@@ -249,6 +352,20 @@ struct WorkspaceChooserCatalog: Equatable {
 
     var workspaces: [WorkspaceModel]
     let source: Source
+
+    var unavailableDocuments: Set<UUID> = []
+    var openingTargets: [UUID: WorkspaceOpeningAvailability.Target] = [:]
+    var openingEvidence: [WorkspaceOpeningAvailability.Target: WorkspaceOpeningAvailability] = [:]
+
+    func openingAvailability(for workspace: WorkspaceModel) -> WorkspaceOpeningAvailability? {
+        if unavailableDocuments.contains(workspace.id) { return .documentUnavailable }
+        guard let target = openingTargets[workspace.id] else { return .available }
+        return openingEvidence[target]
+    }
+
+    var selectableWorkspaces: [WorkspaceModel] {
+        workspaces.filter { openingAvailability(for: $0) == .available }
+    }
 
     /// Applies one admitted local mutation (`old` → `new`) to retained rows: touched IDs update or
     /// leave, locally added IDs join, and untouched rows (even if absent from both) are kept, so a

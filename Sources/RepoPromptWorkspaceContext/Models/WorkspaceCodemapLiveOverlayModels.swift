@@ -200,23 +200,6 @@ enum WorkspaceCodemapLiveCompletionDisposition: Sendable {
     case rejected(WorkspaceCodemapLiveCompletionRejection)
 }
 
-enum WorkspaceCodemapLiveUnavailableRejection: Equatable, Sendable {
-    case rootNotRegistered
-    case rootAuthorityInvalid
-    case pendingRequestMissing
-    case staleTicket
-    case catalogGenerationMismatch
-    case rootAuthorityMismatch
-    case contributionGenerationMismatch
-    case invalidReason
-}
-
-enum WorkspaceCodemapLiveUnavailableDisposition: Equatable, Sendable {
-    case accepted
-    case exactDuplicate
-    case rejected(WorkspaceCodemapLiveUnavailableRejection)
-}
-
 struct WorkspaceCodemapLiveManifestAdoptionTicket: Hashable, Sendable {
     let operationID: UUID
     let rootEpoch: WorkspaceCodemapRootEpoch
@@ -409,20 +392,24 @@ struct WorkspaceCodemapLiveFrozenArtifactHandle: Sendable {
     }
 
     func renderedCodemap(displayPath: String) throws -> WorkspaceCodemapArtifactRenderedCodemap? {
-        try state.withHandle(
+        let outcome = try state.withHandle(
             fileID: fileID,
-            retainedLeaseOwner: retainedLeaseOwner
-        ) { handle in
-            guard case let .ready(artifact) = handle.outcome else { return nil }
-            let text = CodeMapAPIContentFormatter.pathAndImportsBlock(
-                displayPath: displayPath,
-                imports: artifact.imports
-            ) + artifact.apiDescription
-            return WorkspaceCodemapArtifactRenderedCodemap(
-                text: text,
-                tokenCount: TokenCalculationService.estimateTokens(for: text)
-            )
-        } ?? nil
+            retainedLeaseOwner: retainedLeaseOwner,
+            { $0.outcome }
+        )
+        guard case let .ready(artifact)? = outcome else { return nil }
+
+        // Formatting the immutable snapshot must leave close() free to revoke the bundle.
+        let text = CodeMapAPIContentFormatter.pathAndImportsBlock(
+            displayPath: displayPath,
+            imports: artifact.imports
+        ) + artifact.apiDescription
+        let rendered = WorkspaceCodemapArtifactRenderedCodemap(
+            text: text,
+            tokenCount: TokenCalculationService.estimateTokens(for: text)
+        )
+        guard try state.contains(fileID: fileID) else { return nil }
+        return rendered
     }
 }
 

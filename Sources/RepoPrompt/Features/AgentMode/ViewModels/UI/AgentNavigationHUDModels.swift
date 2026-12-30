@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
@@ -362,9 +363,7 @@ enum AgentNavigationHUDSnapshotBuilder {
 
     @MainActor
     private static func currentWorkspaceArchivedItems(windowState: WindowState) -> [AgentNavigationHUDItem] {
-        guard let workspace = windowState.workspaceManager.activeWorkspace,
-              !workspace.isSystemWorkspace
-        else { return [] }
+        guard let workspace = windowState.workspaceManager.activeWorkspace else { return [] }
 
         let agentModeVM = windowState.agentModeViewModel
         return agentModeVM.archivedHUDSessionDescriptors(workspace.stashedTabs).map { descriptor in
@@ -411,10 +410,6 @@ enum AgentNavigationHUDSnapshotBuilder {
             .sorted(by: allAgentsSort)
     }
 
-    static func allAgentsSortedAndCapped(_ items: [AgentNavigationHUDItem], now: Date = Date()) -> [AgentNavigationHUDItem] {
-        Array(allAgentsSorted(items, now: now).prefix(allAgentsCap))
-    }
-
     private static func isIncludedInAllAgentsHUD(_ item: AgentNavigationHUDItem, now: Date) -> Bool {
         if item.runState?.isActive == true { return true }
         if item.attentionState != nil { return true }
@@ -442,9 +437,7 @@ enum AgentNavigationHUDSnapshotBuilder {
 
     @MainActor
     private static func currentWindowItems(windowState: WindowState) -> [AgentNavigationHUDItem] {
-        guard let workspace = windowState.workspaceManager.activeWorkspace,
-              !workspace.isSystemWorkspace
-        else {
+        guard let workspace = windowState.workspaceManager.activeWorkspace else {
             return []
         }
         let agentModeVM = windowState.agentModeViewModel

@@ -1,8 +1,11 @@
-import Combine
 import Foundation
+import Observation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
+import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
+import RepoPromptProviderQuota
 
 struct AgentExecutionLocationProps: Equatable {
     let tabID: UUID
@@ -20,9 +23,16 @@ struct AgentModelRouterPillProps: Equatable {
     let isAvailable: Bool
     let isRouting: Bool
     let disabledReason: String?
-    /// Usage balancing is independent of Jev; the router pill surfaces it as a badge.
     let routedModelDisplayName: String?
     var usageBalancing = false
+}
+
+struct AgentUsageBalancingPillProps: Equatable {
+    var isOn = false
+    var strategyTitle = ""
+    var movedModelDisplayName: String?
+    var lastReasonSummary: String?
+    var poolStatusSummary: String?
 }
 
 struct AgentAutoEffortPillProps: Equatable {
@@ -33,12 +43,72 @@ struct AgentAutoEffortPillProps: Equatable {
 }
 
 struct AgentRepromptPillProps: Equatable {
+    var enabledIntent = false
     var isOn = false
     var isAvailable = false
     var isPreparing = false
     var modelDisplayName: String?
     var unavailableReason: String?
     var dataDisclosure: [String] = []
+    var configuredModels: [AIModel] = []
+    var resolvedModel: AIModel?
+    var modelSelectionRaw = ""
+}
+
+struct AgentKeepAlivePillProps: Equatable {
+    let endpoint: DomainAgentSessionLinkEndpointIdentity
+    let enabled: Bool
+    let requiresOversight: Bool
+    let intervalSeconds: Int
+}
+
+struct AgentUsagePillInput: Equatable {
+    let target: ProviderQuotaSettingsTarget
+    let antigravityGroup: AntigravityUsageGroup?
+
+    static func resolve(
+        hasLoadedSession: Bool,
+        hasAvailableAgentProviders: Bool,
+        isGlobalModelRouterControllingFreshTask: Bool,
+        selectedAgent: AgentProviderKind,
+        isSelectedAgentAvailable: Bool,
+        selectedModelRaw: String
+    ) -> Self? {
+        guard hasLoadedSession,
+              hasAvailableAgentProviders,
+              !isGlobalModelRouterControllingFreshTask,
+              isSelectedAgentAvailable,
+              !selectedModelRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let target = ProviderQuotaSettingsTarget(agent: selectedAgent)
+        else { return nil }
+        let group: AntigravityUsageGroup? = target == .antigravity
+            ? AntigravityModelSpecifier(raw: selectedModelRaw).quotaGroup.flatMap(AntigravityUsageGroup.init(rawValue:))
+            : nil
+        return Self(target: target, antigravityGroup: group)
+    }
+}
+
+struct AgentCodexWindowProps: Equatable {
+    let sessionIdentity: ObjectIdentifier
+    let binding: AgentPersistentSessionBindingIdentity?
+    private let selectionRaw: String?
+    private let threadID: String?
+    let isBusy: Bool
+
+    var selection: CodexContextWindowPreferences.Selection? {
+        selectionRaw.flatMap(CodexContextWindowPreferences.Selection.init(rawValue:))
+    }
+
+    @MainActor
+    init?(_ session: AgentTabSession) {
+        guard session.selectedAgent == .codexExec, session.hasLoadedPersistedState,
+              session.operationAdmissionFailureMessage == nil else { return nil }
+        sessionIdentity = ObjectIdentifier(session)
+        binding = session.persistentSessionBindingIdentity
+        selectionRaw = session.codexContextWindowSelectionRaw
+        threadID = session.codexConversationID
+        isBusy = session.runState.isActive
+    }
 }
 
 struct AgentStatusPillsSnapshot: Equatable {
@@ -60,7 +130,11 @@ struct AgentStatusPillsSnapshot: Equatable {
     /// It lives in this snapshot so the pill row never has to observe the full view model; the link
     /// bridge owns the values and republishes them from authority change events.
     let monitor: AgentMonitorPillProps
+    var codexWindow: AgentCodexWindowProps?
+    var keepAlive: AgentKeepAlivePillProps?
     var reprompt = AgentRepromptPillProps()
+    var usageBalancing = AgentUsageBalancingPillProps()
+    var usagePill: AgentUsagePillInput?
 
     static let empty = AgentStatusPillsSnapshot(
         currentTabID: nil,
@@ -91,14 +165,36 @@ struct AgentStatusPillsSnapshot: Equatable {
     )
 }
 
+/// Status pills can still describe the old tab while the new one is being presented.
+struct AgentContextDrawerSession: Equatable {
+    let tabID: UUID?
+    let sessionID: UUID?
+
+    func sessionID(for presentedTabID: UUID?) -> UUID? {
+        guard let presentedTabID, tabID == presentedTabID else { return nil }
+        return sessionID
+    }
+}
+
+extension AgentStatusPillsSnapshot {
+    var drawerSession: AgentContextDrawerSession {
+        AgentContextDrawerSession(tabID: currentTabID, sessionID: activeAgentSessionID)
+    }
+}
+
 @MainActor
-final class AgentStatusPillsUIStore: ObservableObject {
-    var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
-    @Published private(set) var snapshot: AgentStatusPillsSnapshot
-    @Published private(set) var revision: UInt64 = 0
+@Observable
+final class AgentStatusPillsUIStore {
+    @ObservationIgnored var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
+    private(set) var snapshot: AgentStatusPillsSnapshot
+    /// Narrow drawer-session slice updated only when the tab/session pair changes,
+    /// so the presented context drawer never invalidates on unrelated pill updates.
+    private(set) var drawerSession: AgentContextDrawerSession
+    @ObservationIgnored private(set) var revision: UInt64 = 0
 
     init(snapshot: AgentStatusPillsSnapshot = .empty) {
         self.snapshot = snapshot
+        drawerSession = snapshot.drawerSession
     }
 
     func update(_ nextSnapshot: AgentStatusPillsSnapshot) {
@@ -109,6 +205,9 @@ final class AgentStatusPillsUIStore: ObservableObject {
             return
         }
         snapshot = nextSnapshot
+        if drawerSession != nextSnapshot.drawerSession {
+            drawerSession = nextSnapshot.drawerSession
+        }
         revision &+= 1
         #if DEBUG
             perfRecorder.recordStoreUpdate(

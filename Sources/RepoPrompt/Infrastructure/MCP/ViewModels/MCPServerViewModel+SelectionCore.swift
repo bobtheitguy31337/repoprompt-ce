@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptCodeMapCore
 import RepoPromptFileSystem
 import RepoPromptFoundation
 import RepoPromptSettingsCore
@@ -7,8 +8,6 @@ import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
 extension MCPServerViewModel {
-    nonisolated static let codeMapsGloballyDisabledMCPMessage = "Code Maps are globally disabled in Advanced Settings; codemap-only selection modes and get_code_structure are unavailable."
-
     @MainActor
     var codeMapsGloballyDisabledForMCP: Bool {
         promptVM.codeMapsGloballyDisabled
@@ -58,60 +57,6 @@ extension MCPServerViewModel {
         }
     }
 
-    /// Returns selection-aware workspace records for the resolved tab context snapshot.
-    @MainActor
-    func selectedRecordsForCurrentTabContext(
-        route routeResources: MCPHostRouteResources,
-        metadataOverride: MCPRequestMetadata? = nil,
-        lookupContextOverride: WorkspaceLookupContext? = nil
-    ) async throws -> [WorkspaceFileRecord] {
-        do {
-            let collections = try await selectionCollectionsForCurrentTabContext(
-                route: routeResources,
-                metadataOverride: metadataOverride,
-                lookupContextOverride: lookupContextOverride
-            )
-            return collections.selected.map(\.entry.file)
-        } catch let error as StabilizedSelectionReadSnapshotError {
-            throw MCPError.invalidParams(error.localizedDescription)
-        }
-    }
-
-    /// Returns the identifiers of files selected in the resolved tab context snapshot.
-    @MainActor
-    func selectedRecordIDsForCurrentTabContext(route routeResources: MCPHostRouteResources) async throws -> Set<UUID> {
-        let collections = try await selectionCollectionsForCurrentTabContext(route: routeResources)
-        var ids = Set(collections.selected.map(\.entry.file.id))
-        if effectiveMCPCodeMapUsage(promptVM.codeMapUsage) == .selected {
-            ids.formUnion(collections.codemap.map(\.entry.file.id))
-        }
-        return ids
-    }
-
-    @MainActor
-    func selectionCollections(
-        for context: MCPTabContextSnapshot,
-        codeMapUsageOverride: CodeMapUsage? = nil,
-        lookupContextOverride: WorkspaceLookupContext? = nil
-    ) async -> SelectionReplyAssembler.SelectionCollections {
-        let requestedUsage = codeMapUsageOverride ?? promptVM.codeMapUsage
-        let lookupContext: WorkspaceLookupContext = if let lookupContextOverride {
-            lookupContextOverride
-        } else {
-            await self.lookupContext(for: context)
-        }
-        let source = StoredSelectionSource(
-            stored: lookupContext.physicalizeSelection(context.selection),
-            codeMapUsage: effectiveMCPCodeMapUsage(requestedUsage)
-        )
-        return await SelectionReplyAssembler.collect(
-            from: source,
-            owner: self,
-            rootScope: lookupContext.rootScope,
-            lookupContext: lookupContext
-        )
-    }
-
     @MainActor
     func lookupContext(for context: MCPTabContextSnapshot) async -> WorkspaceLookupContext {
         if let authority = context.frozenFileToolAuthority,
@@ -134,60 +79,6 @@ extension MCPServerViewModel {
             ),
             store: promptVM.workspaceFileContextStore
         )
-    }
-
-    @MainActor
-    func selectionCollectionsForCurrentTabContext(
-        route routeResources: MCPHostRouteResources,
-        metadataOverride: MCPRequestMetadata? = nil,
-        lookupContextOverride: WorkspaceLookupContext? = nil
-    ) async throws -> SelectionReplyAssembler.SelectionCollections {
-        let metadata: MCPRequestMetadata = if let metadataOverride {
-            metadataOverride
-        } else {
-            await captureRequestMetadata()
-        }
-        let resolved = try resolveTabContextSnapshot(
-            route: routeResources,
-            from: metadata,
-            toolName: "selection",
-            startMirroring: false
-        )
-        let stabilized = try stabilizedSelectionReadSnapshot(resolved)
-        return await selectionCollections(
-            for: stabilized.snapshot,
-            lookupContextOverride: lookupContextOverride
-        )
-    }
-
-    @MainActor
-    func physicalSelectionForCurrentTabContext(
-        route routeResources: MCPHostRouteResources,
-        metadataOverride: MCPRequestMetadata? = nil,
-        lookupContextOverride: WorkspaceLookupContext? = nil
-    ) async throws -> StoredSelection {
-        do {
-            let metadata: MCPRequestMetadata = if let metadataOverride {
-                metadataOverride
-            } else {
-                await captureRequestMetadata()
-            }
-            let resolved = try resolveTabContextSnapshot(
-                route: routeResources,
-                from: metadata,
-                toolName: "selection",
-                startMirroring: false
-            )
-            let stabilized = try stabilizedSelectionReadSnapshot(resolved)
-            let lookupContext: WorkspaceLookupContext = if let lookupContextOverride {
-                lookupContextOverride
-            } else {
-                await self.lookupContext(for: stabilized.snapshot)
-            }
-            return lookupContext.physicalizeSelection(stabilized.snapshot.selection)
-        } catch let error as StabilizedSelectionReadSnapshotError {
-            throw MCPError.invalidParams(error.localizedDescription)
-        }
     }
 
     struct PathFormatter {
@@ -961,77 +852,6 @@ extension MCPServerViewModel {
             )
         }
 
-        /// Computes how a file would render under a given codemap usage mode
-        static func computeCopyPresetProjection(
-            autoRenderMode: String,
-            autoTokens: Int,
-            hasCodemap: Bool,
-            copyUsage: CodeMapUsage,
-            codemapTokens: Int
-        ) -> ToolResultDTOs.SelectedFileInfo.CopyPresetProjection? {
-            // Determine what renderMode would be under copy preset
-            let copyRenderMode: String
-            let copyTokens: Int
-            let copyOrigin: String?
-
-            switch copyUsage {
-            case .auto:
-                // Same as auto view - no projection needed
-                return nil
-
-            case .selected:
-                // Full/slice files with codemaps become codemaps
-                if autoRenderMode == "full" || autoRenderMode == "slice", hasCodemap {
-                    copyRenderMode = "codemap"
-                    copyTokens = codemapTokens
-                    copyOrigin = "selected_mode"
-                } else if autoRenderMode == "codemap" {
-                    // Already codemap, no change
-                    return nil
-                } else {
-                    // No codemap available, stays as is
-                    return nil
-                }
-
-            case .complete:
-                // Everything with a codemap becomes codemap
-                if hasCodemap, autoRenderMode != "codemap" {
-                    copyRenderMode = "codemap"
-                    copyTokens = codemapTokens
-                    copyOrigin = "complete_mode"
-                } else {
-                    return nil
-                }
-
-            case .none:
-                // Under 'none' mode, codemaps are disabled
-                if autoRenderMode == "codemap" {
-                    // Codemap-only files wouldn't appear - mark as hidden
-                    return ToolResultDTOs.SelectedFileInfo.CopyPresetProjection(
-                        tokens: 0,
-                        renderMode: "hidden",
-                        ranges: nil,
-                        codemapOrigin: nil
-                    )
-                } else {
-                    // Full/slice stays the same
-                    return nil
-                }
-            }
-
-            // Only return projection if it differs from auto view
-            if copyRenderMode == autoRenderMode, copyTokens == autoTokens {
-                return nil
-            }
-
-            return ToolResultDTOs.SelectedFileInfo.CopyPresetProjection(
-                tokens: copyTokens,
-                renderMode: copyRenderMode,
-                ranges: nil,
-                codemapOrigin: copyOrigin
-            )
-        }
-
         static func buildSelectedFilesReply(
             collections: SelectionCollections,
             formatter: PathFormatter,
@@ -1042,19 +862,7 @@ extension MCPServerViewModel {
             entryResultsByFileID: [UUID: PromptEntriesEvaluation.EntryResult]? = nil
         ) async -> ToolResultDTOs.SelectedFilesReply {
             var files: [ToolResultDTOs.SelectedFileInfo] = []
-            var totalTokens = 0
             var fileSlices: [ToolResultDTOs.FileSliceDTO] = []
-            var copyTotalTokens = 0
-            // Track user copy breakdown by content type
-            var copyContentTokens = 0
-            var copyCodemapTokens = 0
-
-            var fullCount = 0
-            var sliceCount = 0
-            var codemapCount = 0
-            var fullTokens = 0
-            var sliceTokens = 0
-            var codemapTokens = 0
 
             for entry in collections.selected {
                 let file = entry.file
@@ -1071,10 +879,7 @@ extension MCPServerViewModel {
                     tokens.fullTokens(for: entry.entry)
                 }
 
-                totalTokens += tokenCount
                 if hasSlices {
-                    sliceCount += 1
-                    sliceTokens += tokenCount
                     let dtoRanges = ranges.map { ToolResultDTOs.LineRangeDTO(range: $0) }
                     fileSlices.append(.init(
                         path: displayPath,
@@ -1082,9 +887,6 @@ extension MCPServerViewModel {
                         rootPath: metadata.rootPath,
                         pathWithinRoot: metadata.pathWithinRoot
                     ))
-                } else {
-                    fullCount += 1
-                    fullTokens += tokenCount
                 }
 
                 let rangesDTOs = hasSlices ? ranges.map { ToolResultDTOs.LineRangeDTO(range: $0) } : nil
@@ -1097,31 +899,7 @@ extension MCPServerViewModel {
                         for: file,
                         codemapPresentation: collections.codemapPresentation
                     )
-                    let hasCodemap = codemapTokenCount > 0
-                    copyPreset = computeCopyPresetProjection(
-                        autoRenderMode: autoRenderMode,
-                        autoTokens: tokenCount,
-                        hasCodemap: hasCodemap,
-                        copyUsage: copyUsage,
-                        codemapTokens: codemapTokenCount
-                    )
-                }
-
-                // Track copy total tokens and breakdown
-                if let cp = copyPreset {
-                    copyTotalTokens += cp.tokens
-                    // Track breakdown based on user preset render mode
-                    switch cp.renderMode {
-                    case "codemap":
-                        copyCodemapTokens += cp.tokens
-                    case "hidden":
-                        break // 0 tokens, nothing to add
-                    default: // "full", "slice"
-                        copyContentTokens += cp.tokens
-                    }
-                } else {
-                    copyTotalTokens += tokenCount
-                    copyContentTokens += tokenCount // Original mode is content (full/slice)
+                    copyPreset = .copyProjection(renderMode: autoRenderMode, usage: copyUsage, codemapTokens: codemapTokenCount)
                 }
 
                 files.append(
@@ -1152,41 +930,7 @@ extension MCPServerViewModel {
                 } else {
                     rawCodemapTokens
                 }
-                codemapCount += 1
-                codemapTokens += tokenCount
-                totalTokens += tokenCount
-
-                // For codemap files, compute copy preset projection
-                var copyPreset: ToolResultDTOs.SelectedFileInfo.CopyPresetProjection? = nil
-                if let copyUsage, copyUsage != .auto {
-                    // Under 'none' or 'selected' mode, codemap-only files wouldn't appear
-                    // Under 'complete' mode, same as auto for codemaps
-                    if copyUsage == .none || copyUsage == .selected {
-                        // Codemap-only files wouldn't be included under 'none' or 'selected' mode
-                        // Mark as hidden (0 tokens, "hidden" mode)
-                        copyPreset = ToolResultDTOs.SelectedFileInfo.CopyPresetProjection(
-                            tokens: 0,
-                            renderMode: "hidden",
-                            ranges: nil,
-                            codemapOrigin: nil
-                        )
-                    }
-                    // For 'complete' mode, codemap stays as codemap (no projection needed)
-                }
-
-                // Track copy total tokens and breakdown (codemap-only files under 'none' or 'selected' would be 0)
-                if let copyUsage {
-                    if copyUsage == .none || copyUsage == .selected {
-                        // File wouldn't appear under copy preset
-                        // Don't add to copyTotalTokens or breakdown
-                    } else {
-                        copyTotalTokens += tokenCount
-                        copyCodemapTokens += tokenCount
-                    }
-                } else {
-                    copyTotalTokens += tokenCount
-                    copyCodemapTokens += tokenCount
-                }
+                let copyPreset = ToolResultDTOs.SelectedFileInfo.CopyPresetProjection.copyProjection(renderMode: "codemap", usage: copyUsage ?? .auto, codemapTokens: tokenCount)
 
                 files.append(
                     ToolResultDTOs.SelectedFileInfo(
@@ -1203,98 +947,22 @@ extension MCPServerViewModel {
                 )
             }
 
-            let summary = ToolResultDTOs.SelectionSummary(
-                fullCount: fullCount,
-                sliceCount: sliceCount,
-                codemapCount: codemapCount,
-                fullTokens: fullTokens,
-                sliceTokens: sliceTokens,
-                codemapTokens: codemapTokens
-            )
-
-            var reply = ToolResultDTOs.SelectedFilesReply(
-                files: files,
-                totalTokens: totalTokens,
-                fileSlices: fileSlices.isEmpty ? nil : fileSlices,
-                summary: summary,
-                codeMapUsage: collections.codeMapUsage.rawValue
-            )
+            var reply = ToolResultDTOs.SelectedFilesReply.accounted(files: files, slices: fileSlices, usage: collections.codeMapUsage, copyUsage: copyUsage)
 
             // Populate user preset state indicators if provided
             if let state = userPresetState {
                 reply.userCopyCodeMapUsage = state.copyCodeMapUsage
                 reply.userChatCodeMapUsage = state.chatCodeMapUsage
                 // Use computed copy tokens if we have copy usage, otherwise use provided state
-                reply.userCopyTokens = copyUsage != nil ? copyTotalTokens : state.copyTokens
+                if copyUsage == nil { reply.userCopyTokens = state.copyTokens }
                 reply.userChatTokens = state.chatTokens
                 reply.normalizedCodeMapUsage = state.normalizedCodeMapUsage
-                // Include user copy breakdown if we computed projections
-                if copyUsage != nil {
-                    reply.userCopyContentTokens = copyContentTokens
-                    reply.userCopyCodemapTokens = copyCodemapTokens
-                }
-            } else if copyUsage != nil, copyUsage != .auto {
-                // Even without full state, include copy tokens if we computed projections
-                reply.userCopyCodeMapUsage = copyUsage?.rawValue
-                reply.userCopyTokens = copyTotalTokens
-                reply.userCopyContentTokens = copyContentTokens
-                reply.userCopyCodemapTokens = copyCodemapTokens
             }
-
-            // Build copy preset projection summary if projection config is provided
             if let projection {
-                // Compute projected tokens based on includeFiles flag
-                let projectedTokens: Int = if !projection.includeFiles {
-                    // Files not included - only codemaps if mode supports them
-                    projection.codeMapUsage == .none ? 0 : codemapTokens
-                } else {
-                    // Use the computed copy total tokens
-                    copyTotalTokens
-                }
-                reply.copyPresetProjection = ToolResultDTOs.CopyPresetProjectionSummaryDTO(
-                    codeMapUsage: projection.codeMapUsage.rawValue,
-                    includesFiles: projection.includeFiles,
-                    totalTokens: projectedTokens
-                )
+                reply.projectCopyPreset(includeFiles: projection.includeFiles, usage: projection.codeMapUsage)
             }
 
             return reply
-        }
-
-        static func buildSelectionReply(
-            collections: SelectionCollections,
-            includeBlocks: Bool,
-            display: FilePathDisplay,
-            formatter: PathFormatter,
-            tokens: TokenServices,
-            status: String,
-            extraInvalid: [String],
-            userPresetState: UserPresetState? = nil,
-            copyUsage: CodeMapUsage? = nil,
-            projection: MCPServerViewModel.CopyPresetProjectionConfig? = nil,
-            tokenStatsOverride: ToolResultDTOs.TokenStats? = nil
-        ) async -> ToolResultDTOs.SelectionReply {
-            let filesReply = await buildSelectedFilesReply(
-                collections: collections,
-                formatter: formatter,
-                tokens: tokens,
-                userPresetState: userPresetState,
-                copyUsage: copyUsage,
-                projection: projection
-            )
-
-            return await makeSelectionReply(
-                filesReply: filesReply,
-                collections: collections,
-                includeBlocks: includeBlocks,
-                display: display,
-                status: status,
-                extraInvalid: extraInvalid,
-                userPresetState: userPresetState,
-                tokens: tokens,
-                tokenStatsOverride: tokenStatsOverride,
-                pathProjection: formatter.projection
-            )
         }
 
         static func makeSelectionReply(
@@ -1422,78 +1090,6 @@ extension MCPServerViewModel {
                 }
             )
             return contentBlocks + codemapBlocks
-        }
-
-        /// Builds lightweight FileSliceDTO array from collections without token calculations.
-        /// Only produces entries for files with at least one slice.
-        static func buildFileSlices(
-            collections: SelectionCollections,
-            formatter: PathFormatter
-        ) async -> [ToolResultDTOs.FileSliceDTO] {
-            var slices: [ToolResultDTOs.FileSliceDTO] = []
-            slices.reserveCapacity(collections.selected.count)
-
-            for entry in collections.selected {
-                let file = entry.file
-                let ranges = entry.ranges ?? []
-                guard !ranges.isEmpty else { continue }
-
-                let displayPath = await formatter.displayPath(for: file)
-                let metadata = await pathMetadata(for: file, entry: entry.entry, formatter: formatter)
-                let dtoRanges = ranges.map { ToolResultDTOs.LineRangeDTO(range: $0) }
-                slices.append(.init(
-                    path: displayPath,
-                    ranges: dtoRanges,
-                    rootPath: metadata.rootPath,
-                    pathWithinRoot: metadata.pathWithinRoot
-                ))
-            }
-
-            return slices
-        }
-
-        /// Post-filter a SelectionReply for "codemaps" view.
-        static func applyViewFilter(_ reply: ToolResultDTOs.SelectionReply, view: String) -> ToolResultDTOs.SelectionReply {
-            guard view == "codemaps", let files = reply.files else { return reply }
-
-            let filteredFiles = files.filter { $0.renderMode == "codemap" }
-            let filteredPaths = Set(filteredFiles.map(\.path))
-            let filteredSlices = reply.fileSlices?.filter { filteredPaths.contains($0.path) }
-            let totalTokens = filteredFiles.reduce(0) { $0 + $1.tokens }
-
-            // Recompute a minimal summary for the filtered view to avoid confusing totals
-            let summary = ToolResultDTOs.SelectionSummary(
-                fullCount: 0,
-                sliceCount: 0,
-                codemapCount: filteredFiles.count,
-                fullTokens: 0,
-                sliceTokens: 0,
-                codemapTokens: totalTokens
-            )
-
-            return ToolResultDTOs.SelectionReply(
-                files: filteredFiles,
-                totalTokens: totalTokens,
-                status: reply.status,
-                invalidPaths: reply.invalidPaths,
-                // No content blocks for codemaps view
-                blocks: nil,
-                codeStructure: reply.codeStructure,
-                fileSlices: filteredSlices,
-                codemapAutoEnabled: reply.codemapAutoEnabled,
-                summary: summary,
-                codeMapUsage: reply.codeMapUsage,
-                // Preserve user preset state indicators
-                userCopyCodeMapUsage: reply.userCopyCodeMapUsage,
-                userChatCodeMapUsage: reply.userChatCodeMapUsage,
-                userCopyTokens: reply.userCopyTokens,
-                userChatTokens: reply.userChatTokens,
-                normalizedCodeMapUsage: reply.normalizedCodeMapUsage,
-                // Preserve workspace token stats (total breakdown stays the same even for filtered view)
-                tokenStats: reply.tokenStats,
-                tokenAccounting: reply.tokenAccounting,
-                copyPresetProjection: reply.copyPresetProjection
-            )
         }
     }
 

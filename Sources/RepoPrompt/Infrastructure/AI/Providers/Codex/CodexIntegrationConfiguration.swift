@@ -15,7 +15,6 @@ enum CodexIntegrationConfiguration {
     // per-tool timeout exemption.
     static let desiredToolTimeoutSeconds = MCPTimeoutPolicy.codexServerActiveTimeoutSeconds
     static let desiredSupportsParallelToolCalls = true
-    static let desiredToolOutputTokenLimit = 25000
 
     static let directOnlyToolNamespace = "mcp__RepoPromptCE"
 
@@ -85,13 +84,13 @@ enum CodexIntegrationConfiguration {
         let toolPolicy = switch context {
         case .agentRun, .discoverRun, .promptOnly:
             CodexOverrides.ToolPolicy(
-                toolOutputTokenLimit: desiredToolOutputTokenLimit,
+                toolOutputTokenLimit: CodexOverrides.desiredToolOutputTokenLimit,
                 shellToolEnabled: false,
                 webSearchRequestEnabled: false
             )
         case .terminal:
             CodexOverrides.ToolPolicy(
-                toolOutputTokenLimit: desiredToolOutputTokenLimit,
+                toolOutputTokenLimit: CodexOverrides.desiredToolOutputTokenLimit,
                 shellToolEnabled: nil,
                 webSearchRequestEnabled: nil
             )
@@ -129,36 +128,7 @@ enum CodexIntegrationConfiguration {
     }
 
     static func cliPathComponent(forNormalizedServerName name: String) -> String {
-        guard !name.isEmpty else { return "\"\"" }
-        if name.unicodeScalars.allSatisfy({ tomlBareKeyCharacters.contains($0) }) {
-            return name
-        }
-
-        var escaped = ""
-        escaped.reserveCapacity(name.count)
-        for scalar in name.unicodeScalars {
-            let character = Character(scalar)
-            switch character {
-            case "\"":
-                escaped.append("\\\"")
-            case "\\":
-                escaped.append("\\\\")
-            case "\n":
-                escaped.append("\\n")
-            case "\r":
-                escaped.append("\\r")
-            case "\t":
-                escaped.append("\\t")
-            default:
-                if scalar.value < 32 || scalar.value == 127 {
-                    escaped.append(String(format: "\\u%04X", scalar.value))
-                } else {
-                    escaped.append(character)
-                }
-            }
-        }
-
-        return "\"\(escaped)\""
+        CodexExecServerEntry.cliPathComponent(forNormalizedServerName: name)
     }
 
     static func mcpServerEntries() -> [ServerEntry] {
@@ -187,10 +157,6 @@ enum CodexIntegrationConfiguration {
         }
 
         return ordered
-    }
-
-    static func mcpServerNames() -> [String] {
-        mcpServerEntries().map(\.normalizedName)
     }
 
     /// Installs the RepoPrompt MCP server into RepoPrompt's isolated Codex config.
@@ -337,39 +303,6 @@ enum CodexIntegrationConfiguration {
             wasRepoPromptServerPresent: ensureResult.wasPresent,
             conflictMessage: nil
         )
-    }
-
-    static func configContainsRepoPrompt() -> Bool {
-        mcpServerEntries().contains {
-            $0.normalizedName == repoPromptMCPServerName
-        }
-    }
-
-    static func removeInstallEntry() {
-        fileLock.lock()
-        defer { fileLock.unlock() }
-
-        let fm = FileManager.default
-        let configURL = configURL()
-        guard fm.fileExists(atPath: configURL.path) else { return }
-        guard let content = try? String(contentsOf: configURL, encoding: .utf8) else { return }
-
-        var lines = splitTOMLLines(content)
-        let blocks = blockRanges(in: lines, whereHeaderMatches: isRepoPromptMCPServerHeader)
-        guard !blocks.isEmpty else { return }
-
-        removeBlockRanges(blocks, from: &lines)
-
-        while lines.last?.isEmpty == true {
-            lines.removeLast()
-        }
-
-        let final = lines.joined(separator: "\n")
-        do {
-            try final.write(to: configURL, atomically: true, encoding: .utf8)
-        } catch {
-            print("CodexIntegrationConfiguration – Failed to remove Codex entry: \(error)")
-        }
     }
 
     /// Ensures existing Codex CLI configs include the RepoPrompt MCP policy required by V5:
@@ -1153,7 +1086,7 @@ enum CodexIntegrationConfiguration {
         }
 
         // No valid global limit found; insert the desired default.
-        lines.insert("tool_output_token_limit = \(desiredToolOutputTokenLimit)", at: firstHeaderIndex)
+        lines.insert("tool_output_token_limit = \(CodexOverrides.desiredToolOutputTokenLimit)", at: firstHeaderIndex)
         return true
     }
 

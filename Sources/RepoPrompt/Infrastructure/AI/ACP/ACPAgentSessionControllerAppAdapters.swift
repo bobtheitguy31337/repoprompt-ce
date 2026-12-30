@@ -13,14 +13,17 @@ final class ACPAgentSessionAppHost: ACPAgentSessionHost, @unchecked Sendable {
     private var routingCleanupTail: Task<Void, Never>?
     private var resourceShutdownTask: Task<Void, Never>?
 
-    init(allowsModelCatalogPublication: Bool = true) {
+    private let discoveryRegistration: MCPRunRoutingCleanupReceipt?
+
+    init(allowsModelCatalogPublication: Bool = true, discoveryRegistration: MCPRunRoutingCleanupReceipt? = nil) {
+        self.discoveryRegistration = discoveryRegistration
         self.allowsModelCatalogPublication = allowsModelCatalogPublication
     }
 
-    fileprivate func routingProcessRegistration(runID: UUID, pid: pid_t) -> MCPRunRoutingProcessRegistration? {
+    fileprivate func routingProcessRegistration(runID: UUID, pid: pid_t, includeCompletedTurn: Bool) -> MCPRunRoutingProcessRegistration? {
         routingLock.withLock {
             guard resourceShutdownTask == nil, let origin = routingCleanupReceipt,
-                  origin.runID == runID, !origin.isConsumed else { return nil }
+                  origin.runID == runID, includeCompletedTurn || !origin.isConsumed else { return nil }
             return .init(receipt: origin, pid: pid)
         }
     }
@@ -183,13 +186,13 @@ final class ACPAgentSessionAppHost: ACPAgentSessionHost, @unchecked Sendable {
     func registerExpectedAgentPID(_ pid: pid_t, clientName: String, runID: UUID?) async {
         let origin = routingLock.withLock { (closed: resourceShutdownTask != nil, receipt: routingCleanupReceipt) }
         guard !origin.closed else { return }
-        await ServerNetworkManager.shared.registerExpectedAgentPID(pid, for: clientName, runID: runID, registration: origin.receipt)
+        await ServerNetworkManager.shared.registerExpectedAgentPID(pid, for: clientName, runID: runID, registration: origin.receipt ?? discoveryRegistration)
     }
 
     func clearExpectedAgentPID(_ pid: pid_t, clientName: String, runID: UUID?) async {
         let origin = routingLock.withLock { (closed: resourceShutdownTask != nil, receipt: routingCleanupReceipt) }
         guard !origin.closed else { return }
-        await ServerNetworkManager.shared.clearExpectedAgentPID(pid, for: clientName, runID: runID, registration: origin.receipt)
+        await ServerNetworkManager.shared.clearExpectedAgentPID(pid, for: clientName, runID: runID, registration: origin.receipt ?? discoveryRegistration)
     }
 
     func permissionIsAutoSelectable(optionID: String?, providerID: ACPProviderID) -> Bool {
@@ -220,10 +223,10 @@ final class ACPAgentSessionAppHost: ACPAgentSessionHost, @unchecked Sendable {
 }
 
 extension ACPAgentSessionController: MCPRunRoutingCleanupRetaining {
-    func routingProcessRegistration() -> MCPRunRoutingProcessRegistration? {
+    func routingProcessRegistration(includeCompletedTurn: Bool = false) -> MCPRunRoutingProcessRegistration? {
         guard let process = activeExpectedAgentPIDRegistration(),
               let host = hostForRoutingHandoff(expectedRunID: process.runID) as? ACPAgentSessionAppHost else { return nil }
-        return host.routingProcessRegistration(runID: process.runID, pid: process.pid)
+        return host.routingProcessRegistration(runID: process.runID, pid: process.pid, includeCompletedTurn: includeCompletedTurn)
     }
 
     func retainRoutingCleanup(_ receipt: MCPRunRoutingCleanupReceipt) -> Bool {

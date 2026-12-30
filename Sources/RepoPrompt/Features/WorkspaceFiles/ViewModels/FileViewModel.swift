@@ -1,6 +1,6 @@
 import AppKit
-import Combine
 import Foundation
+import RepoPromptCodeMapCore
 import RepoPromptFileSystem
 import RepoPromptFoundation
 import RepoPromptWorkspaceContext
@@ -179,7 +179,7 @@ struct DefaultApplicationOpener {
     }
 }
 
-class FileViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, Equatable, Hashable {
+class FileViewModel: Identifiable, FileSystemItemViewModel, Equatable, Hashable {
     // MARK: - Identity & paths
 
     let id: UUID
@@ -200,20 +200,20 @@ class FileViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, Eq
     let standardizedRootFolderPath: String
     let rootFolderName: String
 
-    // MARK: - Observable state (MainActor for UI updates)
+    // MARK: - State (MainActor for UI updates)
 
-    @Published private(set) var modificationDate: Date
-    @Published private(set) var isChecked: Bool
-    @Published private(set) var loadingState: LoadingState
-    @Published private(set) var cachedContent: String?
-    @Published private(set) var error: Error?
+    private(set) var modificationDate: Date
+    private(set) var isChecked: Bool
+    private(set) var loadingState: LoadingState
+    private(set) var cachedContent: String?
+    private(set) var error: Error?
 
     /// Preview content, limited for performance (lines/bytes).
-    @Published private(set) var previewContent: String?
+    private(set) var previewContent: String?
 
     /// SVG-safe preview snapshot with mode, truncation info, and content.
     /// Views should use this instead of directly accessing previewContent for SVG-aware rendering.
-    @Published private(set) var previewSnapshot: FilePreviewSnapshot?
+    private(set) var previewSnapshot: FilePreviewSnapshot?
 
     /// Notifies listeners whenever this file’s check state changes:
     /// (file, isChecked)
@@ -298,10 +298,10 @@ class FileViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, Eq
     private let stateCache: StateCache
 
     /// The last time we successfully loaded content (UI-facing).
-    @Published private(set) var lastLoadedDate: Date?
+    private(set) var lastLoadedDate: Date?
 
     /// Cached line counts for quick UI access
-    @Published private(set) var contentLineCount: Int? = nil
+    private(set) var contentLineCount: Int?
 
     // MARK: - Off-main content mirror (for zero MainActor hop reads)
 
@@ -343,9 +343,9 @@ class FileViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, Eq
         let lineCount: Int
     }
 
-    /// Reference to the file system service in charge of this file, retained for compatibility.
-    private weak var fileSystemService: FileSystemService?
-    private var contentProvider: (any FileViewModelContentProvider)?
+    /// Bound for the lifetime of the file. The Sendable provider retains its
+    /// own service policy, so a search needs neither a main actor hop nor a lock.
+    private let contentProvider: (any FileViewModelContentProvider)?
 
     /// Parent folder pointer for bubble-up state changes.
     weak var parentFolder: FolderViewModel?
@@ -423,7 +423,7 @@ class FileViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, Eq
             return FileSearchContentSnapshot(content: nil, contentRevision: nil, modificationDate: mtime, isFresh: false)
         }
 
-        guard let provider = await MainActor.run(body: { self.contentProvider }) else {
+        guard let provider = contentProvider else {
             let (mtime, _, _) = await stateCache.snapshot()
             return FileSearchContentSnapshot(content: nil, contentRevision: nil, modificationDate: mtime, isFresh: false)
         }
@@ -559,7 +559,6 @@ class FileViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, Eq
         loadingState = .notLoaded
         cachedContent = nil
         self.hierarchyLevel = hierarchyLevel
-        self.fileSystemService = fileSystemService
         if let contentProvider {
             self.contentProvider = contentProvider
         } else if let fileSystemService {
@@ -614,7 +613,6 @@ class FileViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, Eq
         loadingState = .notLoaded
         cachedContent = nil
         self.hierarchyLevel = hierarchyLevel
-        self.fileSystemService = fileSystemService
         if let contentProvider {
             self.contentProvider = contentProvider
         } else if let fileSystemService {
@@ -644,10 +642,6 @@ class FileViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, Eq
 
         // Thread-safe timestamp cache
         stateCache = StateCache(modificationDate: file.modificationDate)
-    }
-
-    private static func calculateRelativePath(fullPath: String, rootPath: String) -> String {
-        RelativePath.from(absolutePath: fullPath, rootPath: rootPath)
     }
 
     enum LoadingState {
@@ -693,38 +687,16 @@ class FileViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, Eq
         onCheckStateChanged?(self, newValue)
     }
 
-    /// Toggle the file’s checked state, then bubble that up to the parent folder.
-    @MainActor
-    func toggleIsChecked() {
-        let newValue = !isChecked
-        setIsChecked(newValue)
-    }
-
     @MainActor
     func setLoadingState(_ newState: LoadingState, content: String? = nil) {
-        loadingState = newState
+        if loadingState != newState {
+            loadingState = newState
+        }
     }
 
     @MainActor
     func setError(_ newError: Error?) {
         error = newError
-    }
-
-    @MainActor
-    func setFileSystemService(_ service: FileSystemService?) {
-        fileSystemService = service
-        contentProvider = service.map {
-            FileSystemServiceFileViewModelContentProvider(
-                service: $0,
-                relativePath: relativePath,
-                fallbackFullPath: standardizedFullPath
-            )
-        }
-    }
-
-    @MainActor
-    func setContentProvider(_ provider: (any FileViewModelContentProvider)?) {
-        contentProvider = provider
     }
 
     // MARK: - Primary content API (single-flight, retry-on-stale)
@@ -777,8 +749,8 @@ class FileViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, Eq
             // Capture state at start of I/O
             let (startMTime, _, startVersion) = await stateCache.snapshot()
 
-            // Resolve content provider off-main
-            let provider = await MainActor.run { self.contentProvider }
+            // Resolve content provider off-main without hopping to MainActor
+            let provider = contentProvider
             guard let provider else {
                 await MainActor.run {
                     self.loadingState = .error
@@ -987,16 +959,11 @@ class FileViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, Eq
         await contentStore.set(newContent)
     }
 
-    @MainActor
-    func updateLoadingState(_ newState: LoadingState) {
-        loadingState = newState
-    }
-
     // MARK: - Utilities
 
     func revealInFinder() {
         Task {
-            if let provider = await MainActor.run(body: { self.contentProvider }) {
+            if let provider = contentProvider {
                 let fullPath = await provider.fullPathForReveal()
                 let fileURL = URL(fileURLWithPath: fullPath)
                 NSWorkspace.shared.activateFileViewerSelecting([fileURL])
@@ -1011,35 +978,9 @@ class FileViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, Eq
         return await opener.open(fileURL)
     }
 
-    func copyContentsToPasteboard() {
-        Task {
-            if let content = await latestContent {
-                copyToPasteboard(content)
-            }
-        }
-    }
-
-    func copyRelativePathToPasteboard() {
-        copyToPasteboard(relativePath)
-    }
-
-    func copyFullPathToPasteboard() {
-        copyToPasteboard(fullPath)
-    }
-
-    func copyAbsolutePathToPasteboard() {
-        copyToPasteboard(standardizedFullPath)
-    }
-
     private func copyToPasteboard(_ value: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(value, forType: .string)
-    }
-
-    /// Returns the file extension (if any) based on the file's name.
-    var filExtension: String? {
-        let ext = (name as NSString).pathExtension
-        return ext.isEmpty ? nil : ext
     }
 
     /// Returns true if this file's extension supports codemap extraction.
@@ -1318,20 +1259,6 @@ class FileViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, Eq
 
     func hash(into hasher: inout Hasher) {
         hasher.combine(id)
-    }
-}
-
-extension FileViewModel {
-    typealias SliceSegment = WorkspaceSliceSegment
-    typealias SliceAssembly = WorkspaceSliceAssembly
-
-    func assembleContent(for ranges: [LineRange]?) async -> SliceAssembly? {
-        guard let content = await latestContent else { return nil }
-        return Self.buildSliceAssembly(from: content, ranges: ranges)
-    }
-
-    static func buildSliceAssembly(from content: String, ranges: [LineRange]?) -> SliceAssembly {
-        SliceAssemblyBuilder.build(from: content, ranges: ranges)
     }
 }
 

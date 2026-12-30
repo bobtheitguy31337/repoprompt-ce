@@ -45,6 +45,15 @@ actor ClaudeCompatibleNativeSessionAdapter: NativeAgentRuntimeControlling, MCPRu
         get async { await controller.hasTurnInFlight }
     }
 
+    func claimIdleRetirement() async -> (claim: AgentIdleRetirement.Claim, sessionID: String?)? {
+        guard shutdownTask == nil else { return nil }
+        return await controller.claimIdleRetirement()
+    }
+
+    var supportsCooperativeSteering: Bool {
+        get async { await controller.supportsCooperativeSteering }
+    }
+
     var events: AsyncStream<NativeAgentRuntimeEvent> {
         get async { await controller.events }
     }
@@ -117,6 +126,14 @@ actor ClaudeCompatibleNativeSessionAdapter: NativeAgentRuntimeControlling, MCPRu
         try await controller.sendUserMessage(text, configuration: configuration)
     }
 
+    func sendUserMessage(
+        _ text: String,
+        configuration: NativeAgentRuntimeConfigurationProof,
+        delivery: NativeAgentRuntimeUserMessageDelivery
+    ) async throws -> UUID {
+        try await controller.sendUserMessage(text, configuration: configuration, delivery: delivery)
+    }
+
     func sendUserMessage(_ text: String) async throws -> UUID {
         try await controller.sendUserMessage(text)
     }
@@ -184,8 +201,31 @@ actor ClaudeCompatibleNativeSessionAdapter: NativeAgentRuntimeControlling, MCPRu
         await task.value
     }
 
+    nonisolated func stagePermissionPolicy(_ policy: NativeAgentRuntimePermissionPolicy) -> UInt64? {
+        controller.stagePermissionPolicy(policy)
+    }
+
+    func applyStagedPermissionPolicy(revision: UInt64) async -> Bool {
+        guard shutdownTask == nil else { return false }
+        return await controller.applyStagedPermissionPolicy(revision: revision)
+    }
+
+    func autoApproveAdmittedPermissionRequest(
+        id: String,
+        admission: @Sendable (String) async -> NativeAgentRuntimePermissionAdmission
+    ) async -> Bool {
+        guard shutdownTask == nil else { return true }
+        return await controller.autoApproveAdmittedPermissionRequest(id: id, admission: admission)
+    }
+
     func respondToPermissionRequest(id: String, decision: AgentApprovalDecision) async {
+        guard shutdownTask == nil else { return }
         await controller.respondToPermissionRequest(id: id, decision: decision)
+    }
+
+    func respondToPermissionRequest(id: String, decision: AgentApprovalDecision, rememberExplicitSessionApproval: Bool) async {
+        guard shutdownTask == nil else { return }
+        await controller.respondToPermissionRequest(id: id, decision: decision, rememberExplicitSessionApproval: rememberExplicitSessionApproval)
     }
 
     static func streamResult(from providerResult: ClaudeCompatiblePluginStreamResult) -> AIStreamResult {

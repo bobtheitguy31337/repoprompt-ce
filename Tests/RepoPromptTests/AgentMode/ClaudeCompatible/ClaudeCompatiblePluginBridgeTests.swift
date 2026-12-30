@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptClaudeProvider
@@ -135,9 +136,7 @@ final class ClaudeCompatiblePluginBridgeTests: XCTestCase {
                 return XCTFail("Expected production SDK control request")
             }
             XCTAssertEqual(request.subtype, "can_use_tool")
-            let allow = ClaudeNativeProcessSessionController.allowPermissionResponsePayload(
-                pendingRequest: request.request, includeUpdatedPermissions: false
-            )
+            let allow = ClaudeNativeProcessSessionController.allowPermissionResponsePayload(pendingRequest: request.request)
             let encoded = try ClaudeSDKProtocolCodec.encodeControlResponseSuccess(requestID: request.requestID, response: allow)
             guard case let .controlResponse(response)? = try ClaudeSDKProtocolCodec.decodeLine(encoded) else {
                 return XCTFail("Expected production SDK allow response")
@@ -188,6 +187,43 @@ final class ClaudeCompatiblePluginBridgeTests: XCTestCase {
             availability: availability
         ))
         XCTAssertTrue(AgentModel.modelsForAgent(.claudeCode).contains(.claudeOpus55))
+    }
+
+    func testClaudeCodeCatalogExposesOpus56BetweenOpusLatestAndOpus55() {
+        let availability = AgentModelCatalog.AvailabilityContext(
+            claudeCodeAvailable: true,
+            codexAvailable: false,
+            openCodeAvailable: false
+        )
+        let options = AgentModelCatalog.options(for: .claudeCode, availability: availability)
+        var baseOrder: [String] = []
+        for option in options {
+            guard let base = ClaudeModelSpecifier(raw: option.rawValue).baseModel, !baseOrder.contains(base) else { continue }
+            baseOrder.append(base)
+        }
+        XCTAssertEqual(
+            baseOrder.filter { ["opus", "claude-opus-5-6", "claude-opus-5-5"].contains($0) },
+            ["opus", "claude-opus-5-6", "claude-opus-5-5"]
+        )
+
+        let opus56Options = options.filter { $0.rawValue.hasPrefix("claude-opus-5-6:") }
+        XCTAssertEqual(
+            opus56Options.map(\.rawValue),
+            ["low", "medium", "high", "xhigh", "max"].map { "claude-opus-5-6:\($0)" }
+        )
+        XCTAssertEqual(opus56Options.first?.displayName, "Opus 5.6 Low")
+        for option in opus56Options {
+            XCTAssertTrue(
+                AgentModelCatalog.isValid(rawModel: option.rawValue, for: .claudeCode, availability: availability),
+                option.rawValue
+            )
+            XCTAssertEqual(
+                AgentModel.resolvedModel(forRaw: option.rawValue, agentKind: .claudeCode),
+                .claudeOpus56,
+                option.rawValue
+            )
+        }
+        XCTAssertEqual(AgentModel.claudeOpus56.contextWindowTokens, 1_000_000)
     }
 
     func testClaudeCodeCatalogExposesSonnet55AndRestrictedMythos51() {
@@ -639,7 +675,8 @@ final class ClaudeCompatiblePluginBridgeTests: XCTestCase {
             XCTAssertEqual(sidebar.snapshot.displayUsageLabel, "Estimated")
             let fence = AgentTokenUsagePersist(promptTokens: 0, completionTokens: 0, contextCompacted: true)
             let unmeasured = AgentTokenUsagePersist(promptTokens: 42, completionTokens: 5)
-            let rows = try JSONDecoder().decode([AgentTokenUsagePersist].self, from: JSONEncoder().encode([old, fence, unmeasured]))
+            let rowsData = try JSONEncoder().encode([old, fence, unmeasured])
+            let rows = try JSONDecoder().decode([RepoPromptAgentRuntime.AgentTokenUsagePersist].self, from: rowsData)
             XCTAssertEqual(rows, [old, fence, unmeasured])
             XCTAssertEqual(rows.map(\.providerTotalTokens).reduce(0, +), 150_057, "A compaction fence is not billable usage")
             let pending = AgentSessionUsageRuntime.contextUsageFromClaudeProviderTokens(rows, modelContextWindow: nil)

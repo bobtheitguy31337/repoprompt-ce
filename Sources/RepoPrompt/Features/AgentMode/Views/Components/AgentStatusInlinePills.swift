@@ -1,13 +1,11 @@
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import SwiftUI
 
 struct AgentStagedSlashCommandPill: View {
     let staged: AgentStagedSlashCommandProps
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var accentColor: Color {
         staged.action == .setObjective ? .green : .secondary
@@ -56,10 +54,7 @@ struct AgentAutoEditGuidanceBubble: View {
     let runState: AgentSessionRunState
     let guidance: AgentModeViewModel.AutoEditPermissionGuidance
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var accentColor: Color {
         switch guidance.provider {

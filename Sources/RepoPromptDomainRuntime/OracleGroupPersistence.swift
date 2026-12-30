@@ -107,9 +107,6 @@ package actor DomainOracleConversationStore: OracleGroupStore, OracleArtifactSto
     }
 
     #if DEBUG
-        package func failNextSaves(_ count: Int) {
-            remainingForcedSaveFailures = count
-        }
 
         package func failNextTerminalStages(_ count: Int) {
             remainingForcedTerminalStageFailures = count
@@ -352,6 +349,15 @@ package actor DomainOracleConversationStore: OracleGroupStore, OracleArtifactSto
         owner: OracleConversationOwner,
         expectedRevision: UInt64
     ) async throws {
+        try await delete(groupID: groupID, owner: owner, expectedRevision: expectedRevision, validateDeletion: { _ in })
+    }
+
+    package func delete(
+        groupID: OracleGroupID,
+        owner: OracleConversationOwner,
+        expectedRevision: UInt64,
+        validateDeletion: @escaping @Sendable (OracleGroupDocument) throws -> Void
+    ) async throws {
         guard let group = try await load(groupID: groupID, owner: owner) else {
             throw OraclePersistenceError.notFound
         }
@@ -379,7 +385,8 @@ package actor DomainOracleConversationStore: OracleGroupStore, OracleArtifactSto
                 try files.deleteGroups(
                     [current],
                     from: allGroups,
-                    retainingArtifacts: self.artifactReservations.artifactIDs()
+                    retainingArtifacts: self.artifactReservations.artifactIDs(),
+                    validateDeletion: validateDeletion
                 )
             }
         }
@@ -421,14 +428,16 @@ package actor DomainOracleConversationStore: OracleGroupStore, OracleArtifactSto
 
     package func deleteAllGroups(
         ownerKind: String,
-        identifierPrefix: String
+        identifierPrefix: String,
+        validateDeletion: @escaping @Sendable (OracleGroupDocument) throws -> Void = { _ in }
     ) async throws {
-        try await deleteAllGroups {
+        try await deleteAllGroups(validateDeletion: validateDeletion) {
             $0.owner.kind == ownerKind && $0.owner.identifier.hasPrefix(identifierPrefix)
         }
     }
 
     private func deleteAllGroups(
+        validateDeletion: @escaping @Sendable (OracleGroupDocument) throws -> Void = { _ in },
         matching predicate: @escaping @Sendable (OracleGroupDocument) -> Bool
     ) async throws {
         let groups = try await perform { files in
@@ -457,7 +466,8 @@ package actor DomainOracleConversationStore: OracleGroupStore, OracleArtifactSto
                 try files.deleteGroups(
                     owned,
                     from: allGroups,
-                    retainingArtifacts: self.artifactReservations.artifactIDs()
+                    retainingArtifacts: self.artifactReservations.artifactIDs(),
+                    validateDeletion: validateDeletion
                 )
             }
         }
@@ -551,12 +561,6 @@ package actor DomainOracleConversationStore: OracleGroupStore, OracleArtifactSto
         }
     }
 
-    package func recoverInterruptedTransactions() async throws {
-        try await perform { files in
-            try files.withMutationLock { try files.recoverTransactions() }
-        }
-    }
-
     private func perform<T: Sendable>(
         _ body: @escaping @Sendable (OracleStorageFiles) throws -> T
     ) async throws -> T {
@@ -615,7 +619,8 @@ package enum OracleDebugRetention {
             guard source.exists(directory) else { return [] }
             var result: [Candidate] = []
             for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-                .filter({ $0.pathExtension == "json" }).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                .filter({ $0.pathExtension == "json" }).sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+            {
                 try checkCancellation()
                 do {
                     let group = try source.decodeGroup(from: url)
@@ -639,7 +644,8 @@ package enum OracleDebugRetention {
             var knownIDs = Set<OracleGroupID>()
             if release.exists(directory) {
                 for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-                    .filter({ $0.pathExtension == "json" }) {
+                    .filter({ $0.pathExtension == "json" })
+                {
                     try checkCancellation()
                     let bytes = try Data(contentsOf: url)
                     let group: OracleGroupDocument
@@ -672,12 +678,14 @@ package enum OracleDebugRetention {
                 try JSONEncoder().encode([group.owner.kind, group.owner.identifier, $0.publicChatID]).base64EncodedString()
             }
         }
-        let debugIDs = Set(debugCandidates.map { $0.document.group.id })
+        let debugIDs = Set(debugCandidates.map(\.document.group.id))
         var releaseIDs: [OracleGroupID: Int] = [:]
         var releaseAliases: [String: Int] = [:]
         for candidate in releaseCandidates {
             releaseIDs[candidate.document.group.id, default: 0] += 1
-            for alias in try memberAliases(candidate.document) { releaseAliases[alias, default: 0] += 1 }
+            for alias in try memberAliases(candidate.document) {
+                releaseAliases[alias, default: 0] += 1
+            }
         }
         // Reject all ambiguous release candidates rather than selecting a directory-order winner.
         releaseCandidates = try releaseCandidates.filter { candidate in
@@ -694,7 +702,7 @@ package enum OracleDebugRetention {
         for candidate in selected {
             let group = candidate.document
             try checkCancellation()
-            for (member, alias) in zip(group.members, try memberAliases(group)) {
+            for (member, alias) in try zip(group.members, memberAliases(group)) {
                 // Encode the tuple rather than concatenate potentially ambiguous identifiers.
                 guard aliases.insert(alias).inserted else { throw OraclePersistenceError.ambiguousMemberAlias }
                 entries.append(.init(owner: group.owner, publicChatID: member.publicChatID, groupID: group.group.id, laneIndex: member.laneID.index))
@@ -716,8 +724,8 @@ package enum OracleDebugRetention {
                 try write(candidate.source.loadArtifact(id), relative: "artifacts/\(id).blob")
             }
         }
-        // Recognized blobs follow selected references, not source directory membership.
-        // Opaque debug evidence survives; opaque release evidence stays in the source profile.
+        /// Recognized blobs follow selected references, not source directory membership.
+        /// Opaque debug evidence survives; opaque release evidence stays in the source profile.
         func copyOpaque(_ source: OracleStorageFiles, retain: Bool) throws {
             func visit(_ directory: URL, prefix: String = "") throws {
                 guard FileManager.default.fileExists(atPath: directory.path) else { return }
@@ -731,7 +739,7 @@ package enum OracleDebugRetention {
                     }
                     let parts = relative.split(separator: "/")
                     if parts.count == 2 {
-                        if (parts[0] == "groups" || parts[0] == "transactions"), url.pathExtension == "json" { continue }
+                        if parts[0] == "groups" || parts[0] == "transactions", url.pathExtension == "json" { continue }
                         let stem = url.deletingPathExtension().lastPathComponent
                         if parts[0] == "artifacts", url.pathExtension == "blob", stem.count == 64,
                            stem.allSatisfy({ "0123456789abcdef".contains($0) }) { continue }
@@ -817,7 +825,7 @@ private struct OracleStorageFiles: @unchecked Sendable {
     let root: URL
     let cancellation: DomainBlockingCancellation
     let mutationObserver: DomainOracleConversationStore.MutationObserver
-    var bootstrapCancellation: (() throws -> Void)? = nil
+    var bootstrapCancellation: (() throws -> Void)?
 
     private func checkCancellation() throws {
         try cancellation.check()
@@ -1012,7 +1020,7 @@ private struct OracleStorageFiles: @unchecked Sendable {
             guard turn.state == .terminal, turn.status == nil else { return turn }
             let status: OracleGroupStatus = if turn.results.first?.status != .completed {
                 .failed
-            } else if turn.results.allSatisfy({ $0.status == .completed }) && turn.warnings.isEmpty {
+            } else if turn.results.allSatisfy({ $0.status == .completed }), turn.warnings.isEmpty {
                 .completed
             } else {
                 .partialFailure
@@ -1213,7 +1221,8 @@ private struct OracleStorageFiles: @unchecked Sendable {
     func deleteGroups(
         _ removed: [OracleGroupDocument],
         from allGroups: [OracleGroupDocument],
-        retainingArtifacts reservedArtifacts: Set<String>
+        retainingArtifacts reservedArtifacts: Set<String>,
+        validateDeletion: (OracleGroupDocument) throws -> Void
     ) throws {
         let removedIDs = Set(removed.map(\.group.id))
         var index = try loadIndex()
@@ -1228,6 +1237,8 @@ private struct OracleStorageFiles: @unchecked Sendable {
         writes.append(contentsOf: removedArtifacts.map {
             .remove(relativePath: relative(artifactURL($0)))
         })
+        // Revalidate after the claims and index work, before the journal makes removal durable.
+        try removed.forEach(validateDeletion)
         try commit(writes)
     }
 

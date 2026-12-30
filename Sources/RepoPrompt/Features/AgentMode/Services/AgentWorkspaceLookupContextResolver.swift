@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
@@ -7,6 +8,21 @@ enum AgentSessionWorktreeBindingState: Equatable {
     case hydrated([AgentSessionWorktreeBinding])
     case unhydrated
     case unavailable
+
+    /// A lookup may hydrate a cold tab, but it cannot retry a failed restoration or
+    /// reauthorize retained bindings after a live session lost its loaded state.
+    @MainActor
+    static func lookupRefusal(for session: AgentTabSession) -> Self? {
+        let readiness = session.qualifiedRestorationReadiness
+        if readiness.terminalFailure != nil || readiness.isInterrupted { return .unavailable }
+        if readiness.isAuthoritative, !session.hasLoadedPersistedState { return .unhydrated }
+        return nil
+    }
+
+    @MainActor
+    static func current(for session: AgentTabSession) -> Self {
+        lookupRefusal(for: session) ?? (session.hasLoadedPersistedState ? .hydrated(session.worktreeBindings) : .unhydrated)
+    }
 
     var bindings: [AgentSessionWorktreeBinding]? {
         guard case let .hydrated(bindings) = self else { return nil }
@@ -141,10 +157,14 @@ enum AgentWorkspaceLookupContextResolver {
     static func requiredLookupContext(
         source: AgentWorkspaceLookupContextSource,
         visibleRoots: [WorkspaceRootRef],
-        store: WorkspaceFileContextStore
+        store: WorkspaceFileContextStore,
+        usesRetainedRoots: Bool = false
     ) async throws -> WorkspaceLookupContext {
         let capturedCanonicalRoots = Set(visibleRoots)
-        guard await Set(store.rootRefs(scope: .visibleWorkspace)) == capturedCanonicalRoots else {
+        let currentRoots = await Set(store.rootRefs(scope: usesRetainedRoots ? .allLoaded : .visibleWorkspace))
+        // The independent host supplies its exact lease, which can outlive the set of roots
+        // shown by a presenter. Ordinary callers must still agree with the visible root list.
+        guard usesRetainedRoots ? capturedCanonicalRoots.isSubset(of: currentRoots) : capturedCanonicalRoots == currentRoots else {
             throw AgentWorkspaceLookupContextResolutionError.unavailableProjection
         }
         guard let sessionID = source.activeAgentSessionID else {
@@ -207,7 +227,8 @@ enum AgentWorkspaceLookupContextResolver {
                 cached,
                 source: source,
                 visibleRoots: visibleRoots,
-                store: store
+                store: store,
+                usesRetainedRoots: usesRetainedRoots
             ) {
                 return cached
             }
@@ -240,7 +261,8 @@ enum AgentWorkspaceLookupContextResolver {
         _ lookupContext: WorkspaceLookupContext,
         source: AgentWorkspaceLookupContextSource,
         visibleRoots suppliedVisibleRoots: [WorkspaceRootRef]? = nil,
-        store: WorkspaceFileContextStore
+        store: WorkspaceFileContextStore,
+        usesRetainedRoots: Bool = false
     ) async -> Bool {
         guard !Task.isCancelled,
               let sessionID = source.activeAgentSessionID,
@@ -279,11 +301,25 @@ enum AgentWorkspaceLookupContextResolver {
             return false
         }
 
-        let sessionRootSnapshot = await store.sessionBoundRootScopeValidationSnapshot(
+        var authorizations: [WorkspaceSessionRootAuthorization] = []
+        authorizations.reserveCapacity(projection.boundRootsForMetadata.count)
+        for boundRoot in projection.boundRootsForMetadata {
+            guard let authorization = boundRoot.sessionRootAuthorization,
+                  authorization.sessionID == sessionID,
+                  authorization.root == boundRoot.physicalRoot
+            else { return false }
+            authorizations.append(authorization)
+        }
+        // A second owner can keep the physical root alive after this owner releases it.
+        // Validate the installed generation and the window's visible roots last, in one store turn.
+        guard let sessionRootSnapshot = await store.sessionBoundRootScopeValidationSnapshot(
             projection.lookupRootScope,
             expectedPhysicalRoots: projection.physicalRootRefs
-        )
-        guard !Task.isCancelled, let sessionRootSnapshot else { return false }
+        ), !Task.isCancelled else { return false }
+        guard await store.validateSessionRootAuthorizations(
+            authorizations,
+            expectedVisibleRoots: usesRetainedRoots ? nil : Set(visibleRoots)
+        ) == nil, !Task.isCancelled else { return false }
         return sessionRootSnapshot.isGenerationCurrent()
     }
 

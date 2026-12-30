@@ -69,7 +69,6 @@ package actor BootstrapSocketConnectionManager: MCPServerConnection {
     private var state: ConnectionStateSnapshot = .connecting
     private var isClosing = false
     private var handshakeComplete = false
-    private var clientCapabilities: MCP.Client.Capabilities?
     private var startupFailureTransportSnapshot: MCPTransportCloseSnapshot?
 
     package init(
@@ -117,7 +116,7 @@ package actor BootstrapSocketConnectionManager: MCPServerConnection {
         )
     }
 
-    package func start(approvalHandler: @escaping (MCP.Client.Info) async -> Bool) async throws {
+    package func start(approvalHandler: @escaping @Sendable (MCP.Client.Info) async -> Bool) async throws {
         startupFailureTransportSnapshot = nil
 
         // Start close-watch task to clean up when socket closes
@@ -150,11 +149,10 @@ package actor BootstrapSocketConnectionManager: MCPServerConnection {
             await registerHandlers()
 
             mcpConnectionLog("BootstrapSocketConnectionManager: starting MCP server...")
-            try await server.start(transport: transport) { [weak self] clientInfo, capabilities in
+            try await server.start(transport: transport) { [weak self] clientInfo, _ in
                 mcpConnectionLog("BootstrapSocketConnectionManager: received client info: \(clientInfo.name)")
                 guard let self else { throw MCPError.connectionClosed }
 
-                await recordClientCapabilities(capabilities)
                 let approved = await approvalHandler(clientInfo)
                 if !approved {
                     throw MCPError.connectionClosed
@@ -179,43 +177,6 @@ package actor BootstrapSocketConnectionManager: MCPServerConnection {
     package func startupFailureTransportCloseSnapshot() -> MCPTransportCloseSnapshot? {
         startupFailureTransportSnapshot
     }
-
-    package func supportsFormElicitation() -> Bool {
-        clientCapabilities?.elicitation?.form != nil
-    }
-
-    package func requestFormElicitation(
-        message: String,
-        requestedSchema: Elicitation.RequestSchema
-    ) async throws -> CreateElicitation.Result {
-        guard supportsFormElicitation(), !isClosing else {
-            throw MCPError.invalidRequest("Client did not negotiate form elicitation")
-        }
-        return try await server.requestElicitation(
-            message: message,
-            requestedSchema: requestedSchema,
-            mode: .form
-        )
-    }
-
-    package func cancelFormElicitation() async {
-        guard !isClosing else { return }
-        await parentManager.terminateConnection(
-            connectionID,
-            reason: .runCancelled,
-            message: "The pending elicitation was cancelled."
-        )
-    }
-
-    private func recordClientCapabilities(_ capabilities: MCP.Client.Capabilities) {
-        clientCapabilities = capabilities
-    }
-
-    #if DEBUG
-        package func debugFailNextExistingFDConnectBeforeReaderStart() async {
-            await transport.debugFailNextExistingFDConnectBeforeReaderStart()
-        }
-    #endif
 
     private func registerHandlers() async {
         await parentManager.registerHandlers(for: server, connectionID: connectionID)
@@ -351,6 +312,10 @@ package actor BootstrapSocketConnectionManager: MCPServerConnection {
 
     package func connectionState() -> ConnectionStateSnapshot {
         state
+    }
+
+    package func hasApprovedInitialization() -> Bool {
+        handshakeComplete && !isClosing && state == .ready
     }
 
     package func isViableForRetention() -> Bool {

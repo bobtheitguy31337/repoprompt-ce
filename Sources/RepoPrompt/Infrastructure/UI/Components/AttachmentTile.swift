@@ -1,4 +1,5 @@
 import AppKit
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import SwiftUI
 
@@ -11,10 +12,6 @@ enum AttachmentTileGeometry {
         case .strip: CGSize(width: 76, height: 52)
         case .chip: CGSize(width: 48, height: 48)
         }
-    }
-
-    var showsLabels: Bool {
-        self == .strip
     }
 
     var faceCornerRadius: CGFloat {

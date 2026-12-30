@@ -606,7 +606,6 @@ package enum EditFlowPerf {
             package static let providerLookupContextResolution: StaticString = "EditFlow.ReadFile.ProviderLookupContextResolution"
             package static let providerPathTranslation: StaticString = "EditFlow.ReadFile.ProviderPathTranslation"
             package static let providerReadEnvelope: StaticString = "EditFlow.ReadFile.ProviderReadEnvelope"
-            package static let providerReplyProjection: StaticString = "EditFlow.ReadFile.ProviderReplyProjection"
             package static let providerAutoSelect: StaticString = "EditFlow.ReadFile.ProviderAutoSelect"
             package static let providerValueEncoding: StaticString = "EditFlow.ReadFile.ProviderValueEncoding"
             package static let explicitIngressFreshnessWait: StaticString = "EditFlow.ReadFile.ExplicitIngressFreshnessWait"
@@ -993,13 +992,26 @@ package enum EditFlowPerf {
             let startNanoseconds: UInt64
         }
 
+        private protocol DebugCaptureActiveHintBacking: Sendable {
+            func load() -> Bool
+            func store(_ active: Bool)
+        }
+
         private final class DebugCaptureActiveHint {
             @available(macOS 15.0, *)
-            private final class AtomicStorage {
-                let value = Atomic(false)
+            private final class AtomicStorage: DebugCaptureActiveHintBacking {
+                private let value = Atomic(false)
+
+                func load() -> Bool {
+                    value.load(ordering: .acquiring)
+                }
+
+                func store(_ active: Bool) {
+                    value.store(active, ordering: .releasing)
+                }
             }
 
-            private let storage: AnyObject?
+            private let storage: (any DebugCaptureActiveHintBacking)?
 
             package init() {
                 if #available(macOS 15.0, *) {
@@ -1010,16 +1022,11 @@ package enum EditFlowPerf {
             }
 
             package func loadIfAvailable() -> Bool? {
-                if #available(macOS 15.0, *), let storage = storage as? AtomicStorage {
-                    return storage.value.load(ordering: .acquiring)
-                }
-                return nil
+                storage?.load()
             }
 
             package func store(_ active: Bool) {
-                if #available(macOS 15.0, *), let storage = storage as? AtomicStorage {
-                    storage.value.store(active, ordering: .releasing)
-                }
+                storage?.store(active)
             }
         }
 
@@ -1264,7 +1271,7 @@ package enum EditFlowPerf {
         }()
 
         package static var isEnabled: Bool {
-            environmentEnabled || UserDefaults.standard.bool(forKey: "editFlowPerfEnabled")
+            environmentEnabled || RuntimeDiagnosticFlag.editFlow.isEnabled
         }
 
         private static var shouldCaptureIntervals: Bool {

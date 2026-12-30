@@ -1,5 +1,7 @@
+import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 
 //
 //  AppearanceSettingsView.swift
@@ -12,15 +14,11 @@ import SwiftUI
 
 struct AppearanceSettingsView: View {
     // Appearance preferences are persisted in the JSON-backed GlobalSettingsStore.
-    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
+    private let globalSettings = GlobalSettingsStore.shared
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     /// Prompt view model for spell checking
-    @ObservedObject var promptViewModel: PromptViewModel
-
-    init(promptViewModel: PromptViewModel) {
-        self.promptViewModel = promptViewModel
-    }
+    @Bindable var promptViewModel: PromptViewModel
 
     private var appearanceModeBinding: Binding<AppearanceMode.RawValue> {
         Binding(
@@ -50,13 +48,6 @@ struct AppearanceSettingsView: View {
         Binding(
             get: { globalSettings.showDatesInMessageTimestamps() },
             set: { globalSettings.setShowDatesInMessageTimestamps($0) }
-        )
-    }
-
-    private var experimentalAttributedTextEditorBinding: Binding<Bool> {
-        Binding(
-            get: { globalSettings.experimentalAttributedTextEditor() },
-            set: { globalSettings.setExperimentalAttributedTextEditor($0) }
         )
     }
 
@@ -177,13 +168,6 @@ struct AppearanceSettingsView: View {
                                 .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
                                 .foregroundColor(.secondary)
                         }
-
-                        // Experimental toggle for the @-mention menu
-                        SettingToggle(
-                            title: "Enable @-Mention Menu (Experimental)",
-                            description: "Allows you to tag files directly in the compose prompt box using \"@file\" suggestions.",
-                            isOn: experimentalAttributedTextEditorBinding
-                        )
                     }
                 }
                 .padding(.horizontal, fontPreset.scaledClamped(16, max: 24))

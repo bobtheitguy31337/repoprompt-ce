@@ -1,7 +1,12 @@
 import AppKit
 import Combine
+import Observation
+import os
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
+import RepoPromptInstrumentation
 import RepoPromptSettingsCore
 import SwiftUI
 import XCTest
@@ -184,11 +189,7 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
             ComposeTabState(id: id(2), name: "Unrelated")
         ]
         let store = viewModel.ui.sessionSidebar
-        store.update(
-            searchText: "cafe",
-            visibleSessionCount: AgentModeViewModel.sessionSidebarPageSize,
-            archivedVisibleSessionCount: AgentModeViewModel.sessionSidebarArchivedPageSize
-        )
+        store.update(searchText: "cafe")
 
         let result = projection(viewModel, tabs: tabs, snapshot: store.snapshot)
 
@@ -378,11 +379,7 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         ]
         let store = viewModel.ui.sessionSidebar
         func filtered(_ text: String) -> Set<UUID> {
-            store.update(
-                searchText: text,
-                visibleSessionCount: AgentModeViewModel.sessionSidebarPageSize,
-                archivedVisibleSessionCount: AgentModeViewModel.sessionSidebarArchivedPageSize
-            )
+            store.update(searchText: text)
             return Set(projection(viewModel, tabs: tabs, snapshot: store.snapshot).filteredSessions.map(\.tabID))
         }
         XCTAssertEqual(filtered("is:pinned"), [id(1), id(3)])
@@ -397,76 +394,187 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         XCTAssertEqual(query.tokens, ["beta"])
     }
 
-    func testPinnedRowsAreExemptFromThePageCap() {
+    func testProjectionExposesAllActiveAndArchivedSessionsWithoutPaginationCap() {
+        let now = Date()
         let viewModel = makeViewModel()
-        let pinned = (1 ... 20).map { ComposeTabState(id: id($0), name: "Pinned \($0)", isPinned: true, pinnedOrder: $0) }
-        let unpinned = (21 ... 40).map { ComposeTabState(id: id($0), name: "Session \($0)") }
-        let result = projection(viewModel, tabs: pinned + unpinned, snapshot: viewModel.ui.sessionSidebar.snapshot)
+        let pinned = (1 ... 20).map {
+            ComposeTabState(id: id($0), name: "Pinned \($0)", lastModified: now.addingTimeInterval(TimeInterval(-$0)), isPinned: true, pinnedOrder: $0)
+        }
+        let unpinned = (21 ... 1050).map {
+            ComposeTabState(id: id($0), name: "Session \($0)", lastModified: now.addingTimeInterval(TimeInterval(-$0)))
+        }
+        let stashed = (2001 ... 2900).map { index in
+            StashedTab(
+                id: id(index),
+                tab: ComposeTabState(
+                    id: id(index + 1000),
+                    name: "Archived \(index)",
+                    lastModified: now.addingTimeInterval(TimeInterval(-index)),
+                    activeAgentSessionID: id(index + 5000)
+                ),
+                stashedAt: now.addingTimeInterval(TimeInterval(-index))
+            )
+        }
 
-        let paged = result.pagedSessions
-        XCTAssertEqual(paged.filter(\.isPinned).count, 20, "every pin is visible")
-        XCTAssertEqual(paged.count(where: { !$0.isPinned }), AgentModeViewModel.sessionSidebarPageSize)
-        XCTAssertEqual(result.effectiveVisibleSessionCount, paged.count)
+        let result = viewModel.sidebarListProjection(
+            workspaceID: nil,
+            composeTabs: pinned + unpinned,
+            stashedTabs: stashed,
+            currentTabID: pinned.first?.id,
+            sidebarSnapshot: viewModel.ui.sessionSidebar.snapshot,
+            archivedSessionsExpanded: true,
+            showComposeTabsWithoutAgentSessions: true
+        )
+
+        XCTAssertEqual(result.filteredSessions.count, 1050)
+        XCTAssertEqual(result.renderedActiveRows.count, 1050)
+        XCTAssertEqual(result.archivedSessionTabsForRows.count, 900)
+        XCTAssertEqual(result.renderedArchivedRows.count, 900)
+        XCTAssertEqual(result.renderedSelectionOrder.count, 1950)
     }
 
-    func testPinnedThreadAncestorsDoNotConsumeTheOrdinaryPageBudget() {
+    func testSessionSwitchReusesActiveAndArchivedProjectionCachesExceptWhenRevealingCollapsedBranch() {
+        let now = Date()
         let viewModel = makeViewModel()
-        let threadCount = AgentModeViewModel.sessionSidebarPageSize + 3
-        var tabs: [ComposeTabState] = []
-        var sessions: [UUID: AgentModeViewModel.TabSession] = [:]
-        var bindings: [UUID: UUID] = [:]
-        for thread in 0 ..< threadCount {
-            for level in 0 ..< 3 {
-                let tabID = id(1000 + thread * 3 + level)
-                let sessionID = id(2000 + thread * 3 + level)
-                tabs.append(ComposeTabState(id: tabID, name: "Thread \(thread) level \(level)", isPinned: level == 2))
-                let session = AgentModeViewModel.TabSession(tabID: tabID)
-                session.hasLoadedPersistedState = true
-                session.parentSessionID = level == 0 ? nil : id(2000 + thread * 3 + level - 1)
-                XCTAssertNotNil(viewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: session))
-                sessions[tabID] = session
-                bindings[tabID] = sessionID
+        let parentTabID = id(1)
+        let parentSessionID = id(101)
+        let childTabID = id(2)
+        let childSessionID = id(102)
+        let siblingTabID = id(3)
+        let siblingSessionID = id(103)
+        let olderTabID = id(4)
+        let olderSessionID = id(104)
+
+        let tabs = [
+            ComposeTabState(id: parentTabID, name: "Parent", lastModified: now, activeAgentSessionID: parentSessionID),
+            ComposeTabState(id: childTabID, name: "Child", lastModified: now.addingTimeInterval(-10), activeAgentSessionID: childSessionID),
+            ComposeTabState(id: siblingTabID, name: "Sibling", lastModified: now.addingTimeInterval(-20), activeAgentSessionID: siblingSessionID),
+            ComposeTabState(id: olderTabID, name: "Older", lastModified: now.addingTimeInterval(-3 * 86400), activeAgentSessionID: olderSessionID)
+        ]
+        for (index, tab) in tabs.enumerated() {
+            let session = AgentModeViewModel.TabSession(tabID: tab.id)
+            session.hasLoadedPersistedState = true
+            session.lastActivityAt = tab.lastModified
+            if index == 1 {
+                session.parentSessionID = parentSessionID
+            }
+            XCTAssertNotNil(viewModel.test_installPersistentSessionBinding(sessionID: tab.activeAgentSessionID, on: session))
+            viewModel.test_installLiveSession(session)
+        }
+        let stashed = [
+            StashedTab(
+                id: id(500),
+                tab: ComposeTabState(
+                    id: id(501),
+                    name: "Archived 1",
+                    lastModified: now,
+                    activeAgentSessionID: id(502)
+                ),
+                stashedAt: now
+            )
+        ]
+        let store = viewModel.ui.sessionSidebar
+        store.updateCalendarDay(now)
+
+        func project(currentTabID: UUID?) -> AgentModeViewModel.SidebarListProjection {
+            viewModel.sidebarListProjection(
+                workspaceID: nil,
+                composeTabs: tabs,
+                stashedTabs: stashed,
+                currentTabID: currentTabID,
+                sidebarSnapshot: store.snapshot,
+                archivedSessionsExpanded: true,
+                showComposeTabsWithoutAgentSessions: true
+            )
+        }
+
+        _ = project(currentTabID: parentTabID)
+        XCTAssertEqual(viewModel.test_sidebarListProjectionBuildCount, 1)
+        XCTAssertEqual(viewModel.test_archivedSidebarProjectionBuildCount, 1)
+
+        // Switching between visible top-level sessions reuses both active and archived projections.
+        _ = project(currentTabID: siblingTabID)
+        XCTAssertEqual(viewModel.test_sidebarListProjectionBuildCount, 1)
+        XCTAssertEqual(viewModel.test_archivedSidebarProjectionBuildCount, 1)
+
+        // Collapsing a thread rebuilds the active projection while reusing the archived projection.
+        store.setThreadCollapsed(true, for: .key(sessionID: parentSessionID, tabID: parentTabID))
+        let collapsedWhileSiblingActive = project(currentTabID: siblingTabID)
+        XCTAssertEqual(viewModel.test_sidebarListProjectionBuildCount, 2)
+        XCTAssertEqual(viewModel.test_archivedSidebarProjectionBuildCount, 1)
+        XCTAssertFalse(collapsedWhileSiblingActive.filteredSessions.contains(where: { $0.tabID == childTabID }))
+
+        // Switching between tabs outside the collapsed thread still reuses both projections.
+        _ = project(currentTabID: olderTabID)
+        XCTAssertEqual(viewModel.test_sidebarListProjectionBuildCount, 2)
+        XCTAssertEqual(viewModel.test_archivedSidebarProjectionBuildCount, 1)
+
+        // Selecting a child inside the collapsed thread invalidates the active projection so it is revealed.
+        let revealedChild = project(currentTabID: childTabID)
+        XCTAssertEqual(viewModel.test_sidebarListProjectionBuildCount, 3)
+        XCTAssertEqual(viewModel.test_archivedSidebarProjectionBuildCount, 1)
+        XCTAssertTrue(revealedChild.filteredSessions.contains(where: { $0.tabID == childTabID }))
+
+        // Collapsing Today makes sectionContainsActive depend on whether currentTabID is inside Today.
+        store.setSectionCollapsed(true, for: .dateBucket(.today))
+        let todayCollapsedOlderActive = project(currentTabID: olderTabID)
+        XCTAssertEqual(viewModel.test_sidebarListProjectionBuildCount, 4)
+        XCTAssertEqual(viewModel.test_archivedSidebarProjectionBuildCount, 1)
+        XCTAssertEqual(todayCollapsedOlderActive.renderedActiveRows.first(where: { $0.sectionID == .dateBucket(.today) })?.sectionContainsActive, false)
+
+        let todayCollapsedParentActive = project(currentTabID: parentTabID)
+        XCTAssertEqual(viewModel.test_sidebarListProjectionBuildCount, 5)
+        XCTAssertEqual(viewModel.test_archivedSidebarProjectionBuildCount, 1)
+        XCTAssertEqual(todayCollapsedParentActive.renderedActiveRows.first(where: { $0.sectionID == .dateBucket(.today) })?.sectionContainsActive, true)
+    }
+
+    func testDayBoundariesMatchCalendarBucketAcrossTodayYesterdayPreviousAndFuture() throws {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let utcNow = Date(timeIntervalSince1970: 1_790_683_200)
+
+        var saoPaulo = Calendar(identifier: .gregorian)
+        saoPaulo.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Sao_Paulo"))
+        // 2018-11-04 in America/Sao_Paulo had a midnight DST spring-forward (00:00 -> 01:00).
+        let dstDay = try XCTUnwrap(saoPaulo.date(from: DateComponents(year: 2018, month: 11, day: 4, hour: 12)))
+        let dayAfterDST = try XCTUnwrap(saoPaulo.date(from: DateComponents(year: 2018, month: 11, day: 5, hour: 12)))
+
+        for (calendar, now) in [(utc, utcNow), (saoPaulo, dstDay), (saoPaulo, dayAfterDST)] {
+            let boundaries = AgentSidebarDateSectionBucket.DayBoundaries(now: now, calendar: calendar)
+            let todayStart = calendar.startOfDay(for: now)
+            let yesterdayStart = try XCTUnwrap(boundaries.yesterdayStart)
+            let yesterdayMidday = try XCTUnwrap(calendar.date(byAdding: .day, value: -1, to: now))
+            let samples: [Date] = [
+                now.addingTimeInterval(86400),
+                now,
+                todayStart,
+                todayStart.addingTimeInterval(-1),
+                todayStart.addingTimeInterval(-3600),
+                yesterdayStart,
+                yesterdayStart.addingTimeInterval(-1),
+                todayStart.addingTimeInterval(-3 * 86400)
+            ]
+            for sample in samples {
+                let clamped = min(sample, now)
+                let expected: AgentSidebarDateSectionBucket = if calendar.isDate(clamped, inSameDayAs: now) {
+                    .today
+                } else if calendar.isDate(clamped, inSameDayAs: yesterdayMidday) {
+                    .yesterday
+                } else {
+                    .previous
+                }
+                XCTAssertEqual(
+                    boundaries.bucket(for: sample),
+                    expected,
+                    "DayBoundaries mismatch for \(sample) in \(calendar.timeZone.identifier) with now=\(now)"
+                )
+                XCTAssertEqual(
+                    AgentSidebarDateSectionBucket.bucket(for: sample, relativeTo: now, calendar: calendar),
+                    expected,
+                    "Static bucket mismatch for \(sample) in \(calendar.timeZone.identifier) with now=\(now)"
+                )
             }
         }
-        let ordinary = (0 ..< AgentModeViewModel.sessionSidebarPageSize + 4).map {
-            ComposeTabState(id: id(3000 + $0), name: "Ordinary \($0)")
-        }
-        tabs.append(contentsOf: ordinary)
-        let rows = AgentModeSidebarSessionBuilder(
-            allTabs: tabs, rowTabs: tabs, sessions: sessions, authoritativeSessionIDByTabID: bindings,
-            sessionIndex: [:], sessionListSortDates: [:], restoreBaseline: nil, mcpControlledTabIDs: []
-        ).build()
-        XCTAssertEqual(rows.filter(\.isPinned).map(\.depth), Array(repeating: 2, count: threadCount))
-        let paged = viewModel.pagedSidebarSessions(filteredSessions: rows, currentTabID: nil)
-        XCTAssertEqual(paged.filter(\.isPinned).count, threadCount, "every pin-bearing thread survives the page cap")
-        XCTAssertEqual(paged.count(where: { $0.depth < 2 && $0.sessionID != nil }), threadCount * 2)
-        XCTAssertEqual(paged.count(where: { $0.sessionID == nil }), AgentModeViewModel.sessionSidebarPageSize)
-        XCTAssertEqual(paged.count, threadCount * 3 + AgentModeViewModel.sessionSidebarPageSize)
-        let pinsOnly = viewModel.pagedSidebarSessions(filteredSessions: rows, currentTabID: nil, visibleSessionCount: 0)
-        XCTAssertEqual(pinsOnly.count, threadCount * 3, "even a zero ordinary budget retains pins and their ancestors")
-    }
-
-    func testOrdinarySiblingsCannotHideALaterPinnedThreadAndActiveRowsStillExpandThePage() {
-        let viewModel = makeViewModel()
-        let firstParent = row(tabID: id(1), title: "Parent one", sessionID: id(101))
-        let firstPin = row(tabID: id(2), title: "Pin one", isPinned: true, sessionID: id(102), parentSessionID: id(101), depth: 1)
-        let siblings = (0 ..< AgentModeViewModel.sessionSidebarPageSize + 3).map {
-            row(tabID: id(10 + $0), title: "Ordinary sibling \($0)", parentSessionID: id(101), depth: 1)
-        }
-        let secondParent = row(tabID: id(3), title: "Parent two", sessionID: id(103))
-        let secondPin = row(tabID: id(4), title: "Pin two", isPinned: true, sessionID: id(104), parentSessionID: id(103), depth: 1)
-        let rows = [firstParent, firstPin] + siblings + [secondParent, secondPin]
-        let paged = viewModel.pagedSidebarSessions(filteredSessions: rows, currentTabID: nil)
-        XCTAssertEqual(paged.map(\.tabID), [id(1), id(2)] + siblings.prefix(AgentModeViewModel.sessionSidebarPageSize).map(\.tabID) + [id(3), id(4)])
-        XCTAssertEqual(viewModel.effectiveSidebarVisibleSessionCount(filteredSessions: rows, currentTabID: nil), paged.count)
-        let pinsOnly = viewModel.pagedSidebarSessions(filteredSessions: rows, currentTabID: nil, visibleSessionCount: 0)
-        XCTAssertEqual(pinsOnly.map(\.tabID), [id(1), id(2), id(3), id(4)])
-        let expanded = viewModel.pagedSidebarSessions(filteredSessions: rows, currentTabID: siblings.last?.tabID)
-        XCTAssertEqual(expanded.map(\.tabID), rows.map(\.tabID), "active visibility still admits every preceding ordinary row")
-        XCTAssertEqual(
-            viewModel.effectiveSidebarVisibleSessionCount(filteredSessions: rows, currentTabID: siblings.last?.tabID),
-            expanded.count
-        )
     }
 
     func testSearchExpandsStoredCollapsedGroupsForRenderingSelectionAndNavigation() throws {
@@ -484,7 +592,7 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         viewModel.setSessionSidebarSearchText("matching")
         let result = projection(viewModel, tabs: tabs, snapshot: store.snapshot)
         let rendered = AgentSidebarDateSectionBuilder.renderedActiveRowsWithGroups(
-            for: result.pagedSessions, collapsedGroups: store.snapshot.collapsedSidebarGroups,
+            for: result.filteredSessions, collapsedGroups: store.snapshot.collapsedSidebarGroups,
             searchText: store.snapshot.searchText
         )
         XCTAssertEqual(Set(rendered.filter { !$0.hidesRow }.map(\.session.tabID)), [id(1), id(2)])
@@ -512,7 +620,7 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
             ComposeTabState(id: id(3), name: "In A", sidebarGroup: "A", sidebarGroupOrder: 0),
             ComposeTabState(id: id(4), name: "Also A", sidebarGroup: "A", sidebarGroupOrder: 0)
         ]
-        let rows = projection(viewModel, tabs: tabs, snapshot: viewModel.ui.sessionSidebar.snapshot).pagedSessions
+        let rows = projection(viewModel, tabs: tabs, snapshot: viewModel.ui.sessionSidebar.snapshot).filteredSessions
         let rendered = AgentSidebarDateSectionBuilder.renderedActiveRowsWithGroups(for: rows, collapsedGroups: [])
         XCTAssertEqual(rendered.compactMap(\.groupName), ["A", "B"])
         XCTAssertEqual(Set(rendered.prefix(2).map(\.session.tabID)), [id(3), id(4)])
@@ -523,6 +631,7 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         let groupA = collapsed.filter { $0.headerTitle == "A" }
         XCTAssertEqual(groupA.count, 1, "a collapsed group keeps one header carrier")
         XCTAssertEqual(groupA.first?.hidesRow, true)
+        XCTAssertEqual(collapsed.filter(\.isFirstHeader).map(\.headerTitle), ["A"])
 
         let ungroupedOnly = [rows.first { $0.tabID == id(1) }].compactMap(\.self)
         XCTAssertEqual(
@@ -532,6 +641,71 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
             ).map(\.id),
             "without groups the list is unchanged"
         )
+    }
+
+    func testUngroupedPinsLeadWithoutDuplicatingGroupedPinsDuringSearch() {
+        let viewModel = makeViewModel()
+        let tabs = [
+            ComposeTabState(id: id(1), name: "Ordinary"),
+            ComposeTabState(id: id(2), name: "Alpha", isPinned: true, sidebarGroup: "Team"),
+            ComposeTabState(id: id(3), name: "Beta", isPinned: true),
+            ComposeTabState(id: id(4), name: "Other")
+        ]
+        let store = viewModel.ui.sessionSidebar
+        store.toggleGroupCollapsed("Team")
+        viewModel.setSessionSidebarSearchText("a")
+        let result = projection(viewModel, tabs: tabs, snapshot: store.snapshot)
+        let rendered = AgentSidebarDateSectionBuilder.renderedActiveRowsWithGroups(
+            for: result.filteredSessions, collapsedGroups: store.snapshot.collapsedSidebarGroups,
+            searchText: store.snapshot.searchText, now: tabs[0].lastModified
+        )
+        XCTAssertEqual(rendered.map(\.session.tabID), [id(3), id(2), id(1)])
+        XCTAssertEqual(rendered.map(\.headerTitle), ["Pinned", "Team", "Today"])
+        XCTAssertEqual(rendered.map(\.isFirstHeader), [true, false, false])
+        XCTAssertEqual(result.renderedSelectionOrder, rendered.map { .active(tabID: $0.session.tabID) })
+        XCTAssertEqual(AgentModeViewModel.sidebarDisplayOrder(result.filteredSessions, collapsedGroups: ["Team"]).map(\.tabID), [id(3), id(1)])
+    }
+
+    func testParentShortcutsFollowPinnedSectionsAndEffectiveGroupVisibility() {
+        let viewModel = makeViewModel()
+        let tabs = [
+            ComposeTabState(id: id(1), name: "Gamma", activeAgentSessionID: id(101)),
+            ComposeTabState(id: id(2), name: "Alpha", isPinned: true, sidebarGroup: "Team", activeAgentSessionID: id(102)),
+            ComposeTabState(id: id(3), name: "Beta", isPinned: true, activeAgentSessionID: id(103))
+        ]
+        func nextParent(_ from: UUID, forward: Bool = true) -> UUID? {
+            viewModel.adjacentSidebarSessionTabID(
+                from: from, forward: forward, in: tabs, currentTabID: from, parentsOnly: true
+            )
+        }
+        XCTAssertEqual(nextParent(id(3)), id(2))
+        XCTAssertEqual(nextParent(id(2), forward: false), id(3))
+        viewModel.toggleSidebarGroupCollapsed("Team")
+        XCTAssertEqual(nextParent(id(3)), id(1))
+        viewModel.setSessionSidebarSearchText("a")
+        XCTAssertEqual(nextParent(id(3)), id(2))
+        viewModel.setSessionSidebarSearchText("Beta")
+        XCTAssertNil(nextParent(id(3)), "the only visible parent is already active")
+    }
+
+    func testPinnedSectionLeadsActiveAndPinnedTabs() {
+        let viewModel = makeViewModel()
+        let tabs = [
+            ComposeTabState(id: id(1), name: "Ordinary"),
+            ComposeTabState(id: id(2), name: "Important", isPinned: true)
+        ]
+        let store = viewModel.ui.sessionSidebar
+        store.markRunStateAttention(tabID: id(1), state: .failed)
+        store.markRunStateAttention(tabID: id(2), state: .failed)
+        for tab in [AgentSidebarTab.active, .pinned] {
+            store.setSidebarTab(tab)
+            let rows = projection(viewModel, tabs: tabs, snapshot: store.snapshot).filteredSessions
+            let rendered = AgentSidebarDateSectionBuilder.renderedActiveRowsWithGroups(
+                for: rows, collapsedGroups: [], now: tabs[0].lastModified
+            )
+            XCTAssertEqual(rendered.filter(\.showsHeader).map(\.headerTitle), tab == .active ? ["Pinned", "Today"] : ["Pinned"])
+            XCTAssertEqual(rendered.first?.session.tabID, id(2))
+        }
     }
 
     func testSelectionOrderFollowsGroupedVisibleRowsAndSkipsCollapsedGroups() {
@@ -549,6 +723,212 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         store.toggleGroupCollapsed("A")
         let collapsed = projection(viewModel, tabs: tabs, snapshot: store.snapshot).renderedSelectionOrder
         XCTAssertEqual(collapsed, [.active(tabID: id(1))], "rows of a collapsed group are not selectable (Cmd-A)")
+    }
+
+    func testSortModesAreNonDestructiveAndPreserveSavedManualRanks() {
+        let now = Date(timeIntervalSince1970: 1_790_683_200)
+        let viewModel = makeViewModel()
+        let tabs = [
+            ComposeTabState(id: id(1), name: "Zulu Pin", lastModified: now, isPinned: true, pinnedOrder: 1),
+            ComposeTabState(id: id(2), name: "Alpha Pin", lastModified: now.addingTimeInterval(-600), isPinned: true, pinnedOrder: 0),
+            ComposeTabState(id: id(3), name: "Unranked Newer Pin", lastModified: now.addingTimeInterval(-60), isPinned: true),
+            ComposeTabState(id: id(4), name: "Group Item B", lastModified: now, sidebarGroup: "Work", sidebarGroupOrder: 0, sidebarGroupItemOrder: 1),
+            ComposeTabState(id: id(5), name: "Group Item A", lastModified: now.addingTimeInterval(-300), sidebarGroup: "Work", sidebarGroupOrder: 0, sidebarGroupItemOrder: 0),
+            ComposeTabState(id: id(6), name: "Beta Ordinary", lastModified: now),
+            ComposeTabState(id: id(7), name: "Alpha Ordinary", lastModified: now.addingTimeInterval(-172_800))
+        ]
+        let store = viewModel.ui.sessionSidebar
+
+        // Default: Recent Activity sorts everything newest-first (ignoring stale pinnedOrder/groupItemOrder without erasing them).
+        XCTAssertEqual(store.snapshot.sortConfig, .default)
+        let recent = projection(viewModel, tabs: tabs, snapshot: store.snapshot)
+        XCTAssertEqual(recent.filteredSessions.map(\.tabID), [id(1), id(3), id(2), id(4), id(5), id(6), id(7)])
+        let recentRendered = AgentSidebarDateSectionBuilder.renderedActiveRowsWithSections(
+            for: recent.filteredSessions, sortConfig: store.snapshot.sortConfig, now: now
+        )
+        XCTAssertEqual(recentRendered.filter(\.showsHeader).map(\.headerTitle), ["Pinned", "Work", "Today", "Previous"])
+
+        // Name (A → Z): alphabetical within Pinned/Groups, and merges date buckets into a single Sessions section.
+        store.setSortMode(.name)
+        let byName = projection(viewModel, tabs: tabs, snapshot: store.snapshot)
+        XCTAssertEqual(byName.filteredSessions.map(\.tabID), [id(2), id(3), id(1), id(5), id(4), id(7), id(6)])
+        let nameRendered = AgentSidebarDateSectionBuilder.renderedActiveRowsWithSections(
+            for: byName.filteredSessions, sortConfig: store.snapshot.sortConfig, now: now
+        )
+        XCTAssertEqual(nameRendered.filter(\.showsHeader).map(\.headerTitle), ["Pinned", "Work", "Sessions"])
+
+        // Reversed Name (Z → A)
+        store.setSortReversed(true)
+        let byNameDesc = projection(viewModel, tabs: tabs, snapshot: store.snapshot)
+        XCTAssertEqual(byNameDesc.filteredSessions.map(\.tabID), [id(1), id(3), id(2), id(4), id(5), id(6), id(7)])
+
+        // Switching to Custom Order restores the exact saved manual ranks (with unranked pins by recency).
+        store.setSortMode(.custom)
+        XCTAssertFalse(store.snapshot.sortConfig.isReversed, "switching sort mode resets reversed direction")
+        let custom = projection(viewModel, tabs: tabs, snapshot: store.snapshot)
+        XCTAssertEqual(custom.filteredSessions.map(\.tabID), [id(2), id(1), id(3), id(5), id(4), id(6), id(7)])
+
+        // Needs Attention floats failed/waiting sessions first within each section.
+        store.markRunStateAttention(tabID: id(7), state: .failed)
+        store.markRunStateAttention(tabID: id(2), state: .waitingForUser)
+        store.setSortMode(.attention)
+        let attention = projection(viewModel, tabs: tabs, snapshot: store.snapshot)
+        XCTAssertEqual(attention.filteredSessions.prefix(3).map(\.tabID), [id(2), id(1), id(3)])
+        XCTAssertEqual(attention.filteredSessions.suffix(2).map(\.tabID), [id(7), id(6)])
+    }
+
+    func testDayRolloverReprojectsCollapsedSectionsAndSelectionTogether() throws {
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        let tomorrow = try XCTUnwrap(calendar.date(byAdding: .day, value: 1, to: today))
+        let vm = makeViewModel()
+        let store = vm.ui.sessionSidebar
+        store.updateCalendarDay(today)
+        let tabs = (1 ... 3).map { ComposeTabState(id: id($0), name: "Item \($0)", lastModified: today) }
+        store.setSectionCollapsed(true, for: .dateBucket(.today))
+        let before = projection(vm, tabs: tabs, snapshot: store.snapshot)
+        XCTAssertTrue(before.renderedSelectionOrder.isEmpty)
+        XCTAssertEqual(before.renderedActiveRows.count, 1)
+        XCTAssertEqual(before.renderedActiveRows.first?.hidesRow, true)
+        store.updateCalendarDay(tomorrow)
+        let after = projection(vm, tabs: tabs, snapshot: store.snapshot)
+        XCTAssertEqual(after.availableSectionIDs, [.dateBucket(.yesterday)])
+        XCTAssertEqual(after.renderedActiveRows.count, 3)
+        XCTAssertEqual(after.renderedSelectionOrder.count, 3)
+        store.setSectionCollapsed(true, for: .dateBucket(.yesterday))
+        XCTAssertTrue(projection(vm, tabs: tabs, snapshot: store.snapshot).renderedSelectionOrder.isEmpty)
+    }
+
+    func testOldestFirstAndAttentionNavigationFollowTheChosenDisplayOrder() {
+        let vm = makeViewModel()
+        let store = vm.ui.sessionSidebar
+        let tabs = [
+            ComposeTabState(id: id(1), name: "Bravo", lastModified: Date(timeIntervalSince1970: 100), activeAgentSessionID: id(101)),
+            ComposeTabState(id: id(2), name: "Alpha", lastModified: Date(timeIntervalSince1970: 300), activeAgentSessionID: id(102)),
+            ComposeTabState(id: id(3), name: "Zulu", lastModified: Date(timeIntervalSince1970: 200), activeAgentSessionID: id(103))
+        ]
+        store.setSortReversed(true)
+        let oldest = projection(vm, tabs: tabs, snapshot: store.snapshot)
+        XCTAssertEqual(oldest.filteredSessions.map(\.tabID), [id(1), id(3), id(2)])
+        store.setSortMode(.name)
+        for tab in tabs {
+            store.markRunStateAttention(tabID: tab.id, state: .completed)
+        }
+        XCTAssertEqual(vm.nextAttentionSidebarSessionTabID(from: id(2), in: tabs), id(1))
+        store.setSortReversed(true)
+        XCTAssertEqual(vm.nextAttentionSidebarSessionTabID(from: id(2), in: tabs), id(3))
+    }
+
+    func testAllSectionsCollapsePersistAndSuppressRedundantPinIndicators() {
+        let now = Date()
+        let calendar = Calendar.current
+        let viewModel = makeViewModel()
+        let tabs = [
+            ComposeTabState(id: id(1), name: "Pinned One", lastModified: now, isPinned: true),
+            ComposeTabState(id: id(2), name: "Pinned In Custom Group", lastModified: now, isPinned: true, sidebarGroup: "Pinned", sidebarGroupOrder: 0),
+            ComposeTabState(id: id(3), name: "Today One", lastModified: now),
+            ComposeTabState(id: id(4), name: "Previous One", lastModified: now.addingTimeInterval(-172_800))
+        ]
+        let store = viewModel.ui.sessionSidebar
+        store.markRunStateAttention(tabID: id(1), state: .failed)
+
+        // Built-in `.pinned` does not collide with a custom group literally named `"Pinned"`.
+        let encoded = AgentSidebarSectionID.encodeStorage([.pinned, .group("Pinned"), .dateBucket(.today), .overseers])
+        XCTAssertEqual(
+            AgentSidebarSectionID.decodeStorage(encoded),
+            [.pinned, .group("Pinned"), .dateBucket(.today), .overseers]
+        )
+
+        // Expanded: rows inside `.pinned` suppress inline pin icon; pinned row in custom group keeps it.
+        let expandedProj = projection(viewModel, tabs: tabs, snapshot: store.snapshot)
+        let expandedRendered = AgentSidebarDateSectionBuilder.renderedActiveRowsWithSections(
+            for: expandedProj.filteredSessions,
+            sortConfig: store.snapshot.sortConfig,
+            collapsedSections: store.snapshot.collapsedSections,
+            sectionSummaries: expandedProj.sectionSummaries,
+            currentTabID: id(1),
+            attentionTabIDs: Set(store.snapshot.attentionRunStateByTabID.keys),
+            now: now,
+            calendar: calendar
+        )
+        XCTAssertEqual(expandedRendered.first(where: { $0.session.tabID == id(1) })?.suppressesInlinePinIndicator, true)
+        XCTAssertEqual(expandedRendered.first(where: { $0.session.tabID == id(2) })?.suppressesInlinePinIndicator, false)
+
+        // Collapsing `.pinned` leaves `.group("Pinned")` expanded and reports hidden attention + active state on the header.
+        store.toggleSectionCollapsed(.pinned)
+        store.toggleSectionCollapsed(.dateBucket(.today))
+        let collapsedProj = projection(viewModel, tabs: tabs, snapshot: store.snapshot)
+        XCTAssertEqual(collapsedProj.renderedSelectionOrder, [.active(tabID: id(2)), .active(tabID: id(4))])
+
+        let collapsedRendered = AgentSidebarDateSectionBuilder.renderedActiveRowsWithSections(
+            for: collapsedProj.filteredSessions,
+            sortConfig: store.snapshot.sortConfig,
+            collapsedSections: store.snapshot.collapsedSections,
+            sectionSummaries: collapsedProj.sectionSummaries,
+            currentTabID: id(1),
+            attentionTabIDs: Set(store.snapshot.attentionRunStateByTabID.keys),
+            now: now,
+            calendar: calendar
+        )
+        let pinnedHeader = collapsedRendered.first { $0.sectionID == .pinned }
+        XCTAssertEqual(pinnedHeader?.isSectionCollapsed, true)
+        XCTAssertEqual(pinnedHeader?.hidesRow, true)
+        XCTAssertEqual(pinnedHeader?.sectionRowCount, 1)
+        XCTAssertEqual(pinnedHeader?.sectionAttentionCount, 1)
+        XCTAssertEqual(pinnedHeader?.sectionContainsActive, true)
+
+        let customPinnedGroupHeader = collapsedRendered.first { $0.sectionID == .group("Pinned") }
+        XCTAssertEqual(customPinnedGroupHeader?.isSectionCollapsed, false)
+        XCTAssertEqual(customPinnedGroupHeader?.hidesRow, false)
+
+        // Active search expands all sections temporarily without erasing saved collapsed sections.
+        viewModel.setSessionSidebarSearchText("One")
+        let searched = projection(viewModel, tabs: tabs, snapshot: store.snapshot)
+        XCTAssertEqual(Set(searched.renderedSelectionOrder), [.active(tabID: id(1)), .active(tabID: id(3)), .active(tabID: id(4))])
+        XCTAssertEqual(store.snapshot.collapsedSections, [.archived, .pinned, .dateBucket(.today)])
+    }
+
+    func testCollapsedSectionHidesRowsWhileLeavingOtherSectionsFullyVisible() {
+        let now = Date()
+        let viewModel = makeViewModel()
+        let todayTabs = (1 ... 12).map { index in
+            ComposeTabState(id: id(index), name: "Today \(index)", lastModified: now)
+        }
+        let previousTab = ComposeTabState(
+            id: id(99),
+            name: "Previous Item",
+            lastModified: now.addingTimeInterval(-3 * 86400)
+        )
+        let tabs = todayTabs + [previousTab]
+        let store = viewModel.ui.sessionSidebar
+        store.updateCalendarDay(now)
+
+        let expanded = viewModel.sidebarListProjection(
+            workspaceID: nil,
+            composeTabs: tabs,
+            stashedTabs: [],
+            currentTabID: nil,
+            sidebarSnapshot: store.snapshot,
+            archivedSessionsExpanded: false,
+            showComposeTabsWithoutAgentSessions: true
+        )
+        XCTAssertEqual(expanded.renderedActiveRows.count, 13)
+        XCTAssertTrue(expanded.renderedActiveRows.contains(where: { $0.session.tabID == id(99) }))
+
+        store.toggleSectionCollapsed(.dateBucket(.today))
+        let collapsed = viewModel.sidebarListProjection(
+            workspaceID: nil,
+            composeTabs: tabs,
+            stashedTabs: [],
+            currentTabID: nil,
+            sidebarSnapshot: store.snapshot,
+            archivedSessionsExpanded: false,
+            showComposeTabsWithoutAgentSessions: true
+        )
+        XCTAssertEqual(collapsed.renderedActiveRows.count, 2)
+        XCTAssertEqual(collapsed.renderedActiveRows.first(where: { $0.sectionID == .dateBucket(.today) })?.hidesRow, true)
+        XCTAssertEqual(collapsed.sectionSummaries[.dateBucket(.today)]?.rowCount, 12)
+        XCTAssertEqual(collapsed.renderedSelectionOrder, [.active(tabID: id(99))])
     }
 
     // MARK: - Helpers
@@ -618,6 +998,202 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         )
     }
 
+    func testSidebarSignaturesCompareContentAcrossIndependentWindows() {
+        let first = makeViewModel()
+        let second = makeViewModel()
+        var tab = ComposeTabState(id: id(1), name: "First", activeAgentSessionID: id(101))
+        let original = first.memoizedComposeTabMetadataSignatures(for: [tab]).box
+        tab.name = "Second"
+        let renamed = second.memoizedComposeTabMetadataSignatures(for: [tab]).box
+        XCTAssertNotEqual(original, renamed)
+        tab.name = "First"
+        let restored = second.memoizedComposeTabMetadataSignatures(for: [tab]).box
+        XCTAssertEqual(original, restored)
+        XCTAssertFalse(original === restored)
+    }
+
+    func testSidebarFingerprintTracksOnlyCurrentStoreContentsAndRealDateChanges() {
+        let model = makeViewModel()
+        let other = makeViewModel()
+        let workspace = WorkspaceModel(id: id(501), name: "Sidebar", repoPaths: [])
+        let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: workspace.id, activationEpoch: 1)
+        let tabs = [ComposeTabState(id: id(2), name: "T1", activeAgentSessionID: id(500))]
+        let first = entry(agentModelRaw: nil, parentSessionID: nil)
+        var renamed = first
+        renamed.name = "Different name"
+        model.test_installSessionIndexSnapshot([first.id: first], owner: owner, latestOwner: owner, activeWorkspace: workspace)
+        other.test_installSessionIndexSnapshot([renamed.id: renamed], owner: owner, latestOwner: owner, activeWorkspace: workspace)
+
+        let initial = model.makeSessionSidebarContentFingerprint(for: tabs)
+        let independent = other.makeSessionSidebarContentFingerprint(for: tabs)
+        XCTAssertEqual(initial.sessionIndexRevision, independent.sessionIndexRevision)
+        XCTAssertNotEqual(initial, independent)
+        model.sessionIndexStore.applyLocalUpsert(first)
+        let same = model.makeSessionSidebarContentFingerprint(for: tabs)
+        XCTAssertTrue(initial.tabMetadataSignaturesBox === same.tabMetadataSignaturesBox)
+        XCTAssertEqual(same, initial)
+
+        model.sessionIndexStore.applyLocalUpsert(renamed)
+        let afterRename = model.makeSessionSidebarContentFingerprint(for: tabs)
+        XCTAssertNotEqual(afterRename, initial)
+        XCTAssertEqual(afterRename.sessionListSortDatesRevision, initial.sessionListSortDatesRevision)
+        model.sessionIndexStore.setSortDate(Date(timeIntervalSince1970: 123), forTabID: first.tabID)
+        let afterDate = model.makeSessionSidebarContentFingerprint(for: tabs)
+        XCTAssertNotEqual(afterDate, afterRename)
+        XCTAssertEqual(afterDate.sessionIndexRevision, afterRename.sessionIndexRevision)
+    }
+
+    func testClearingAssistantOnlyChatRefreshesSidebarWithoutInventingASortDate() throws {
+        let model = makeViewModel()
+        model.test_setSuppressesAgentSessionPersistence(true)
+        let tabID = id(2)
+        let sessionID = id(600)
+        let tabs = [ComposeTabState(id: tabID, name: "T1", activeAgentSessionID: sessionID)]
+        let session = AgentModeViewModel.TabSession(tabID: tabID)
+        session.hasLoadedPersistedState = true
+        XCTAssertNotNil(model.test_installPersistentSessionBinding(sessionID: sessionID, on: session))
+        session.setItemsSilently([.assistant("Reply", sequenceIndex: 0)], reason: .testOverride)
+        model.test_installLiveSession(session)
+        model.syncSidebarUIState(refresh: true, reason: .metadataUpdated, sidebarTabs: tabs)
+        let initial = model.ui.sessionSidebar.snapshot
+        let before = try XCTUnwrap(projection(model, tabs: tabs, snapshot: initial).filteredSessions.first)
+        XCTAssertTrue(before.canStash)
+        XCTAssertEqual(before.title, "T1")
+        XCTAssertNil(model.sessionIndexStore.sessionListSortDates[tabID])
+
+        model.clearChat(tabID: tabID)
+
+        let snapshot = model.ui.sessionSidebar.snapshot
+        XCTAssertGreaterThan(snapshot.rowContentRevision, initial.rowContentRevision)
+        let after = try XCTUnwrap(projection(model, tabs: tabs, snapshot: snapshot).filteredSessions.first)
+        XCTAssertFalse(after.canStash)
+        XCTAssertEqual(after.title, "New Chat")
+        XCTAssertNil(model.sessionIndexStore.sessionListSortDates[tabID])
+        XCTAssertEqual(model.sessionIndexStore.ownerValidatedSessionListSortDatesRevision, 0)
+    }
+
+    func testSidebarTabSignatureMemoizationSkipsRecomputeOnUnchangedArraysAndUpdatesOnMutation() {
+        let now = Date()
+        let viewModel = makeViewModel()
+        let workspaceID = id(500)
+        viewModel.lastKnownWorkspaceSnapshot = WorkspaceModel(id: workspaceID, name: "MemoWS", repoPaths: [])
+        let store = viewModel.ui.sessionSidebar
+
+        var tabs = [
+            ComposeTabState(id: id(1), name: "Alpha", lastModified: now, activeAgentSessionID: id(101)),
+            ComposeTabState(id: id(2), name: "Beta", lastModified: now.addingTimeInterval(-60), activeAgentSessionID: id(102)),
+            ComposeTabState(id: id(3), name: "Draft", lastModified: now.addingTimeInterval(-120))
+        ]
+        let stashed = [
+            StashedTab(
+                id: id(201),
+                tab: ComposeTabState(id: id(11), name: "Archived One", lastModified: now.addingTimeInterval(-3600), activeAgentSessionID: id(111)),
+                stashedAt: now.addingTimeInterval(-300)
+            )
+        ]
+
+        // Initial projection computes signatures once for compose and stashed arrays.
+        let initial = viewModel.sidebarListProjection(
+            workspaceID: workspaceID,
+            composeTabs: tabs,
+            stashedTabs: stashed,
+            currentTabID: id(1),
+            sidebarSnapshot: store.snapshot,
+            archivedSessionsExpanded: false,
+            showComposeTabsWithoutAgentSessions: false
+        )
+        XCTAssertEqual(initial.filteredSessions.map(\.title), ["Alpha", "Beta"])
+        XCTAssertEqual(viewModel.test_sidebarComposeTabSignatureRecomputeCount, 1)
+        XCTAssertEqual(viewModel.test_sidebarStashedTabSignatureRecomputeCount, 1)
+
+        // Repeated calls with the same CoW buffers (including search/tab changes and direct sidebarSessions calls)
+        // must reuse the memoized signatures without recomputing.
+        _ = viewModel.sidebarSessions(for: tabs)
+        _ = viewModel.agentChatsSidebarSessions(for: tabs)
+        viewModel.setSessionSidebarSearchText("Al")
+        _ = viewModel.sidebarListProjection(
+            workspaceID: workspaceID,
+            composeTabs: tabs,
+            stashedTabs: stashed,
+            currentTabID: id(1),
+            sidebarSnapshot: store.snapshot,
+            archivedSessionsExpanded: true,
+            showComposeTabsWithoutAgentSessions: false
+        )
+        viewModel.setSessionSidebarSearchText("")
+        XCTAssertEqual(viewModel.test_sidebarComposeTabSignatureRecomputeCount, 1)
+        XCTAssertEqual(viewModel.test_sidebarStashedTabSignatureRecomputeCount, 1)
+
+        // Mutating an unrelated field (promptText) produces a new CoW buffer but preserves the
+        // sidebar signature box, so row projection cache still hits without rebuilding rows.
+        let rowBuildsBeforePromptEdit = viewModel.test_sidebarSessionRowsBuildCount
+        tabs[0].promptText = "updated prompt text only"
+        _ = viewModel.sidebarListProjection(
+            workspaceID: workspaceID,
+            composeTabs: tabs,
+            stashedTabs: stashed,
+            currentTabID: id(1),
+            sidebarSnapshot: store.snapshot,
+            archivedSessionsExpanded: false,
+            showComposeTabsWithoutAgentSessions: false
+        )
+        XCTAssertEqual(viewModel.test_sidebarComposeTabSignatureRecomputeCount, 2)
+        XCTAssertEqual(viewModel.test_sidebarStashedTabSignatureRecomputeCount, 1)
+        XCTAssertEqual(viewModel.test_sidebarSessionRowsBuildCount, rowBuildsBeforePromptEdit)
+
+        // Flipping `isForegroundAgentDraft` on an unbound tab must surface immediately even though
+        // the metadata signature fields did not change.
+        tabs[2].isForegroundAgentDraft = true
+        let withDraft = viewModel.sidebarListProjection(
+            workspaceID: workspaceID,
+            composeTabs: tabs,
+            stashedTabs: stashed,
+            currentTabID: id(3),
+            sidebarSnapshot: store.snapshot,
+            archivedSessionsExpanded: false,
+            showComposeTabsWithoutAgentSessions: false
+        )
+        XCTAssertEqual(withDraft.filteredSessions.map(\.tabID), [id(1), id(2), id(3)])
+
+        // Mutating a sidebar-visible field (name) replaces the signature box and updates rendered rows.
+        tabs[0].name = "Alpha Renamed"
+        let renamed = viewModel.sidebarListProjection(
+            workspaceID: workspaceID,
+            composeTabs: tabs,
+            stashedTabs: stashed,
+            currentTabID: id(1),
+            sidebarSnapshot: store.snapshot,
+            archivedSessionsExpanded: false,
+            showComposeTabsWithoutAgentSessions: false
+        )
+        XCTAssertEqual(renamed.filteredSessions.first?.title, "Alpha Renamed")
+
+        // Replace the stash with an equally long array while the same search stays active.
+        viewModel.setSessionSidebarSearchText("Revised")
+        let search = store.snapshot
+        func archivedTitles(_ input: [StashedTab]) -> [String] {
+            viewModel.sidebarListProjection(
+                workspaceID: workspaceID, composeTabs: tabs, stashedTabs: input, currentTabID: id(1),
+                sidebarSnapshot: search, archivedSessionsExpanded: true, showComposeTabsWithoutAgentSessions: false
+            ).archivedSessionTabsForRows.map(\.tab.name)
+        }
+        XCTAssertEqual(archivedTitles(stashed), [])
+        var revised = stashed
+        revised[0].tab.name = "Revised title"
+        XCTAssertEqual(archivedTitles(revised), ["Revised title"])
+        XCTAssertEqual(archivedTitles(stashed), [])
+
+        // A temporary empty projection in this workspace preserves the cache. A different
+        // workspace must release retained tab contents even when its arrays are empty.
+        _ = viewModel.memoizedComposeTabMetadataSignatures(for: [])
+        _ = archivedTitles([])
+        XCTAssertNotNil(viewModel.sidebarComposeTabSignaturesMemo)
+        XCTAssertNotNil(viewModel.sidebarStashedTabSignaturesMemo)
+        viewModel.lastKnownWorkspaceSnapshot = WorkspaceModel(id: id(501), name: "Next", repoPaths: [])
+        XCTAssertNil(viewModel.sidebarComposeTabSignaturesMemo)
+        XCTAssertNil(viewModel.sidebarStashedTabSignaturesMemo)
+    }
+
     private func makeViewModel() -> AgentModeViewModel {
         AgentModeViewModel(
             testWindowID: -991,
@@ -641,6 +1217,18 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
 /// process can render rows without delivering even a stationary control tap.
 @MainActor
 final class AgentSidebarRunningTapTests: XCTestCase {
+    func testFilterStripPreservesTopInsetAtEveryFontSize() {
+        for preset in FontScalePreset.allCases {
+            let metrics = AgentSidebarMetrics(preset: preset)
+            let host = NSHostingView(
+                rootView: AgentSidebarTabStrip(selection: .all, metrics: metrics, onSelect: { _ in })
+                    .padding(.top, metrics.topInset)
+                    .frame(width: AgentSidebarSizing.minWidth(for: preset) - 2 * metrics.gutter)
+            )
+            XCTAssertGreaterThanOrEqual(host.fittingSize.height, metrics.trackHeight + metrics.trackInset, "\(preset)")
+        }
+    }
+
     func testRenderedRowIdentitySurvivesAStationaryUpdate() throws {
         let rows = Self.sessions(now: Self.now)
         var updated = rows
@@ -689,12 +1277,12 @@ final class AgentSidebarRunningTapTests: XCTestCase {
 
     func testRenderedRowIdentitySurvivesASectionOrdinalChange() throws {
         let yesterday = Self.now.addingTimeInterval(-86400)
-        let pinned = Self.session(index: 0, activity: yesterday, isPinned: true)
+        let earlier = Self.session(index: 0, activity: yesterday)
         let today = Self.session(index: 1, activity: Self.now)
         let pressed = Self.session(index: 2, activity: yesterday.addingTimeInterval(-60))
-        let rows = [pinned, today, pressed]
+        let rows = [earlier, today, pressed]
         let updated = [
-            Self.session(index: 0, activity: Self.now.addingTimeInterval(5), isPinned: true),
+            Self.session(index: 0, activity: Self.now.addingTimeInterval(5)),
             today,
             pressed
         ]
@@ -732,10 +1320,22 @@ final class AgentSidebarRunningTapTests: XCTestCase {
         XCTAssertEqual(after.first?.groups.first?.rows.map(\.tabID), [parent.tabID, pressed.tabID])
 
         try Self.assertRowLifetime(before: rows, after: updated, pressedID: pressed.tabID)
+        try Self.assertRowLifetime(before: rows, after: updated, pressedID: pressed.tabID, style: .currentLazy)
         try Self.assertRowLifetime(
             before: rows, after: updated, pressedID: pressed.tabID,
             style: .sectionAndGroupAncestry, survives: false
         )
+    }
+
+    func testLazyVStackPreservesRenderedRowIdentityAcrossReordersAndRegrouping() throws {
+        let rows = Self.sessions(now: Self.now)
+        let pressedID = rows[3].tabID
+        let promotedID = try XCTUnwrap(rows.last?.tabID)
+        let reordered = Self.sessions(now: Self.now, promotedTabID: promotedID)
+        try Self.assertRowLifetime(before: rows, after: reordered, pressedID: pressedID, style: .currentLazy)
+
+        let selfPromoted = Self.sessions(now: Self.now, promotedTabID: pressedID)
+        try Self.assertRowLifetime(before: rows, after: selfPromoted, pressedID: pressedID, style: .currentLazy)
     }
 
     func testDateSectionIdentitySurvivesARunningResort() throws {
@@ -758,7 +1358,7 @@ final class AgentSidebarRunningTapTests: XCTestCase {
         let now = Self.now
         let yesterday = try XCTUnwrap(Self.calendar.date(byAdding: .day, value: -1, to: now))
         let rows = [
-            Self.session(index: 0, activity: yesterday, isPinned: true),
+            Self.session(index: 0, activity: yesterday),
             Self.session(index: 1, activity: now),
             Self.session(index: 2, activity: yesterday.addingTimeInterval(-60))
         ]
@@ -766,6 +1366,26 @@ final class AgentSidebarRunningTapTests: XCTestCase {
 
         XCTAssertEqual(sections.map(\.bucket), [.yesterday, .today, .yesterday])
         XCTAssertEqual(Set(sections.map(\.id)).count, sections.count)
+    }
+
+    func testSplitDateRunsShareTheCompleteCollapsedSectionSummary() throws {
+        let yesterday = try XCTUnwrap(Self.calendar.date(byAdding: .day, value: -1, to: Self.now))
+        let rows = [
+            Self.session(index: 0, activity: yesterday, isPinned: false),
+            Self.session(index: 1, activity: Self.now, isPinned: false),
+            Self.session(index: 2, activity: yesterday, isPinned: false)
+        ]
+        let key = AgentSidebarSectionID.dateBucket(.yesterday)
+        let plan = AgentSidebarDateSectionBuilder.renderedSectionPlan(
+            for: rows, collapsedSections: [key], currentTabID: rows[0].tabID,
+            attentionTabIDs: [rows[0].tabID], isRestoringBaseline: true,
+            now: Self.now, calendar: Self.calendar
+        )
+        let headers = plan.renderedRows.filter { $0.sectionID == key }
+        XCTAssertEqual(headers.map(\.session.tabID), [rows[0].tabID, rows[2].tabID])
+        XCTAssertEqual(plan.summaries[key], AgentSidebarSectionSummary(rowCount: 2, containsActive: true, attentionCount: 1))
+        XCTAssertEqual(headers.map(\.sectionRowCount), [2, 2])
+        XCTAssertTrue(headers.allSatisfy { $0.hidesRow && $0.sectionContainsActive && $0.sectionAttentionCount == 1 })
     }
 
     func testArchivedSectionIdentitySurvivesReorderingWithinADay() throws {
@@ -825,7 +1445,7 @@ final class AgentSidebarRunningTapTests: XCTestCase {
         )
         XCTAssertEqual(rendered.map(\.showsHeader), [true, true, false, true])
         XCTAssertEqual(rendered.map(\.isFirstHeader), [true, false, false, false])
-        XCTAssertEqual(rendered.map(\.headerTitle), ["Yesterday", "Today", "Today", "Previous"])
+        XCTAssertEqual(rendered.map(\.headerTitle), ["Pinned", "Today", "Today", "Previous"])
         XCTAssertEqual(rendered.map(\.session.depth), [0, 0, 1, 0])
         XCTAssertEqual(rendered.map(\.session.isPinned), [true, false, false, false])
     }
@@ -990,6 +1610,7 @@ final class AgentSidebarRunningTapTests: XCTestCase {
 private struct SidebarIdentityList: View {
     enum Style {
         case current
+        case currentLazy
         case firstRowSectionIdentity
         case sectionAndGroupAncestry
     }
@@ -998,29 +1619,47 @@ private struct SidebarIdentityList: View {
     let style: Style
 
     var body: some View {
-        VStack(spacing: 2) {
-            switch style {
-            case .current:
-                AgentSidebarKeyedRowList(
-                    items: AgentSidebarDateSectionBuilder.renderedActiveRows(for: sections),
-                    showsHeader: \.showsHeader,
-                    headerTitle: \.headerTitle,
-                    isFirstHeader: \.isFirstHeader
-                ) { item in
-                    SidebarIdentityRow(session: item.session)
+        switch style {
+        case .currentLazy:
+            ScrollView {
+                LazyVStack(spacing: 2) {
+                    AgentSidebarKeyedRowList(
+                        items: AgentSidebarDateSectionBuilder.renderedActiveRows(for: sections),
+                        showsHeader: \.showsHeader,
+                        headerTitle: \.headerTitle,
+                        isFirstHeader: \.isFirstHeader
+                    ) { item in
+                        SidebarIdentityRow(session: item.session)
+                    }
                 }
-            case .firstRowSectionIdentity:
-                // Before ebf21f155, a section was keyed by its first row.
-                // Recreate that changing ancestor even with today's builder.
-                ForEach(sections) { section in
-                    legacySection(section)
-                        .id(section.groups.first?.id)
-                }
-            case .sectionAndGroupAncestry:
-                // Stable day/ordinal sections alone still replace a row when
-                // its section ordinal or thread-group ancestry changes.
-                ForEach(sections) { section in
-                    legacySection(section)
+            }
+        case .current, .firstRowSectionIdentity, .sectionAndGroupAncestry:
+            VStack(spacing: 2) {
+                switch style {
+                case .current:
+                    AgentSidebarKeyedRowList(
+                        items: AgentSidebarDateSectionBuilder.renderedActiveRows(for: sections),
+                        showsHeader: \.showsHeader,
+                        headerTitle: \.headerTitle,
+                        isFirstHeader: \.isFirstHeader
+                    ) { item in
+                        SidebarIdentityRow(session: item.session)
+                    }
+                case .firstRowSectionIdentity:
+                    // Before ebf21f155, a section was keyed by its first row.
+                    // Recreate that changing ancestor even with today's builder.
+                    ForEach(sections) { section in
+                        legacySection(section)
+                            .id(section.groups.first?.id)
+                    }
+                case .sectionAndGroupAncestry:
+                    // Stable day/ordinal sections alone still replace a row when
+                    // its section ordinal or thread-group ancestry changes.
+                    ForEach(sections) { section in
+                        legacySection(section)
+                    }
+                case .currentLazy:
+                    EmptyView()
                 }
             }
         }
@@ -1195,9 +1834,11 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
 
     func testSessionSwitchReRendersOnlyTheTwoRowsWhoseSelectionChanged() async throws {
         let fixture = try await makeFixture()
-        XCTAssertGreaterThanOrEqual(
-            Set(renderedTitles).count, Self.rowCount,
-            "Sanity: the pin-exempt page must actually render every pinned row"
+        let initialRenderedCount = Set(renderedTitles).count
+        XCTAssertGreaterThan(initialRenderedCount, 0, "Sanity: the viewport must render visible rows")
+        XCTAssertLessThan(
+            initialRenderedCount, Self.rowCount,
+            "LazyVStack must virtualize offscreen rows instead of rendering all \(Self.rowCount) rows on mount"
         )
         // Warm both tabs: a first visit may legitimately capture live editor state into the tab.
         // The issue's acceptance target is a warm switch between already-visited sessions.
@@ -1207,9 +1848,12 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         }
         try await settle(fixture)
         let rowBuildsBefore = fixture.vm.test_sidebarSessionRowsBuildCount
+        let projectionBuildsBefore = fixture.vm.test_sidebarListProjectionBuildCount
+        let archivedProjectionBuildsBefore = fixture.vm.test_archivedSidebarProjectionBuildCount
         let rowContentRevisionBefore = fixture.vm.ui.sessionSidebar.snapshot.rowContentRevision
         let fingerprintBefore = fixture.vm.makeSessionSidebarContentFingerprint()
         renderedTitles = []
+        changedModelFields = []
 
         // The production chain (`.activeComposeTabChanged` → `onTabChanged` → `syncAllActiveUIState`)
         // runs the sidebar sync; the selected tab must not count as row content.
@@ -1228,6 +1872,14 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
             "A selection change is not row content and must not force a full row rebuild; changed: \(fingerprintDelta)"
         )
         XCTAssertEqual(fixture.vm.test_sidebarSessionRowsBuildCount, rowBuildsBefore)
+        XCTAssertEqual(
+            fixture.vm.test_sidebarListProjectionBuildCount, projectionBuildsBefore,
+            "Warm switch between uncollapsed top-level sessions must reuse the active projection cache"
+        )
+        XCTAssertEqual(
+            fixture.vm.test_archivedSidebarProjectionBuildCount, archivedProjectionBuildsBefore,
+            "Warm session switch must reuse the archived projection cache"
+        )
     }
 
     func testUnchangedSessionLinkNotificationsReRenderNoRows() async throws {
@@ -1279,6 +1931,37 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         )
     }
 
+    func testOffscreenOversightLinkChangeReRendersZeroViewportRows() async throws {
+        let fixture = try await makeFixture()
+        renderedTitles = []
+        changedModelFields = []
+        let observerID = try XCTUnwrap(fixture.tabs[Self.rowCount - 2].activeAgentSessionID)
+        let targetID = try XCTUnwrap(fixture.tabs[Self.rowCount - 1].activeAgentSessionID)
+        let actions = AgentSidebarActiveRowActions()
+        actions.bind(agentModeVM: fixture.vm, promptManager: fixture.state.promptManager)
+        let target = try XCTUnwrap(fixture.vm.agentChatsSidebarSessions(for: fixture.tabs).first { $0.sessionID == targetID })
+        let occurrence = AgentSidebarActiveOccurrenceID.canonical(target.id)
+        let prefetched = actions.resolveAndRecordOversightFacts(for: target, occurrenceID: occurrence)
+
+        let outcome = await AgentSessionLinkRuntimeBridge.shared.addMonitorLink(
+            observerSessionID: observerID, rawTargetSessionID: targetID.uuidString
+        )
+        guard case .added = outcome else { return XCTFail("Real bridge grant failed: \(outcome)") }
+        await AgentSessionLinkRuntimeBridge.shared.test_settleProjections()
+        await render(fixture, currentTabID: fixture.tabs[0].id)
+
+        XCTAssertEqual(
+            Set(renderedTitles), [],
+            "Oversight link changes affecting only offscreen virtualized rows must not re-render viewport rows"
+        )
+        XCTAssertFalse(actions.renderedOversightFactsChanged(), "Prefetching an offscreen row must not subscribe it to invalidation")
+        XCTAssertTrue(actions.recordRowAppeared(occurrenceID: occurrence, session: target, renderedFacts: prefetched))
+        let refreshed = actions.resolveAndRecordOversightFacts(for: target, occurrenceID: occurrence)
+        XCTAssertTrue(refreshed.role.hasMark)
+        XCTAssertFalse(actions.renderedOversightFactsChanged())
+        actions.recordRowDisappeared(occurrenceID: occurrence)
+    }
+
     /// The verbatim Copy Session ID fallback revalidates the row's identity at click time, and the
     /// preparation task re-keys on its live preconditions rather than only the session ID.
     func testCopyFallbackRevalidatesAndPreparationKeyTracksPreconditions() async throws {
@@ -1321,6 +2004,8 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
     /// row model, so only the calendar day-change notification can relabel "Today" as "Yesterday".
     func testCalendarDayChangeRelabelsDateHeadersWithoutOtherUpdates() async throws {
         let fixture = try await makeFixture()
+        fixture.state.promptManager.setComposeTabPinned(false, for: fixture.tabs[0].id)
+        try await settle(fixture)
         var headers: [String] = []
         AgentSidebarRowRenderProbe.onActiveRowsRendered = { rows in
             headers = rows.filter(\.showsHeader).map(\.headerTitle)
@@ -1331,7 +2016,7 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         }
         fixture.vm.ui.sessionSidebar.refresh()
         await render(fixture, currentTabID: fixture.tabs[0].id)
-        XCTAssertEqual(headers.first, "Today", "Precondition: fixture rows were active today")
+        XCTAssertEqual(headers, ["Pinned", "Today"])
 
         let calendar = Calendar.current
         let tomorrow = try XCTUnwrap(calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: Date())))
@@ -1340,12 +2025,12 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         // A list re-render after midnight still buckets against the held anchor, not the wall clock.
         fixture.vm.ui.sessionSidebar.refresh()
         await render(fixture, currentTabID: fixture.tabs[0].id)
-        XCTAssertEqual(headers.first, "Today", "Without the day-change signal the list keeps its day anchor")
+        XCTAssertEqual(headers, ["Pinned", "Today"], "Without the day-change signal the list keeps its day anchor")
         headers = []
 
         NotificationCenter.default.post(name: .NSCalendarDayChanged, object: nil)
         await render(fixture, currentTabID: fixture.tabs[0].id)
-        XCTAssertEqual(headers.first, "Yesterday", "The day-change notification must relabel the headers")
+        XCTAssertEqual(headers, ["Pinned", "Yesterday"], "Only the date header changes at midnight")
     }
 
     /// Continuity diagnostics do not replace live eligibility or recorded relationship facts.
@@ -1388,30 +2073,71 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         try await settle(fixture)
 
         var firstModels: [UUID: AgentSidebarActiveRowModel] = [:]
+        var lookupIDs: Set<UUID> = []
+        AgentSidebarRowRenderProbe.onOversightLookup = { lookupIDs.insert($0) }
         AgentSidebarRowRenderProbe.onActiveRowBody = { model in
             if firstModels[model.session.tabID] == nil { firstModels[model.session.tabID] = model }
         }
-        defer { AgentSidebarRowRenderProbe.onActiveRowBody = nil }
+        defer {
+            AgentSidebarRowRenderProbe.onActiveRowBody = nil
+            AgentSidebarRowRenderProbe.onOversightLookup = nil
+        }
         let freshHost = NSHostingView(rootView: sidebar(for: fixture.state, tabID: fixture.tabs[0].id))
         freshHost.frame = fixture.host.frame
         freshHost.layoutSubtreeIfNeeded()
+        XCTAssertTrue(lookupIDs.contains(fixture.tabs[1].id))
+        XCTAssertLessThan(lookupIDs.count, Self.rowCount, "Model construction must defer offscreen oversight work too")
 
         let target = try XCTUnwrap(firstModels[fixture.tabs[1].id], "The target row must render on first mount")
         XCTAssertTrue(target.oversight.role.hasMark, "The overseen row must show its role mark on first render")
         XCTAssertNotNil(target.oversight.targetEndpoint)
-        XCTAssertEqual(firstModels.count, Self.rowCount)
+        XCTAssertGreaterThan(firstModels.count, 0)
+        XCTAssertLessThan(
+            firstModels.count, Self.rowCount,
+            "LazyVStack must materialize only viewport rows on first mount"
+        )
         XCTAssertTrue(
             firstModels.values.allSatisfy { $0.oversight.copySessionIDTarget != nil },
             "Every bound top-level row must offer Copy Session ID on first render"
         )
     }
 
+    func testArchivedSearchMaterializesOnlyPartOfTheMatchingRows() async throws {
+        let fixture = try await makeFixture(archivedCount: Self.rowCount)
+        fixture.vm.ui.sessionSidebar.setSidebarTab(.all)
+        fixture.vm.sessionSidebarSearchText = "ArchivedWorkload"
+        let snapshot = try XCTUnwrap(fixture.state.promptManager.sidebarWorkspaceSnapshot)
+        let matches = fixture.vm.filteredArchivedSessionTabs(snapshot.stashedTabs, searchText: fixture.vm.sessionSidebarSearchText)
+        XCTAssertEqual(matches.count, Self.rowCount)
+        var rendered: Set<UUID> = []
+        AgentSidebarRowRenderProbe.onStashedRowBody = { rendered.insert($0) }
+        defer { AgentSidebarRowRenderProbe.onStashedRowBody = nil }
+        let host = NSHostingView(rootView: sidebar(for: fixture.state, tabID: fixture.tabs[0].id))
+        host.frame = fixture.host.frame
+        host.layoutSubtreeIfNeeded()
+        XCTAssertFalse(rendered.isEmpty)
+        XCTAssertLessThan(rendered.count, matches.count)
+        XCTAssertTrue(rendered.isSubset(of: Set(matches.map(\.id))))
+    }
+
     func testUnrelatedPromptPublishReRendersNoRows() async throws {
         let fixture = try await makeFixture()
         renderedTitles = []
 
-        fixture.state.promptManager.promptText = "unrelated draft text"
+        // Exercise the actual workspace publication even when the host lays out faster than the debounce.
+        let manager = fixture.state.workspaceManager
+        let text = "unrelated draft text"
+        let published = expectation(description: "prompt observation committed")
+        manager.deferredPromptObservationDidFinishForTesting = { value in
+            if value == text { published.fulfill() }
+        }
+        defer { manager.deferredPromptObservationDidFinishForTesting = nil }
+
+        fixture.state.promptManager.promptText = text
         fixture.state.promptManager.instructionsHeight += 10
+        let result = await XCTWaiter.fulfillment(of: [published], timeout: 5)
+        XCTAssertEqual(result, .completed)
+        XCTAssertEqual(manager.composeTab(with: fixture.tabs[0].id)?.promptText, text)
         await render(fixture, currentTabID: fixture.tabs[0].id)
 
         XCTAssertEqual(renderedTitles, [], "Prompt publishes the sidebar never reads must not re-render rows")
@@ -1423,7 +2149,13 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
     func testRowNativeViewsSurviveSidebarUpdatesDuringAPress() async throws {
         let fixture = try await makeFixture()
         let before = rowRegions(in: fixture.host)
-        XCTAssertEqual(before.count, Self.rowCount)
+        let sessionMenuCount = before.count(where: { $0.identifier?.rawValue == "AgentSidebar.SessionMenu" })
+        XCTAssertGreaterThan(sessionMenuCount, 0)
+        XCTAssertLessThan(
+            sessionMenuCount, Self.rowCount,
+            "LazyVStack should only mount native menu views for materialized viewport rows"
+        )
+        XCTAssertEqual(before.count(where: { $0.identifier?.rawValue == "AgentSidebar.SectionMenu" }), 1)
 
         await fixture.state.promptManager.switchComposeTab(fixture.tabs[1].id)
         fixture.vm.ui.sessionSidebar.refresh()
@@ -1434,27 +2166,6 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         XCTAssertEqual(
             Set(before.map(ObjectIdentifier.init)), Set(after.map(ObjectIdentifier.init)),
             "Every row, including a pressed one, must keep its native view across sidebar updates"
-        )
-    }
-
-    // MARK: - Control: the pre-fix row shape
-
-    /// Rows whose action closures capture values are incomparable, so every parent re-render
-    /// re-evaluates every row body. This is the shape the sidebar used before #1373 (its closures
-    /// captured the row session and list snapshot); the probe must detect it as O(N).
-    func testControlClosureCarryingRowsReRenderEveryRow() {
-        let titles = (0 ..< Self.rowCount).map { "Control \($0)" }
-        let host = NSHostingView(rootView: LegacyClosureRowList(titles: titles, activeIndex: 0))
-        host.frame = CGRect(x: 0, y: 0, width: 300, height: 700)
-        host.layoutSubtreeIfNeeded()
-        renderedTitles = []
-
-        host.rootView = LegacyClosureRowList(titles: titles, activeIndex: 1)
-        host.layoutSubtreeIfNeeded()
-
-        XCTAssertEqual(
-            Set(renderedTitles).count, Self.rowCount,
-            "Closure-carrying rows re-render every row for a two-row selection change"
         )
     }
 
@@ -1558,7 +2269,7 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         await second.release()
     }
 
-    private func makeFixture() async throws -> Fixture {
+    private func makeFixture(archivedCount: Int = 0) async throws -> Fixture {
         _ = NSApplication.shared
         let oldAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
         GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
@@ -1596,13 +2307,26 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
             await state.tearDown()
         }
         await state.workspaceManager.awaitInitialized()
+        let baseDate = Date()
         let tabs = (0 ..< Self.rowCount).map { index in
-            ComposeTabState(name: "Pinned \(index)", isPinned: true, activeAgentSessionID: UUID())
+            ComposeTabState(
+                name: "Pinned \(index)",
+                lastModified: baseDate.addingTimeInterval(TimeInterval(-index)),
+                isPinned: true,
+                pinnedOrder: index,
+                activeAgentSessionID: UUID()
+            )
         }
-        let workspace = WorkspaceModel(
+        var workspace = WorkspaceModel(
             name: "Pinned sidebar workload", repoPaths: [], ephemeralFlag: true,
             composeTabs: tabs, activeComposeTabID: tabs[0].id
         )
+        workspace.stashedTabs = (0 ..< archivedCount).map { index in
+            StashedTab(
+                id: UUID(), tab: ComposeTabState(name: "ArchivedWorkload \(index)", activeAgentSessionID: UUID()),
+                stashedAt: baseDate.addingTimeInterval(TimeInterval(-index))
+            )
+        }
         state.workspaceManager.workspaces = [workspace]
         let switched = await state.workspaceManager.switchWorkspace(to: workspace, saveState: false, reason: "sidebarRowInvalidationTest")
         XCTAssertEqual(switched, .switched)
@@ -1611,13 +2335,16 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         await vm.handleWorkspaceSwitch(workspace)
         vm.test_setCurrentTabIDOverride(tabs[0].id)
         _ = await vm.ensureSessionReady(tabID: tabs[0].id)
-        for tab in tabs {
+        for (index, tab) in tabs.enumerated() {
+            let tabDate = baseDate.addingTimeInterval(TimeInterval(-index))
             let session = vm.session(for: tab.id)
             _ = vm.test_installPersistentSessionBinding(sessionID: tab.activeAgentSessionID, on: session, updateWorkspaceMetadata: true)
             session.hasLoadedPersistedState = true
+            session.lastActivityAt = tabDate
+            session.lastUserMessageAt = tabDate
             // Each pinned row is an existing restored conversation, as in the hosted menu fixture.
             session.recordRestorationAuthoritative(.persistedPayloadApplied)
-            session.items = [AgentChatItem(kind: .user, text: "Pinned fixture message")]
+            session.items = [AgentChatItem(timestamp: tabDate, kind: .user, text: "Pinned fixture message")]
         }
         WindowStatesManager.shared.registerWindowState(state)
         addTeardownBlock {
@@ -1729,72 +2456,467 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
             ),
             agentModeVM: state.agentModeViewModel, sidebarUI: state.agentModeViewModel.ui.sessionSidebar,
             promptManager: state.promptManager, apiSettingsVM: state.apiSettingsViewModel,
-            currentTabID: tabID, onManageWorkspaces: {}, onNewSession: {}
+            currentTabID: tabID, activeWorkspaceID: state.workspaceManager.activeWorkspace?.id,
+            onManageWorkspaces: {}, onNewSession: {}
         )
     }
 
     private enum ProviderLaunchRefused: Error { case refused }
 }
 
-/// The pre-#1373 row shape: `AgentSessionRow` built inline with fresh action closures.
-private struct LegacyClosureRowList: View {
-    let titles: [String]
-    let activeIndex: Int
+@MainActor
+final class AgentModeRootAndTranscriptInvalidationTests: XCTestCase {
+    private final class CountingPerfRecorder: AgentModePerfRecording, @unchecked Sendable {
+        private let lock = NSLock()
+        private var counters: [String: Int] = [:]
 
-    var body: some View {
-        VStack(spacing: 2) {
-            ForEach(titles.indices, id: \.self) { index in
-                let title = titles[index]
-                let activeIndex = activeIndex
-                AgentSessionRow(
-                    title: titles[index],
-                    isActive: index == activeIndex,
-                    isPinned: true,
-                    isMCPControlled: false,
-                    runState: .idle,
-                    threadDepth: 0,
-                    onSelectionGesture: { _ in index == activeIndex ? .ignored : .activate },
-                    onSelect: { _ = title },
-                    onTogglePin: { _ = title },
-                    onDelete: { _ = title },
-                    onRename: { _ = ($0, title) },
-                    sessionIDCopyAction: .systemClipboard(sessionID: nil)
+        var isEnabled: Bool {
+            true
+        }
+
+        func timestampMSIfEnabled() -> Double? {
+            timestampMS()
+        }
+
+        func timestampMS() -> Double {
+            CFAbsoluteTimeGetCurrent() * 1000
+        }
+
+        func elapsedMS(since startMS: Double) -> Double {
+            timestampMS() - startMS
+        }
+
+        func formatMS(_ value: Double) -> String {
+            String(format: "%.1fms", value)
+        }
+
+        func formatElapsedMS(since startMS: Double) -> String {
+            formatMS(elapsedMS(since: startMS))
+        }
+
+        func shortID(_ id: UUID?) -> String {
+            id?.uuidString.prefix(8).description ?? "nil"
+        }
+
+        func counterKey(_ base: String, source: String?) -> String {
+            "\(base).\(source ?? "unknown")"
+        }
+
+        func increment(_ key: String, tabID _: UUID?, by amount: Int) {
+            lock.lock()
+            counters[key, default: 0] += amount
+            lock.unlock()
+        }
+
+        func count(_ key: String) -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return counters[key, default: 0]
+        }
+
+        func reset() {
+            lock.lock()
+            counters.removeAll()
+            lock.unlock()
+        }
+
+        func event(_: String, tabID _: UUID?, fields _: [String: String]) {}
+        func durationEvent(_: String, startMS _: Double?, tabID _: UUID?, fields _: [String: String]) {}
+        func recordStoreUpdate(_: String, published _: Bool, details _: [String: String]) {}
+        func recordConversationReplay(_: AgentPerfConversationReplayEvent, startMS _: Double?) {}
+
+        func beginSidebarDelete(_: AgentPerfSidebarDeleteBeginContext) -> UUID {
+            UUID()
+        }
+
+        func markSidebarDeleteVisibleRemoved(tabID _: UUID, source _: String, fields _: [String: String]) {}
+        func markSidebarDeleteAgentCleanupComplete(tabID _: UUID, source _: String, fields _: [String: String]) {}
+        func markSidebarDeleteFullCleanupComplete(tabID _: UUID, source _: String, fields _: [String: String]) {}
+        func cancelSidebarDeleteTracking(tabID _: UUID, source _: String, fields _: [String: String]) {}
+        func recordSessionSnapshot(tabID _: UUID, fields _: [String: AgentPerfSnapshotValue]) {}
+        func recordCodexLifecyclePhase(
+            _: AgentPerfCodexLifecyclePhase,
+            outcome _: AgentPerfCodexLifecycleOutcome,
+            startMS _: Double?,
+            tabID _: UUID,
+            transportGeneration _: UInt64?
+        ) {}
+    }
+
+    func testStatusPillsAndComposerStoresNotifyObservationOncePerUpdate() {
+        let statusStore = AgentStatusPillsUIStore()
+        let statusEmits = OSAllocatedUnfairLock(initialState: 0)
+        let drawerSessionEmits = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = statusStore.snapshot
+        } onChange: {
+            statusEmits.withLock { $0 += 1 }
+        }
+        withObservationTracking {
+            _ = statusStore.drawerSession
+        } onChange: {
+            drawerSessionEmits.withLock { $0 += 1 }
+        }
+
+        var nextStatus = AgentStatusPillsSnapshot.empty
+        nextStatus.reprompt.isOn = true
+        statusStore.update(nextStatus)
+
+        XCTAssertEqual(statusEmits.withLock { $0 }, 1, "Updating statusPills snapshot must notify observation exactly once")
+        XCTAssertEqual(
+            drawerSessionEmits.withLock { $0 },
+            0,
+            "Unrelated pill updates must not invalidate drawerSession observers"
+        )
+        XCTAssertEqual(statusStore.revision, 1)
+
+        // Updating with an identical snapshot must notify zero times.
+        withObservationTracking {
+            _ = statusStore.snapshot
+        } onChange: {
+            statusEmits.withLock { $0 += 1 }
+        }
+        statusStore.update(nextStatus)
+        XCTAssertEqual(statusEmits.withLock { $0 }, 1)
+        XCTAssertEqual(statusStore.revision, 1)
+
+        let composerStore = AgentComposerUIStore()
+        let composerEmits = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = composerStore.props
+        } onChange: {
+            composerEmits.withLock { $0 += 1 }
+        }
+
+        var nextComposer = AgentComposerProps.empty
+        nextComposer.submitDisabledReason = "waiting"
+        composerStore.update(nextComposer)
+
+        XCTAssertEqual(composerEmits.withLock { $0 }, 1, "Updating composer props must notify observation exactly once")
+        XCTAssertEqual(composerStore.revision, 1)
+
+        withObservationTracking {
+            _ = composerStore.props
+        } onChange: {
+            composerEmits.withLock { $0 += 1 }
+        }
+        composerStore.update(nextComposer)
+        XCTAssertEqual(composerEmits.withLock { $0 }, 1)
+        XCTAssertEqual(composerStore.revision, 1)
+    }
+
+    func testRunInteractionUIStoreIsolatesFocusStateAndCardFocusRequestFromStreamingTicks() {
+        let store = AgentRunInteractionUIStore()
+        let tabA = UUID()
+        let tabB = UUID()
+
+        var initial = AgentRunInteractionUISnapshot.empty
+        initial.currentTabID = tabA
+        store.update(initial)
+
+        let focusStateEmits = OSAllocatedUnfairLock(initialState: 0)
+        let cardFocusRequestEmits = OSAllocatedUnfairLock(initialState: 0)
+        let snapshotEmits = OSAllocatedUnfairLock(initialState: 0)
+
+        withObservationTracking {
+            _ = store.pendingInteractionFocusState
+        } onChange: {
+            focusStateEmits.withLock { $0 += 1 }
+        }
+        withObservationTracking {
+            _ = store.pendingCardFocusRequest
+        } onChange: {
+            cardFocusRequestEmits.withLock { $0 += 1 }
+        }
+        withObservationTracking {
+            _ = store.snapshot
+        } onChange: {
+            snapshotEmits.withLock { $0 += 1 }
+        }
+
+        // Streaming status ticks mutate snapshot without invalidating composer focus or card-focus observers.
+        var streamingTick = initial
+        streamingTick.runState = .running
+        streamingTick.runningStatusText = "Reading files…"
+        streamingTick.activeAgentRunStartedAt = Date(timeIntervalSince1970: 123)
+        store.update(streamingTick)
+
+        XCTAssertEqual(snapshotEmits.withLock { $0 }, 1)
+        XCTAssertEqual(
+            focusStateEmits.withLock { $0 },
+            0,
+            "Streaming status updates must not invalidate pendingInteractionFocusState observers"
+        )
+        XCTAssertEqual(
+            cardFocusRequestEmits.withLock { $0 },
+            0,
+            "Streaming status updates must not invalidate pendingCardFocusRequest observers"
+        )
+
+        // Switching tabs updates pendingInteractionFocusState without touching pendingCardFocusRequest.
+        var switchedTab = streamingTick
+        switchedTab.currentTabID = tabB
+        store.update(switchedTab)
+        XCTAssertEqual(focusStateEmits.withLock { $0 }, 1)
+        XCTAssertEqual(cardFocusRequestEmits.withLock { $0 }, 0)
+
+        // Requesting card focus notifies only pendingCardFocusRequest observers.
+        withObservationTracking {
+            _ = store.pendingInteractionFocusState
+        } onChange: {
+            focusStateEmits.withLock { $0 += 1 }
+        }
+        store.requestPendingCardFocus(tabID: tabB)
+        XCTAssertEqual(cardFocusRequestEmits.withLock { $0 }, 1)
+        XCTAssertEqual(focusStateEmits.withLock { $0 }, 1)
+    }
+
+    func testRowHandoffDefaultsIgnoreStreamingStatusAndPendingInteractionChanges() {
+        var before = AgentRunInteractionUISnapshot.empty
+        before.canForkCurrentSession = true
+        before.selectedAgent = .claudeCode
+        before.selectedModelRaw = "claude-sonnet-4-6"
+        before.selectedReasoningEffortRaw = "high"
+        before.runState = .running
+        before.runningStatusText = "Thinking…"
+        before.activeAgentRunStartedAt = Date(timeIntervalSince1970: 100)
+
+        var after = before
+        after.runState = .completed
+        after.runningStatusText = "Reading Sources/RepoPrompt/App/RepoPromptApp.swift…"
+        after.activeAgentRunStartedAt = Date(timeIntervalSince1970: 200)
+        after.waitingPrompt = "Confirm apply?"
+        after.activeRunID = UUID()
+
+        let defaultsBefore = AgentRowHandoffDefaults(from: before)
+        let defaultsAfter = AgentRowHandoffDefaults(from: after)
+        XCTAssertNotNil(defaultsBefore)
+        XCTAssertEqual(
+            defaultsBefore,
+            defaultsAfter,
+            "Streaming status/run-state/pending-card changes must not break transcript row Equatable inputs"
+        )
+
+        var disabled = before
+        disabled.canForkCurrentSession = false
+        XCTAssertNil(AgentRowHandoffDefaults(from: disabled))
+
+        var changedModel = before
+        changedModel.selectedModelRaw = "claude-opus-4-6"
+        XCTAssertNotEqual(defaultsBefore, AgentRowHandoffDefaults(from: changedModel))
+    }
+
+    func testDrawerRejectsThePreviousTabsSessionDuringTabSwitch() {
+        let oldTab = UUID(), newTab = UUID(), session = UUID()
+        let old = AgentContextDrawerSession(tabID: oldTab, sessionID: session)
+        let updated = AgentContextDrawerSession(tabID: newTab, sessionID: session)
+        XCTAssertEqual(old.sessionID(for: oldTab), session)
+        XCTAssertNil(old.sessionID(for: newTab))
+        XCTAssertNil(old.sessionID(for: nil))
+        XCTAssertNotEqual(old, updated, "A tab change must publish even when the session ID is unchanged")
+        XCTAssertEqual(updated.sessionID(for: newTab), session)
+        XCTAssertNil(AgentContextDrawerSession(tabID: nil, sessionID: session).sessionID(for: nil))
+    }
+
+    func testPendingSendOnlyClaimsTheLiveTranscriptOnceAfterReturningToTheTab() {
+        let tab = UUID(), otherTab = UUID(), send = UUID()
+        let target = AgentTranscriptPaneTarget(
+            owner: .awaitingOwner(workspaceID: UUID()),
+            tabID: tab,
+            sessionActivationGeneration: 1,
+            scope: nil
+        )
+        let scope = AgentModeChatDetailView.BottomRevealScope(
+            mount: .init(tabID: tab, revision: 1, hasTranscript: true),
+            target: target
+        )
+        let remount = AgentModeChatDetailView.BottomRevealScope(
+            mount: .init(tabID: tab, revision: 2, hasTranscript: true),
+            target: target
+        )
+        let reveal = AgentModeChatDetailView.PendingSendReveal(scope: scope, submissionID: send)
+        var presented: [UUID: UUID] = [:]
+        XCTAssertFalse(reveal.claim(currentScope: scope, activeTabID: otherTab, destinationTabID: tab, lastPresented: &presented))
+        XCTAssertFalse(reveal.claim(currentScope: scope, activeTabID: tab, destinationTabID: otherTab, lastPresented: &presented))
+        XCTAssertFalse(reveal.claim(currentScope: scope, activeTabID: tab, destinationTabID: nil, lastPresented: &presented))
+        XCTAssertFalse(reveal.claim(currentScope: remount, activeTabID: tab, destinationTabID: tab, lastPresented: &presented))
+        XCTAssertTrue(presented.isEmpty)
+
+        let current = AgentModeChatDetailView.PendingSendReveal(scope: remount, submissionID: send)
+        XCTAssertTrue(current.claim(currentScope: remount, activeTabID: tab, destinationTabID: tab, lastPresented: &presented))
+        XCTAssertFalse(current.claim(currentScope: remount, activeTabID: tab, destinationTabID: tab, lastPresented: &presented))
+        XCTAssertEqual(presented, [tab: send])
+    }
+
+    func testRootsSidebarSharesSubscriptionsOnlyWhileMounted() {
+        let ui = AgentModeUIFacades()
+        let manager = AgentSessionLinkEndpointTestSupport.makeWorkspace(tabID: UUID(), name: "First")
+        let subscriptions = OSAllocatedUnfairLock(initialState: 0)
+        let changes = PassthroughSubject<Void, Never>()
+            .handleEvents(
+                receiveSubscription: { _ in subscriptions.withLock { $0 += 1 } },
+                receiveCancel: { subscriptions.withLock { $0 -= 1 } }
+            )
+            .eraseToAnyPublisher()
+
+        @MainActor
+        func mount() -> AgentWorkspaceRootsSidebarStore {
+            ui.rootsSidebarStore {
+                AgentWorkspaceRootsSidebarStore(
+                    rootProjections: { [] },
+                    rootChanges: changes,
+                    workspaceManager: manager,
+                    windowID: -1
                 )
             }
         }
+
+        weak var released: AgentWorkspaceRootsSidebarStore?
+        do {
+            let first = mount()
+            let second = mount()
+            released = first
+            XCTAssertTrue(first === second)
+            XCTAssertEqual(subscriptions.withLock { $0 }, 1)
+        }
+        XCTAssertNil(released)
+        XCTAssertEqual(subscriptions.withLock { $0 }, 0)
+        withExtendedLifetime(mount()) {
+            XCTAssertEqual(subscriptions.withLock { $0 }, 1)
+        }
     }
-}
 
-final class AgentWorktreeIndicatorTests: XCTestCase {
-    func testCompactMarkerDistinguishesPersistedStylesAndUnavailableWorktrees() {
-        let summary = AgentSessionWorktreeBindingSummary(
-            id: "binding",
-            repositoryID: "repository",
-            repoKey: "repo",
-            logicalRootPath: "/project",
-            logicalRootName: "Project",
-            worktreeID: "worktree",
-            worktreeRootPath: "/feature",
-            boundAt: Date(timeIntervalSince1970: 0)
-        )
-        let cases: [(WorktreeVisualMarkerStyle, AgentWorktreeIndicator.CompactMarker)] = [
-            (.dot, .dot), (.ring, .ring), (.capsule, .capsule)
-        ]
+    func testWorkspaceSelectionTracksCatalogMembershipAndNonemptySwitches() async throws {
+        let manager = AgentSessionLinkEndpointTestSupport.makeWorkspace(tabID: UUID(), name: "First")
+        let first = try XCTUnwrap(manager.activeWorkspace)
+        let second = WorkspaceModel(name: "Second", repoPaths: [], ephemeralFlag: true)
+        var ids: [UUID?] = []
+        let subscription = AgentModeView.activeWorkspaceIDs(in: manager).sink { ids.append($0) }
+        defer { subscription.cancel() }
 
-        for (style, expectedMarker) in cases {
-            let identity = WorktreeVisualIdentity(label: "Feature", colorHex: "#123456", markerStyle: style)
-            let available = AgentWorktreeIndicator.make(summary: summary, resolvedIdentity: identity, isAvailable: true)
-            let unavailable = AgentWorktreeIndicator.make(summary: summary, resolvedIdentity: identity, isAvailable: false)
-
-            XCTAssertEqual(available.compactMarker, expectedMarker)
-            XCTAssertEqual(unavailable.compactMarker, .unavailable)
-            XCTAssertEqual(unavailable.markerStyle, style)
-            XCTAssertEqual(available.capsuleText, "WT Feature")
-            XCTAssertEqual(available.accessibilityText, "Bound to worktree Feature for root Project")
-            XCTAssertEqual(unavailable.accessibilityText, "Bound to worktree Feature for root Project, worktree unavailable")
+        /// Drain the publisher's main-queue delivery after each committed change.
+        func drain() async {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
         }
 
-        XCTAssertGreaterThan(AgentWorktreeIndicator.CompactMarker.capsule.size.width, AgentWorktreeIndicator.CompactMarker.capsule.size.height)
-        XCTAssertEqual(AgentWorktreeIndicator.CompactMarker.dot.size.width, AgentWorktreeIndicator.CompactMarker.dot.size.height)
+        await drain()
+        manager.workspaces = [first, second]
+        await drain()
+        XCTAssertEqual(ids, [first.id], "Editing the catalog alone must not invalidate the root")
+
+        manager.activeWorkspace = second
+        await drain()
+        XCTAssertEqual(ids, [first.id, second.id])
+
+        manager.workspaces = [first]
+        await drain()
+        XCTAssertEqual(ids, [first.id, second.id, nil])
+
+        manager.workspaces = [first, second]
+        await drain()
+        XCTAssertEqual(ids, [first.id, second.id, nil, second.id])
+    }
+
+    func testAgentModeViewAndDetailIsolateFocusPromptAndStatusPillsUpdates() async {
+        _ = NSApplication.shared
+        let oldAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+        GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+        addTeardownBlock {
+            await MainActor.run {
+                GlobalSettingsStore.shared.setMCPAutoStart(oldAutoStart, commit: false)
+            }
+        }
+
+        let state = WindowState(automaticProviderModelDiscoveryEnabled: false)
+        addTeardownBlock {
+            await state.tearDown()
+        }
+
+        await state.workspaceManager.awaitInitialized()
+        let spy = CountingPerfRecorder()
+        let rootView = AgentModeView(
+            windowState: state,
+            agentModeVM: state.agentModeViewModel,
+            promptManager: state.promptManager
+        )
+        .environment(\.agentModePerfRecorder, spy)
+        .environment(\.repoPromptFontScalePreset, .normal)
+
+        let host = NSHostingView(rootView: rootView)
+        host.frame = NSRect(x: 0, y: 0, width: 1200, height: 800)
+        let window = NSWindow(
+            contentRect: host.frame,
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+        host.layoutSubtreeIfNeeded()
+        await flushMainLayout(host)
+
+        XCTAssertGreaterThan(spy.count("ui.body.agentModeRoot"), 0, "Sanity: AgentModeView must render initially")
+        XCTAssertGreaterThan(spy.count("ui.body.agentSessionsSidebar"), 0, "Sanity: sidebar must render initially")
+        XCTAssertGreaterThan(spy.count("ui.body.agentModeDetailWithSidebar"), 0, "Sanity: detail must render initially")
+        spy.reset()
+
+        // Each focus change must reach the detail environment, even while the parent stays idle.
+        for _ in 0 ..< 2 {
+            let previous = spy.count("ui.body.agentWindowFocus")
+            state.isCurrentlyFocused.toggle()
+            await flushMainLayout(host)
+            XCTAssertGreaterThan(spy.count("ui.body.agentWindowFocus"), previous)
+        }
+        // Unrelated prompt writes must not rebuild the root or sidebar.
+        state.promptManager.promptText = "draft prompt text"
+        state.promptManager.instructionsHeight += 12
+        // Unrelated status updates must not rebuild the parent with the inspector closed.
+        var nextPills = state.agentModeViewModel.ui.statusPills.snapshot
+        nextPills.reprompt.isOn.toggle()
+        state.agentModeViewModel.ui.statusPills.update(nextPills)
+
+        await flushMainLayout(host)
+
+        XCTAssertEqual(
+            spy.count("ui.body.agentModeRoot"),
+            0,
+            "Focus flips, unrelated prompt writes, and status pill updates must not invalidate AgentModeView"
+        )
+        XCTAssertEqual(
+            spy.count("ui.body.agentSessionsSidebar"),
+            0,
+            "Focus flips and unrelated prompt writes must not invalidate AgentModeSessionsSidebarView"
+        )
+        XCTAssertEqual(
+            spy.count("ui.body.agentModeDetailWithSidebar"),
+            0,
+            "Status pill updates must not invalidate AgentModeDetailWithSidebarView"
+        )
+
+        let tabID = UUID()
+        let store = state.agentModeViewModel.ui.statusPills
+        let observedChange = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = store.drawerSession
+        } onChange: {
+            observedChange.withLock { $0 = true }
+        }
+        store.update(state.agentModeViewModel.makeStatusPillsSnapshot(subject: .tab(tabID)))
+        XCTAssertTrue(observedChange.withLock { $0 })
+        XCTAssertEqual(store.drawerSession.tabID, tabID)
+    }
+
+    private func flushMainLayout(_ host: NSView) async {
+        for _ in 0 ..< 3 {
+            await Task.yield()
+            host.layoutSubtreeIfNeeded()
+            host.displayIfNeeded()
+        }
     }
 }

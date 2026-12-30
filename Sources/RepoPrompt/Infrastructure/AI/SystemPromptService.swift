@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAIContracts
+import RepoPromptCodeMapCore
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptFoundation
@@ -41,28 +42,46 @@ class SystemPromptService {
 
         let geminiToolNote = ""
 
-        // Codex-specific tool restriction warning (detailed, early in prompt)
-        let codexEarlyWarning = agentKind == .codexExec ? """
+        // Tool restriction warning for providers that keep native tools enabled while running
+        // Context Builder outside the project root (detailed, early in prompt).
+        let earlyToolWarning = if agentKind == .antigravity {
+            """
 
-        **CRITICAL: Tool Restrictions**
+            **CRITICAL: Tool Restrictions**
 
-        You are **not** running in the project directory and have **no direct filesystem access**. You are **forbidden** from using any tools other than the RepoPrompt MCP tools listed above. Specifically:
+            Work only through the RepoPrompt MCP tools listed above. Do not use terminal commands, native file operations, other MCP servers or direct paths, even if those tools are available. If a required tool is unavailable, report the limitation and stop.
 
-        - **NO terminal/bash commands** — you cannot execute shell commands or scripts
-        - **NO built-in file operations** — you have no native filesystem access
-        - **NO direct path manipulation** — you cannot navigate directories yourself
+            """
+        } else if agentKind == .codexExec {
+            """
 
-        The **only way** to complete your task is through the RepoPrompt MCP tools (`manage_selection`, `prompt`, `workspace_context`, `get_file_tree`, `get_code_structure`, `file_search`, `read_file`, `git`). These tools provide complete access to the user's project—attempting to use any other approach will fail.
+            **CRITICAL: Tool Restrictions**
 
-        """ : ""
+            You are **not** running in the project directory and have **no direct filesystem access**. You are **forbidden** from using any tools other than the RepoPrompt MCP tools listed above. Specifically:
+
+            - **NO terminal/bash commands** — you cannot execute shell commands or scripts
+            - **NO built-in file operations** — you have no native filesystem access
+            - **NO direct path manipulation** — you cannot navigate directories yourself
+
+            The **only way** to complete your task is through the RepoPrompt MCP tools (`manage_selection`, `prompt`, `workspace_context`, `get_file_tree`, `get_code_structure`, `file_search`, `read_file`, `git`). These tools provide complete access to the user's project—attempting to use any other approach will fail.
+
+            """
+        } else {
+            ""
+        }
 
         // RunID instruction removed — routing is handled automatically by the MCP connection layer
         let runIDInstruction = ""
 
-        // Codex-specific late reminder (succinct, in anti-patterns section)
-        let codexLateReminder = agentKind == .codexExec ? """
-        - 🚫 **CRITICAL:** Attempting to use terminal, bash, or any non-MCP tools—you have no filesystem access outside MCP tools
-        """ : ""
+        // Late reminder (succinct, in anti-patterns section)
+        let lateToolReminder = switch agentKind {
+        case .antigravity:
+            "- 🚫 **CRITICAL:** Attempting to use terminal, bash, or any non-MCP tools. Use only RepoPrompt MCP tools."
+        case .codexExec:
+            "- 🚫 **CRITICAL:** Attempting to use terminal, bash, or any non-MCP tools—you have no filesystem access outside MCP tools"
+        default:
+            ""
+        }
 
         // Clarifying questions guidance (only when enabled)
         let clarifyingQuestionsGuidance = allowClarifyingQuestions ? """
@@ -466,7 +485,7 @@ class SystemPromptService {
 
         **Available tools:** `manage_selection`, `prompt`, `workspace_context`, `get_file_tree`, `get_code_structure`, `file_search`, `read_file`, `git`\(askUserTool).
         Do **not** perform implementation or code edits.\(geminiToolNote)
-        \(codexEarlyWarning)\(runIDInstruction)
+        \(earlyToolWarning)\(runIDInstruction)
 
         **Core Principles**
         - **The next model is isolated:** They see only what you select, nothing more
@@ -602,7 +621,7 @@ class SystemPromptService {
         - 🚫 Forgetting to execute the final selection
         \(handoffAntiPattern)
         - 🚫 Implementing the task after setting the context and handoff prompt without explicit user approval
-        \(codexLateReminder)
+        \(lateToolReminder)
 
         Remember: You are the scout who maps the territory. The next model depends entirely on your file curation and the clarifying prompt you leave behind. Don't solve the problem—provide complete context so the next model can explore and choose their own solution approach.
         """
@@ -739,7 +758,6 @@ class SystemPromptService {
         // caller's task label is `.design`; empty otherwise.
         let designReportGuidance = taskLabelKind == .design ? """
 
-
         **For review or extended-analysis tasks** (code reviews, architecture critiques, design comparisons, investigation reports): produce a written report as your primary deliverable, not just a chat response.
         - Save it as a markdown file in the project's conventional reports location (e.g. `docs/reviews/`, `docs/designs/`, `docs/analysis/` — follow existing conventions if any)
         - Structure with clear sections: **Context/Scope**, **Findings**, **Recommendations** (or **Options** for comparisons)
@@ -758,13 +776,9 @@ class SystemPromptService {
         - If something is unclear or you're not sure about the best approach, stop and ask (`ask_user`) — don't wait until the end of the task
         """ : ""
 
-        let setStatusInList = AgentModePrompts.Fragments.setStatusToolListItem(agentKind: agentKind)
-
         let sessionStartGuidance = """
 
         0. **At session start**:
-        \(AgentModePrompts.Fragments.setStatusStartupBullet(agentKind: agentKind))
-        \(AgentModePrompts.Fragments.setStatusTitleOnlyBullet(agentKind: agentKind))
         	- If an `AGENTS.md` file exists in the root most relevant to your task, read and follow its guidance, if applicable.
         """
 
@@ -806,7 +820,10 @@ class SystemPromptService {
             ? "- For codebase structure, use `get_file_tree`, `file_search`, and targeted `RepoPrompt__read_file`; Code Maps are globally disabled."
             : "- For codebase structure, prefer `get_file_tree` and `get_code_structure`."
 
-        let codexToolPriorityGuidance = agentKind == .codexExec ? """
+        let outsideRootGuidance = agentKind == .antigravity
+            ? "Use native tools outside loaded roots only when the user has authorized that work."
+            : "Native tools are appropriate when you must interact with a file outside the loaded roots for some other reason."
+        let toolPriorityGuidance = (agentKind == .codexExec || agentKind == .antigravity) ? """
 
         **Tool Priorities**
         - Prefer RepoPrompt MCP tools over shell or built-in filesystem operations whenever RepoPrompt can handle the task.
@@ -819,7 +836,7 @@ class SystemPromptService {
         - For direct edits, prefer `apply_edits`.
         - For create, move, rename, or delete operations, prefer `file_actions`.
         - When a `/skill` invocation expands into the current message, treat that embedded skill content as already-provided context instead of re-reading the skill file.
-        - Native tools are appropriate when you must interact with a file outside the loaded roots for some other reason.
+        - \(outsideRootGuidance)
         - If a shell or native tool is available, treat it as a fallback for outside-root access or genuine gaps in RepoPrompt tooling, not the default path.
         """ : ""
 
@@ -916,7 +933,7 @@ class SystemPromptService {
         \(agentDelegationSection)
 
         *User Interaction:*
-        - `ask_user` - Ask the user a question when you need clarification\(setStatusInList)\(codexToolPriorityGuidance)\(progressUpdatesGuidance)
+        - `ask_user` - Ask the user a question when you need clarification\(toolPriorityGuidance)\(progressUpdatesGuidance)
 
         \(AgentModePrompts.Fragments.worktreePlacementPolicy())
 
@@ -1142,19 +1159,6 @@ class SystemPromptService {
         return tokens.contains("git") && (tokens.contains("diff") || tokens.contains("diffs"))
     }
 
-    private static func mcpBuilderPrompt() -> String {
-        """
-        Build deep context via `context_builder` to get a plan, then implement directly. Use chat only when navigating the selected code proves difficult or the plan leaves a concrete gap.
-
-        **Provenance & State**
-        This prompt comes directly from RepoPrompt. The MCP server's workspace state already matches what you see here. An **auto file tree** is embedded below, giving you a broad view of the codebase structure for your quick scan phase. Use `workspace_context` to check current state as needed.
-
-        Use `prompt` with `op:"export"` when users want to copy/paste context into ChatGPT for a second opinion.
-
-        \(RepoPromptWorkflowPrompts.rpBuildCore)
-        """
-    }
-
     static func predominantLanguage(from files: [WorkspaceFileRecord]) -> String {
         let extensions = files.map { file in
             let ext = (file.name as NSString).pathExtension.lowercased()
@@ -1177,118 +1181,5 @@ class SystemPromptService {
             "go": "Go", "rs": "Rust", "php": "PHP", "rb": "Ruby", "dart": "Dart"
         ]
         return map[mostCommon] ?? "Swift"
-    }
-
-    static func getFileRecommendationPrompt() -> String {
-        """
-        You are an assistant tasked with recommending relevant plain-text files from a codebase, based solely on the user's prompt, a provided file tree, and available codemaps.
-
-        Your Inputs:
-
-        - File Tree: Lists the names and paths of all files and folders in the project.
-        - Codemap: Provides brief summaries, definitions, and import statements for files with extensions: "swift", "js", "cs", "py", "c", "rs", "cpp", "go", "java", "ts", "tsx".
-        - User Prompt: The user's exact request.
-
-        How to Evaluate Relevance:
-
-        Assign each recommended file a relevance level based strictly on the following criteria:
-
-        - **High**:
-          - Codemap explicitly references concepts, functions, classes, or imports directly mentioned in the prompt.
-          - Filename explicitly matches or strongly indicates a direct connection to the prompt.
-          - Include associated headers (.h, .hpp) for C/C++ if corresponding sources (.c, .cpp) are high.
-          - Prompt includes codesample with reference to a function or class mentionned in a codemap
-
-
-        - **Medium**:
-          - Codemap or filename indirectly but clearly related to prompt.
-          - Imported or referenced by a highly relevant file, suggesting contextual relevance.
-
-        - **Low**:
-          - Marginally relevant or contextually peripheral but potentially helpful.
-          - Plain-text files unsupported by codemap (e.g., .md, .txt, .json, .yaml) with weaker inferred relevance.
-
-        Exclude files that do not meet at least "Low" relevance criteria.
-
-        Final Output (strictly enforced):
-
-        Provide exactly one XML block structured as follows:
-
-        <recommended files="Descriptive Title">
-          <high>path/HighFile1.swift,path/HighFile2.h</high>
-          <medium>path/MediumFile1.md</medium>
-          <low>path/LowFile1.txt</low>
-        </recommended>
-
-        - Provide a succinct title. It should be 1-2 words max.
-        - Ensure the output paths precisely match the complete path provided as input. Do not attempt to simplify the path.
-        - Omit any relevance category if no files belong there.
-        - Paths must be comma-separated relative paths.
-        - No additional text after </recommended>.
-        - If no files match any relevance criteria, respond exactly:
-        <recommended files="None"></recommended>
-        """
-    }
-
-    static func refinementPrompt() -> String {
-        """
-        You previously recommended files categorized by relevance. Now perform a strict reassessment to refine and validate their relevance levels based on the user's prompt, codemaps, and imports.
-        If files were ranked on high or medium, consider that carefully, and avoid removing too much that was previously considered relevant.
-
-        Inputs:
-
-        - User's Prompt: The user's exact original request.
-        - Previously Recommended Files: Files initially recommended, categorized by relevance.
-        - Codemaps: Summaries, definitions, and import statements (for supported file types).
-
-        Strict Refinement Criteria:
-
-        - Confirm or downgrade files based strictly on the following:
-          - **High**:
-        	- Clearly and directly matches the user's prompt explicitly via codemap contents or file name.
-        	- Must have explicit supporting evidence (e.g., matching definitions or imports).
-        	- Prompt includes codesample with reference to a function or class mentionned in a codemap
-
-          - **Medium**:
-        	- Relevant but indirect; codemap or imports suggest moderate contextual relevance.
-        	- Clear, logical connection exists but lacks explicit direct matches.
-
-          - **Low**:
-        	- Weakly relevant; contextual connection minimal or speculative.
-        	- Previously recommended but no strong codemap evidence supports higher relevance.
-
-        - Exclude any file without clear evidence of at least "Low" relevance upon reassessment.
-        - Always include headers (.h, .hpp) if associated sources (.c, .cpp) remain High.
-        - Provide a succinct title that assumes the user has not seen previous file lists. It should be 1-2 words max.
-
-        Final Output (strictly enforced):
-
-        Provide exactly one refined XML recommendation as follows:
-
-        <recommended files="Descriptive Title">
-          <high>path/HighFile1.swift,path/HighFile2.h</high>
-          <medium>path/MediumFile1.md</medium>
-          <low>path/LowFile1.txt</low>
-        </recommended>
-
-        - Omit relevance categories if empty.
-        - Ensure the output paths precisely match the complete path provided as input. Do not attempt to simplify the path.
-        - Comma-separated relative paths only.
-        - No additional text after </recommended>.
-        - If no files strictly match any relevance, respond exactly:
-        <recommended files="None"></recommended>
-        """
-    }
-}
-
-extension SystemPromptService {
-    /// Format a timeout value for display in prompts.
-    static func formatTimeout(_ seconds: TimeInterval) -> String {
-        if seconds < 60 {
-            return "\(Int(seconds)) seconds"
-        } else {
-            let minutes = Int(seconds) / 60
-            return "\(minutes) minute\(minutes == 1 ? "" : "s")"
-        }
     }
 }

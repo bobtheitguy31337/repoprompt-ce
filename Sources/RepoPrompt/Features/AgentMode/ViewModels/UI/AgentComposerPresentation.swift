@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptSettingsCore
 
@@ -57,7 +58,7 @@ enum AgentComposerProjection {
         subject: AgentComposerSubject,
         tabID explicitID: UUID? = nil,
         draft: AgentComposerDraftState? = nil,
-        allowsWorkspaceScopedDiscovery: Bool = true
+        hasWorkspaceDestination: Bool = true
     ) -> AgentComposerProps {
         let current = subject.isCurrent
         let tabID: UUID? = switch subject {
@@ -72,17 +73,26 @@ enum AgentComposerProjection {
         let controlled = session.map { $0.isMCPOriginated || $0.mcpControlContext != nil } ?? false
         let availability = vm?.agentAvailabilityContext ?? .current
         let available = AgentModelCatalog.isAgentAvailable(agent, availability: availability)
-        let router = session.map { vm?.isGlobalModelRouterControllingFreshTask($0) == true } ?? false
+        let router: Bool = if let session {
+            vm?.isGlobalModelRouterControllingFreshTask(session) == true
+        } else if case .draft = subject, let draft, hasWorkspaceDestination, draft.attachments.isEmpty {
+            // Command Center will create an empty first-send session at this destination.
+            // A catalog donor alone cannot decide which provider will handle the draft.
+            vm?.isGlobalModelRouterReadyForFreshTask == true
+        } else {
+            false
+        }
         let settings = vm?.modelRouterSettingsStore ?? .shared
         let routerID = router ? settings.modelRouterConfiguration().selectedBackendID : nil
         let autoEffort = settings.autoEffortConfiguration()
         let controls = vm?.providerBindingService ?? providerBindings
         // OpenCode observations are keyed to a workspace. A catalog donor from another
         // project may supply global models, never that project's discovered parameters.
-        let acp = agent == .openCode && !allowsWorkspaceScopedDiscovery ? [] : (vm?.acpModelParameterControls(session: session, agent: agent, model: model, parameterSelections: draft?.parameters) ?? [])
+        let acp = agent == .openCode && !hasWorkspaceDestination ? [] : (vm?.acpModelParameterControls(session: session, agent: agent, model: model, parameterSelections: draft?.parameters) ?? [])
         return AgentComposerProps(
             computerUse: session.flatMap { vm?.computerUseComposerProps(session: $0) } ?? .hidden,
-            imageAttachmentNotice: vm?.imageAttachmentNotice.flatMap { notice in current || notice.tabID == tabID ? notice : nil },
+            imageAttachmentNotice: session?.imageAttachmentNotice,
+            submitDisabledReason: subject.isDraft ? nil : vm?.composerSubmitDisabledReason(tabID: tabID, session: session),
             currentTabID: tabID,
             submitTarget: current ? vm?.makeComposerSubmitTarget(tabID: tabID, session: session) : session.flatMap { vm?.makeComposerSubmitTarget(tabID: tabID, session: $0) },
             attachments: .init(
@@ -107,7 +117,7 @@ enum AgentComposerProjection {
             isCodexRunActive: agent == .codexExec && (tabID.map { vm?.isTabRunning($0) == true } ?? false),
             hasAvailableAgentProviders: vm?.hasAvailableAgentProviders ?? true,
             canSendWithCurrentProvider: current ? (vm?.canSendWithCurrentProvider ?? false) : available && !(agent == .codexExec && CodexManagedSessionFence.shared.isFenced),
-            isRoutingFreshTask: tabID.map { vm?.freshTaskRoutingByTabID[$0] != nil } ?? false,
+            isRoutingFreshTask: tabID.map { vm?.composerSubmitRuntime[freshTaskRouting: $0] != nil } ?? false,
             isGlobalModelRouterControllingFreshTask: router,
             automaticRouterServiceName: routerID.flatMap { vm?.modelRouterRuntime?.serviceDisplayNamesByID[$0] },
             autoEffortServiceName: autoEffort.enabled ? autoEffort.selectedBackendID.flatMap { vm?.modelRouterRuntime?.serviceDisplayNamesByID[$0] } ?? "Unavailable service" : nil,
@@ -128,7 +138,15 @@ enum AgentComposerProjection {
             fileTagLookupContextIdentity: vm?.agentWorkspaceLookupContextIdentity(tabID: tabID, session: session) ?? AgentWorkspaceLookupContextSource(activeAgentSessionID: nil, worktreeBindings: []).identity,
             // Exact-session editors also observe canonical text. A single window-wide
             // restoration event can be overwritten by another tab before CC's throttled refresh.
-            draftText: draft?.text ?? (current ? nil : session?.draftText)
+            draftText: draft?.text ?? (current ? nil : session?.draftText),
+            draftReplacementSequence: session.flatMap { vm?.draftRuntime.ledger.tabs[$0.tabID]?.replacementSequence } ?? 0,
+            canQueueWhileRunning: session.map { vm?.canQueueComposerMessage(for: $0) == true } ?? false,
+            hasSelectedWorkflow: (current ? vm?.selectedWorkflow : session?.selectedWorkflow) != nil,
+            queuedMessages: session.map {
+                $0.userQueuedComposerMessages(
+                    canPromoteUnreserved: vm?.canPromoteQueuedComposerMessage(for: $0) == true
+                )
+            } ?? []
         )
     }
 }

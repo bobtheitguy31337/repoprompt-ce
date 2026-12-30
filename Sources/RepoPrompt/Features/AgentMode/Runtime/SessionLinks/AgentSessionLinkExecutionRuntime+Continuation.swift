@@ -1,36 +1,7 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
-
-/// One transient wait, including its originating writer and run. Read projections on the payload
-/// are not mutation authority; response and timeout paths must claim this exact record.
-@MainActor
-final class AgentInstructionWait {
-    let id: UUID
-    let writer: AgentSessionRuntimeStore.WriterIdentity
-    let runOwnership: AgentRunOwnership?
-    let runID: UUID?
-    let runAttemptID: UUID?
-    let continuation: CheckedContinuation<UserInstructionResponse, Error>
-    var timeoutTask: Task<Void, Never>?
-    var timeoutClaimed = false
-
-    init(id: UUID, command: AgentSessionRuntimeStore.Command, continuation: CheckedContinuation<UserInstructionResponse, Error>) {
-        self.id = id
-        writer = command.identity
-        let session = command.writer.session
-        runOwnership = session.activeRunOwnership
-        runID = session.runID
-        runAttemptID = session.activeRunAttemptID
-        self.continuation = continuation
-    }
-
-    func matchesRun(_ session: AgentTabSession) -> Bool {
-        session.persistentSessionBindingIdentity == writer.restoration.bindingIdentity
-            && session.activeRunOwnership == runOwnership && session.runID == runID
-            && session.activeRunAttemptID == runAttemptID
-    }
-}
 
 extension AgentSessionLinkExecutionRuntime {
     func instructionCommand(for session: AgentTabSession) -> AgentSessionRuntimeStore.Command? {
@@ -188,7 +159,6 @@ extension AgentSessionLinkExecutionRuntime {
               ownsInstructionWait(command: command, waitID: waitID),
               let wait = session.instructionWait else { return false }
         defer { withExtendedLifetime(owner) {} }
-        session.noteAcceptedTaskInput() // User and lane-update continuations reuse, never reset, the attempt.
         let released = inputProof.flatMap { proof in
             claim.map { agentSessionLinkHandoffProviderInput(for: session, dispatchID: $0.dispatchID, claim: $0, proof: proof) }
         }

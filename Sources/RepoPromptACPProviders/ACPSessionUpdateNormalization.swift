@@ -4,6 +4,21 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
 package enum ACPRuntimeEventParsing {
+    /// Token counts from either stream updates or prompt responses must fit without rounding.
+    static func tokenCount(_ value: Any?) -> Int? {
+        if let string = value as? String {
+            guard let count = Int(string.trimmingCharacters(in: .whitespacesAndNewlines)), count >= 0 else { return nil }
+            return count
+        }
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        // NSNumber can clamp a floating 2^63 to Int.max during bridging. Keep
+        // integer and high-precision decimal counters out of Double entirely.
+        let floating = !(number is NSDecimalNumber) && CFNumberIsFloatType(number as CFNumber)
+        let count = floating ? Int(exactly: number.doubleValue) : Int(number.stringValue)
+        guard let count, count >= 0 else { return nil }
+        return count
+    }
+
     package static func extractContentText(from value: Any?) -> String? {
         guard let value else { return nil }
         if let dict = value as? [String: Any] {
@@ -29,7 +44,22 @@ package enum ACPRuntimeEventParsing {
         return nil
     }
 
-    package static func normalizedToolName(from payload: [String: Any], toolNames: ACPToolNameResolution) -> String {
+    private static let antigravityPrefix = "mcp_\(RepoPromptMCPServerConfiguration.defaultServerName)_"
+
+    package static func normalizedToolName(
+        from payload: [String: Any], toolNames: ACPToolNameResolution, providerID: ACPProviderID? = nil
+    ) -> String {
+        func normalizeMachineName(_ rawName: String) -> String {
+            // Validate the entire suffix so a longer server name cannot claim a known tool.
+            if providerID == .antigravity, rawName.hasPrefix(antigravityPrefix) {
+                let qualifiedName = explicitRepoPromptToolName(String(rawName.dropFirst(antigravityPrefix.count)))
+                if let resolved = explicitRepoPromptToolName(from: qualifiedName, toolNames: toolNames) {
+                    return resolved
+                }
+            }
+            return explicitRepoPromptToolName(from: rawName, toolNames: toolNames) ?? rawName
+        }
+
         if let repoPromptToolName = repoPromptToolName(from: payload, toolNames: toolNames) {
             return repoPromptToolName
         }
@@ -37,13 +67,13 @@ package enum ACPRuntimeEventParsing {
             in: payload,
             keys: ["toolName", "name", "tool"]
         ) {
-            return explicitRepoPromptToolName(from: stableIdentifier, toolNames: toolNames) ?? stableIdentifier
+            return normalizeMachineName(stableIdentifier)
         }
         if let title = firstString(in: payload, keys: ["title"])?.trimmingCharacters(in: .whitespacesAndNewlines),
            !title.isEmpty,
            isMachineIdentifier(title)
         {
-            return explicitRepoPromptToolName(from: title, toolNames: toolNames) ?? title
+            return normalizeMachineName(title)
         }
         if let stableKind = firstMachineIdentifier(in: payload, keys: ["toolKind", "kind"]) {
             return explicitRepoPromptToolName(from: stableKind, toolNames: toolNames) ?? stableKind
@@ -190,10 +220,11 @@ package enum ACPDefaultSessionUpdateNormalizer {
         case "agent_thought_chunk":
             guard let text = ACPRuntimeEventParsing.extractContentText(from: payload["content"]), !text.isEmpty else { return [] }
             return [.stream(RepoPromptDomainRuntime.AIStreamResult(type: "reasoning", text: nil, reasoning: text))]
-        case "tool_call":
-            return normalizeToolCall(payload, toolNames: toolNames)
-        case "tool_call_update":
-            return normalizeToolCallUpdate(payload, toolNames: toolNames)
+        case "tool_call", "tool_call_update":
+            let toolName = ACPRuntimeEventParsing.normalizedToolName(from: payload, toolNames: toolNames, providerID: providerID)
+            return sessionUpdate == "tool_call"
+                ? normalizeToolCall(payload, toolName: toolName)
+                : normalizeToolCallUpdate(payload, toolName: toolName)
         case "usage_update":
             return normalizeUsageUpdate(payload)
         case "session_info_update":
@@ -215,9 +246,8 @@ package enum ACPDefaultSessionUpdateNormalizer {
         }
     }
 
-    private static func normalizeToolCall(_ payload: [String: Any], toolNames: ACPToolNameResolution) -> [NormalizedAgentRuntimeEvent] {
+    private static func normalizeToolCall(_ payload: [String: Any], toolName: String) -> [NormalizedAgentRuntimeEvent] {
         let toolCallID = ACPRuntimeEventParsing.firstString(in: payload, keys: ["toolCallId"]) ?? UUID().uuidString
-        let toolName = ACPRuntimeEventParsing.normalizedToolName(from: payload, toolNames: toolNames)
         let argsJSON = ACPRuntimeEventParsing.serializeJSON(payload["rawInput"])
         return [
             .stream(
@@ -233,9 +263,8 @@ package enum ACPDefaultSessionUpdateNormalizer {
         ]
     }
 
-    private static func normalizeToolCallUpdate(_ payload: [String: Any], toolNames: ACPToolNameResolution) -> [NormalizedAgentRuntimeEvent] {
+    private static func normalizeToolCallUpdate(_ payload: [String: Any], toolName: String) -> [NormalizedAgentRuntimeEvent] {
         let toolCallID = ACPRuntimeEventParsing.firstString(in: payload, keys: ["toolCallId"]) ?? UUID().uuidString
-        let toolName = ACPRuntimeEventParsing.normalizedToolName(from: payload, toolNames: toolNames)
         let invocationID = ACPRuntimeEventParsing.stableInvocationUUID(rawValue: toolCallID)
         let status = ACPRuntimeEventParsing.firstString(in: payload, keys: ["status"])?.lowercased()
         let argsJSON = ACPRuntimeEventParsing.serializeJSON(payload["rawInput"])
@@ -299,7 +328,7 @@ package enum ACPDefaultSessionUpdateNormalizer {
         return []
     }
 
-    private static func durableLifecycleStatus(from status: String?) -> String? {
+    static func durableLifecycleStatus(from status: String?) -> String? {
         guard let status = status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !status.isEmpty else { return nil }
         switch status {
@@ -336,8 +365,8 @@ package enum ACPDefaultSessionUpdateNormalizer {
     }
 
     private static func normalizeUsageUpdate(_ payload: [String: Any]) -> [NormalizedAgentRuntimeEvent] {
-        let used = intValue(payload["used"])
-        let size = intValue(payload["size"])
+        let used = ACPRuntimeEventParsing.tokenCount(payload["used"])
+        let size = ACPRuntimeEventParsing.tokenCount(payload["size"])
         let cost = costAmount(from: payload["cost"])
         guard used != nil || size != nil || cost != nil else { return [] }
         return [
@@ -358,23 +387,6 @@ package enum ACPDefaultSessionUpdateNormalizer {
             return doubleValue(cost["amount"])
         }
         return doubleValue(value)
-    }
-
-    private static func intValue(_ value: Any?) -> Int? {
-        switch value {
-        case let int as Int:
-            int
-        case let int64 as Int64:
-            Int(int64)
-        case let double as Double:
-            Int(double)
-        case let number as NSNumber:
-            number.intValue
-        case let string as String:
-            Int(string.trimmingCharacters(in: .whitespacesAndNewlines))
-        default:
-            nil
-        }
     }
 
     private static func doubleValue(_ value: Any?) -> Double? {

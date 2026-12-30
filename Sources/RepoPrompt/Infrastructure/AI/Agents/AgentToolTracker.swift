@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import os
 import RepoPromptMCPServer
 
 /// Observes MCP tool usage for a single agent session and emits uniform events.
@@ -22,7 +23,8 @@ actor AgentToolTracker {
     func registerEnhancedObserver(
         runID: UUID,
         onCalled: @escaping @Sendable (UUID, String, [String: Value]?) async -> Void,
-        onCompleted: @escaping @Sendable (UUID, String, [String: Value]?, String, Bool) async -> Void
+        onCompleted: @escaping @Sendable (UUID, String, [String: Value]?, String, Bool) async -> Void,
+        onOrdinaryActivity: (@Sendable () -> Void)? = nil
     ) async -> UUID {
         let manager = ServerNetworkManager.shared
 
@@ -31,7 +33,8 @@ actor AgentToolTracker {
         // observer installed before a provider readiness boundary returns.
         let observer = ServerNetworkManager.ToolEventObserver(
             onCalled: onCalled,
-            onCompleted: onCompleted
+            onCompleted: onCompleted,
+            onOrdinaryActivity: onOrdinaryActivity
         )
         let token = await manager.registerToolEventObserver(for: runID, observer: observer)
         trackedRunID = runID
@@ -153,6 +156,10 @@ final class AgentToolEventDeliveryMailbox: @unchecked Sendable {
         lock.unlock()
     }
 
+    var isIdle: Bool {
+        lock.withLock { activeDrainToken == nil && queuedOperationHead == queuedOperations.count }
+    }
+
     func waitUntilIdle() async {
         await withCheckedContinuation { continuation in
             lock.lock()
@@ -169,12 +176,6 @@ final class AgentToolEventDeliveryMailbox: @unchecked Sendable {
     #if DEBUG
         func idleWaiterCountForTesting() -> Int {
             lock.withLock { idleContinuations.count }
-        }
-
-        func queuedOperationCountForTesting() -> Int {
-            lock.lock()
-            defer { lock.unlock() }
-            return queuedOperations.count - queuedOperationHead
         }
     #endif
 
@@ -251,6 +252,17 @@ final class AgentToolEventDeliveryMailbox: @unchecked Sendable {
 /// - CodexAgentModeCoordinator: /RepoPrompt/Services/AgentMode/Codex/CodexAgentModeCoordinator.swift
 /// - ACPIntegratedAgentModeRunner: /RepoPrompt/Services/AgentMode/Runners/ACPIntegratedAgentModeRunner.swift
 final class AgentToolTrackingController {
+    /// Only matching call/completion pairs in this registration can share an encoding.
+    /// Keep large payloads out of the cache even if their completions never arrive.
+    private struct CachedInvocationArgs {
+        let toolName: String
+        let args: [String: Value]
+        let json: String
+    }
+
+    private static let maxCachedInvocations = 64
+    private static let maxCachedArgumentBytes = 16 * 1024
+
     private let tracker = AgentToolTracker()
     private let eventDeliveryMailbox = AgentToolEventDeliveryMailbox()
     private var trackingTask: Task<Void, Never>?
@@ -272,8 +284,9 @@ final class AgentToolTrackingController {
         runID: UUID,
         attemptID: UUID? = nil,
         clientNameHint: String?,
-        onCalled: @escaping @MainActor (_ invocationID: UUID, _ toolName: String, _ args: [String: Value]?) -> Void,
-        onCompleted: @escaping @MainActor (_ invocationID: UUID, _ toolName: String, _ args: [String: Value]?, _ resultJSON: String, _ isError: Bool) -> Void
+        onCalled: @escaping @MainActor (_ invocationID: UUID, _ toolName: String, _ argsJSON: String?) -> Void,
+        onCompleted: @escaping @MainActor (_ invocationID: UUID, _ toolName: String, _ argsJSON: String?, _ resultJSON: String, _ isError: Bool) -> Void,
+        onOrdinaryActivity: (@MainActor @Sendable () -> Void)? = nil
     ) async {
         if trackedRunID == runID, trackingAttemptID == attemptID {
             if registrationRunID == runID, let registrationTask {
@@ -303,6 +316,7 @@ final class AgentToolTrackingController {
                 return trackedRunID == runID && trackingGeneration == generation
             }
             guard shouldRegister else { return }
+            let pendingArgs = OSAllocatedUnfairLock<[UUID: CachedInvocationArgs]>(initialState: [:])
             let token = await tracker.registerEnhancedObserver(
                 runID: runID,
                 onCalled: { [weak self, eventDeliveryMailbox] invocationID, toolName, args in
@@ -319,6 +333,16 @@ final class AgentToolTrackingController {
                         scannedItemCount: 0
                     )
                     eventDeliveryMailbox.enqueue { [weak self] in
+                        let argsJSON = Self.encodeArgsToJSON(args)
+                        pendingArgs.withLock { cache in
+                            cache[invocationID] = nil
+                            if let args, let argsJSON,
+                               cache.count < Self.maxCachedInvocations,
+                               argsJSON.utf8.count <= Self.maxCachedArgumentBytes
+                            {
+                                cache[invocationID] = CachedInvocationArgs(toolName: toolName, args: args, json: argsJSON)
+                            }
+                        }
                         #if DEBUG
                             let bodyDurationMicroseconds = await MainActor.run { [weak self] in
                                 let enteredAt = DispatchTime.now().uptimeNanoseconds
@@ -332,7 +356,9 @@ final class AgentToolTrackingController {
                                     )
                                 )
                                 guard let self, shouldDeliverCallback(for: runID) else { return 0 }
-                                MCPInvocationContextBridge.currentTaskLocal.withValue(invocationContext) { onCalled(invocationID, toolName, args) }
+                                MCPInvocationContextBridge.currentTaskLocal.withValue(invocationContext) {
+                                    onCalled(invocationID, toolName, argsJSON)
+                                }
                                 return Int((DispatchTime.now().uptimeNanoseconds - enteredAt) / 1000)
                             }
                             EditFlowPerf.lifecycleEvent(
@@ -347,7 +373,9 @@ final class AgentToolTrackingController {
                         #else
                             await MainActor.run { [weak self] in
                                 guard let self, shouldDeliverCallback(for: runID) else { return }
-                                MCPInvocationContextBridge.currentTaskLocal.withValue(invocationContext) { onCalled(invocationID, toolName, args) }
+                                MCPInvocationContextBridge.currentTaskLocal.withValue(invocationContext) {
+                                    onCalled(invocationID, toolName, argsJSON)
+                                }
                             }
                         #endif
                     }
@@ -366,6 +394,12 @@ final class AgentToolTrackingController {
                         scannedItemCount: 0
                     )
                     eventDeliveryMailbox.enqueue { [weak self] in
+                        let cached = pendingArgs.withLock { $0.removeValue(forKey: invocationID) }
+                        let argsJSON: String? = if let cached, cached.toolName == toolName, cached.args == args {
+                            cached.json
+                        } else {
+                            Self.encodeArgsToJSON(args)
+                        }
                         #if DEBUG
                             let bodyDurationMicroseconds = await MainActor.run { [weak self] in
                                 let enteredAt = DispatchTime.now().uptimeNanoseconds
@@ -379,7 +413,9 @@ final class AgentToolTrackingController {
                                     )
                                 )
                                 guard let self, shouldDeliverCallback(for: runID) else { return 0 }
-                                MCPInvocationContextBridge.currentTaskLocal.withValue(invocationContext) { onCompleted(invocationID, toolName, args, resultJSON, isError) }
+                                MCPInvocationContextBridge.currentTaskLocal.withValue(invocationContext) {
+                                    onCompleted(invocationID, toolName, argsJSON, resultJSON, isError)
+                                }
                                 return Int((DispatchTime.now().uptimeNanoseconds - enteredAt) / 1000)
                             }
                             EditFlowPerf.lifecycleEvent(
@@ -395,9 +431,20 @@ final class AgentToolTrackingController {
                         #else
                             await MainActor.run { [weak self] in
                                 guard let self, shouldDeliverCallback(for: runID) else { return }
-                                MCPInvocationContextBridge.currentTaskLocal.withValue(invocationContext) { onCompleted(invocationID, toolName, args, resultJSON, isError) }
+                                MCPInvocationContextBridge.currentTaskLocal.withValue(invocationContext) {
+                                    onCompleted(invocationID, toolName, argsJSON, resultJSON, isError)
+                                }
                             }
                         #endif
+                    }
+                },
+                onOrdinaryActivity: onOrdinaryActivity.map { callback in
+                    let deliver: @MainActor @Sendable () -> Void = { [weak self] in
+                        guard let self, trackedRunID == runID, trackingGeneration == generation else { return }
+                        callback()
+                    }
+                    return { @Sendable [eventDeliveryMailbox] in
+                        eventDeliveryMailbox.enqueue { await deliver() }
                     }
                 }
             )
@@ -505,16 +552,11 @@ final class AgentToolTrackingController {
         registrationTask = nil
     }
 
-    /// Flush the already-enqueued call observation before capturing its stable transcript row.
     func waitForPendingEventDeliveries() async {
         await eventDeliveryMailbox.waitUntilIdle()
     }
 
     #if DEBUG
-        func waitForPendingEventDeliveriesForTesting() async {
-            await waitForPendingEventDeliveries()
-        }
-
         var pendingEventDeliveryWaiterCountForTesting: Int {
             eventDeliveryMailbox.idleWaiterCountForTesting()
         }
@@ -527,7 +569,7 @@ final class AgentToolTrackingController {
 
     // MARK: - Helpers
 
-    /// Encode tool arguments to JSON string for display.
+    /// Encode tool arguments to JSON for display on the delivery mailbox before the UI hop.
     static func encodeArgsToJSON(_ args: [String: Value]?) -> String? {
         guard let args, !args.isEmpty else { return nil }
         do {

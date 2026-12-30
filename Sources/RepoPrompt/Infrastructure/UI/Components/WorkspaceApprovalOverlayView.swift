@@ -13,7 +13,7 @@ import SwiftUI
 /// Presents a modern, polished UI that blocks interaction until the user responds.
 /// Aligned with MCPApprovalOverlayView for consistent UX.
 struct WorkspaceApprovalOverlayView: View {
-    @ObservedObject var approvalManager: WorkspaceApprovalManager
+    let approvalManager: WorkspaceApprovalManager
     @State private var isSubmitting = false
     @State private var alwaysAllow = false
     @State private var isAnimating = false
@@ -167,8 +167,10 @@ struct WorkspaceApprovalOverlayView: View {
             riskWarningView
 
             // Always allow toggle
-            alwaysAllowToggle
-                .disabled(isSubmitting)
+            if request.operation.allowsStandingApproval {
+                alwaysAllowToggle
+                    .disabled(isSubmitting)
+            }
         }
         .padding(24)
     }
@@ -241,6 +243,23 @@ struct WorkspaceApprovalOverlayView: View {
                 .padding(.top, 4)
             }
 
+            if request.operation == .openWorkspace, let id = request.workspaceID {
+                Text(verbatim: id.uuidString)
+                    .font(.caption.monospaced())
+                    .foregroundColor(.secondary)
+                    .textSelection(.enabled)
+                if !request.workspaceRoots.isEmpty {
+                    ScrollView {
+                        Text(verbatim: request.workspaceRoots.joined(separator: "\n"))
+                            .font(.caption.monospaced())
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+                    .frame(maxHeight: 84)
+                }
+            }
+
             // Show folder path if applicable
             if let folderPath = request.folderPath {
                 HStack(spacing: 8) {
@@ -250,7 +269,7 @@ struct WorkspaceApprovalOverlayView: View {
                     Text(folderPath)
                         .font(.caption.monospaced())
                         .foregroundColor(.secondary)
-                        .lineLimit(2)
+                        .lineLimit(request.operation == .openWorkspace ? nil : 2)
                         .truncationMode(.middle)
                 }
                 .padding(.top, 2)
@@ -360,7 +379,7 @@ struct WorkspaceApprovalOverlayView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark")
                         .font(.system(size: 12, weight: .semibold))
-                    Text(alwaysAllow ? "Always Allow" : "Allow Once")
+                    Text(alwaysAllow && request.operation.allowsStandingApproval ? "Always Allow" : "Allow Once")
                         .font(.subheadline.weight(.medium))
                 }
                 .frame(maxWidth: .infinity)
@@ -380,7 +399,7 @@ struct WorkspaceApprovalOverlayView: View {
         isSubmitting = true
         let requestID = request.id
         let windowID = respondingWindowID
-        let remember = allow && alwaysAllow
+        let remember = allow && alwaysAllow && request.operation.allowsStandingApproval
         withAnimation(.easeInOut(duration: 0.2)) {
             isAnimating = false
         }

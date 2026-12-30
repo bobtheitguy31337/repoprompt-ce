@@ -1,6 +1,7 @@
 import Foundation
 import MCP
 import RepoPromptInstrumentation
+import RepoPromptMCPToolOutput
 import RepoPromptVCS
 
 @MainActor
@@ -340,7 +341,7 @@ struct AgentExploreMCPToolService {
         let targets = try await createFreshExploreTargets(
             count: messages.count,
             context: context,
-            inheritWorktreeBindings: worktreeRequest.inheritParentWorktreeBindings
+            inheritWorktreeBindings: worktreeRequest.inheritsParentWorktreeBindings(for: .newSession)
         )
         var started: [StartedExploreRun] = []
         started.reserveCapacity(messages.count)
@@ -409,7 +410,7 @@ struct AgentExploreMCPToolService {
         var routedReasoningEffortRaw: String?
         var routerSelectedTarget = false
         do {
-            if let routed = try await context.agentModeVM.routeSubagentTargetIfEnabled(
+            if let decision = try await context.agentModeVM.routeSubagentDecisionIfEnabled(
                 task: message,
                 surface: .headless,
                 baseline: context.selection.agentRaw.flatMap { agent in
@@ -417,6 +418,7 @@ struct AgentExploreMCPToolService {
                 },
                 allowUsageBalance: context.selection.usageBalancingEligible
             ) {
+                let routed = decision.target
                 selection = AgentMCPSelectionResolver.ResolvedSelection(
                     agentRaw: routed.agentRaw,
                     modelRaw: routed.modelRaw,
@@ -424,7 +426,7 @@ struct AgentExploreMCPToolService {
                     modelParameterSelections: routed.modelParameters
                 )
                 routedReasoningEffortRaw = routed.reasoningEffortRaw
-                routerSelectedTarget = true
+                routerSelectedTarget = decision.routedByModelRouter
                 #if DEBUG
                     perfRecorder.event("modelRouter.subagent.selected", fields: [
                         "entryPoint": "agent_explore.start",
@@ -578,7 +580,15 @@ struct AgentExploreMCPToolService {
         agentModeVM: AgentModeViewModel
     ) throws {
         for sessionID in sessionIDs {
-            guard let liveSession = try agentModeVM.authoritativeLiveSession(for: sessionID) else {
+            let liveSession: AgentModeViewModel.TabSession? =
+                if let local = try agentModeVM.authoritativeLiveSession(for: sessionID) {
+                    local
+                } else {
+                    AgentMCPCanonicalSessionResolver.detachedCanonicalWriter(
+                        sessionID: sessionID, agentModeVM: agentModeVM
+                    )?.writer.session
+                }
+            guard let liveSession else {
                 throw MCPError.invalidParams("Session '\(sessionID.uuidString)' is not a live explore child of the current agent session.")
             }
             guard liveSession.parentSessionID == callerSessionID,
@@ -635,11 +645,12 @@ struct AgentExploreMCPToolService {
         var snapshots: [AgentRunMCPSnapshot] = []
         snapshots.reserveCapacity(sessionIDs.count)
         for sessionID in sessionIDs {
-            if let registration = agentModeVM.mcpRuntime.registration(sessionID: sessionID),
-               let liveSnapshot = agentModeVM.mcpSnapshot(registration: registration)
+            let runtime = AgentMCPCanonicalSessionResolver.readMCPRuntime(sessionID: sessionID, agentModeVM: agentModeVM)
+            if let registration = runtime.registration(sessionID: sessionID),
+               let liveSnapshot = runtime.mcpSnapshot(registration: registration)
             {
                 snapshots.append(liveSnapshot)
-            } else if let registration = agentModeVM.mcpRuntime.registration(sessionID: sessionID),
+            } else if let registration = runtime.registration(sessionID: sessionID),
                       let storedSnapshot = await AgentRunSessionStore.snapshot(for: registration)
             {
                 snapshots.append(storedSnapshot)

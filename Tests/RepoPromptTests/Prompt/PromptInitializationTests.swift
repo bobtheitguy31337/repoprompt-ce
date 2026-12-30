@@ -1,4 +1,7 @@
+import Combine
 import Foundation
+import Observation
+import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
@@ -170,6 +173,32 @@ final class ReviewPromptUpgradeTests: XCTestCase {
 #if DEBUG
     @MainActor
     final class PromptInitialModelRefreshLifecycleTests: XCTestCase {
+        func testIndependentAgentProviderAdmissionTimesOutBeforeCredentialReads() async {
+            let backend = TestSecureStorageBackend()
+            let keys = KeyManager(secureService: SecureKeysService(secureStorage: backend))
+            let entered = XCTestExpectation(description: "provider bootstrap reached the persisted settings boundary")
+            let gate = Gate()
+            let api = APISettingsViewModel(
+                aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys,
+                storedDataLoadBoundary: {
+                    entered.fulfill()
+                    await gate.wait()
+                }
+            )
+            defer { gate.release()
+                api.prepareForWindowClose()
+            }
+            await fulfillment(of: [entered], timeout: 5)
+            let ready = await api.awaitInitialAgentProviderSettings(until: .now.advanced(by: .milliseconds(50)))
+            XCTAssertFalse(ready)
+            XCTAssertFalse(api.test_hasFinishedInitialStoredDataLoad)
+            let task = api.test_initialLoadTask
+            XCTAssertTrue(task?.isCancelled == true)
+            gate.release()
+            await task?.value
+            XCTAssertTrue(backend.calls.isEmpty, "Timed-out admission cancels the original load before credential reads")
+        }
+
         func testDefaultRefreshIsOwnedAndCloseJoinWaitsForItsLoadBoundary() async {
             let backend = TestSecureStorageBackend()
             let keys = KeyManager(secureService: SecureKeysService(secureStorage: backend))
@@ -205,6 +234,97 @@ final class ReviewPromptUpgradeTests: XCTestCase {
             XCTAssertTrue(joinFinished)
             XCTAssertTrue(backend.calls.isEmpty, "Closing at the boundary must prevent credential loading and downstream discovery.")
             XCTAssertFalse(api.test_hasFinishedInitialStoredDataLoad)
+        }
+
+        func testPromptViewModelIsolatesPropertyObservationAndTracksPackagingSettings() {
+            final class Counter: @unchecked Sendable {
+                var count = 0
+            }
+
+            let tempDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: tempDirectory) }
+            let settingsStore = GlobalSettingsStore(
+                fileStore: GlobalSettingsFileStore(fileURL: tempDirectory.appendingPathComponent("settings.json"))
+            )
+            let backend = TestSecureStorageBackend()
+            let keys = KeyManager(secureService: SecureKeysService(secureStorage: backend))
+            let queries = AIQueriesService(keyManager: keys)
+            let api = APISettingsViewModel(aiQueriesService: queries, keyManager: keys, loadStoredDataOnInit: false)
+            defer { api.prepareForWindowClose() }
+            let prompt = PromptViewModel(
+                fileManager: WorkspaceFilesViewModel(),
+                aiQueriesService: queries,
+                apiSettingsViewModel: api,
+                windowID: -9496,
+                settingsManager: WindowSettingsManager(windowID: -9496, store: settingsStore),
+                refreshAvailableModelsOnInit: false
+            )
+
+            let tabHits = Counter()
+            withObservationTracking {
+                _ = prompt.activeComposeTabID
+            } onChange: {
+                tabHits.count += 1
+            }
+            let packagingHits = Counter()
+            withObservationTracking {
+                _ = prompt.duplicateUserInstructionsAtTop
+            } onChange: {
+                packagingHits.count += 1
+            }
+            prompt.promptText = "Hello"
+            XCTAssertEqual(tabHits.count, 0)
+            XCTAssertEqual(packagingHits.count, 0)
+
+            var observedTabs: [UUID?] = []
+            let subscription = prompt.activeComposeTabIDChanges.sink { observedTabs.append($0) }
+            defer { subscription.cancel() }
+            let nextTabID = UUID()
+            prompt.setActiveComposeTabID(nextTabID)
+            XCTAssertEqual(tabHits.count, 1)
+            XCTAssertEqual(observedTabs, [nil, nextTabID])
+
+            let promptTextHits = Counter()
+            withObservationTracking {
+                _ = prompt.promptText
+            } onChange: {
+                promptTextHits.count += 1
+            }
+            prompt.duplicateUserInstructionsAtTop.toggle()
+            XCTAssertEqual(packagingHits.count, 1)
+            XCTAssertEqual(promptTextHits.count, 0)
+
+            prompt.setAvailableModels([.gpt61SolLow])
+            var texts: [String] = []
+            var models: [[AIModel]] = []
+            let textSubscription = prompt.promptTextChanges.sink { value in
+                XCTAssertEqual(prompt.promptText, value)
+                texts.append(value)
+            }
+            let modelSubscription = prompt.availableModelsChanges.sink { value in
+                XCTAssertEqual(prompt.availableModels, value)
+                models.append(value)
+            }
+            prompt.promptText = "Next"
+            prompt.setAvailableModels([])
+            XCTAssertEqual(promptTextHits.count, 1)
+            textSubscription.cancel()
+            modelSubscription.cancel()
+            prompt.promptText = "Ignored"
+            prompt.setAvailableModels([.gpt61SolLow])
+            XCTAssertEqual(texts, ["Hello", "Next"])
+            XCTAssertEqual(models, [[.gpt61SolLow], []])
+
+            let originalSpellCheck = UserDefaults.standard.object(forKey: "spellCheckInstructions")
+            defer { UserDefaults.standard.set(originalSpellCheck, forKey: "spellCheckInstructions") }
+            let spellCheckHits = Counter()
+            withObservationTracking {
+                _ = prompt.spellCheckInstructions
+            } onChange: {
+                spellCheckHits.count += 1
+            }
+            prompt.spellCheckInstructions.toggle()
+            XCTAssertEqual(spellCheckHits.count, 1)
         }
 
         @MainActor

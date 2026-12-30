@@ -1,7 +1,10 @@
+import Combine
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptInstrumentation
 
-enum AgentSidebarDateSectionBucket: CaseIterable, Hashable, Identifiable {
+enum AgentSidebarDateSectionBucket: String, CaseIterable, Hashable, Codable, Identifiable {
+    case pinned
     case today
     case yesterday
     case previous
@@ -12,6 +15,8 @@ enum AgentSidebarDateSectionBucket: CaseIterable, Hashable, Identifiable {
 
     var title: String {
         switch self {
+        case .pinned:
+            "Pinned"
         case .today:
             "Today"
         case .yesterday:
@@ -21,32 +26,69 @@ enum AgentSidebarDateSectionBucket: CaseIterable, Hashable, Identifiable {
         }
     }
 
+    var sortOrder: Int {
+        switch self {
+        case .pinned:
+            0
+        case .today:
+            1
+        case .yesterday:
+            2
+        case .previous:
+            3
+        }
+    }
+
+    /// Precomputed day boundaries for bucketing many dates against a single `(now, calendar)`
+    /// without repeated `Calendar` ICU calls per row.
+    struct DayBoundaries: Equatable {
+        let now: Date
+        let todayStart: Date
+        let yesterdayStart: Date?
+
+        init(now: Date = Date(), calendar: Calendar = .current) {
+            self.now = now
+            let today = calendar.startOfDay(for: now)
+            todayStart = today
+            yesterdayStart = calendar
+                .date(byAdding: .day, value: -1, to: today)
+                .map { calendar.startOfDay(for: $0) }
+        }
+
+        func bucket(for date: Date) -> AgentSidebarDateSectionBucket {
+            let clampedDate = min(date, now)
+            if clampedDate >= todayStart {
+                return .today
+            }
+            if let yesterdayStart, clampedDate >= yesterdayStart {
+                return .yesterday
+            }
+            return .previous
+        }
+
+        /// Calendar-day identity for projection caches: `now` changes on every clock read,
+        /// whereas day boundaries only change across midnight or a timezone/calendar change.
+        static func == (lhs: DayBoundaries, rhs: DayBoundaries) -> Bool {
+            lhs.todayStart == rhs.todayStart && lhs.yesterdayStart == rhs.yesterdayStart
+        }
+    }
+
     static func bucket(
         for date: Date,
         relativeTo now: Date = Date(),
         calendar: Calendar = .current
     ) -> AgentSidebarDateSectionBucket {
-        let clampedDate = min(date, now)
-        let todayStart = calendar.startOfDay(for: now)
-        let dateStart = calendar.startOfDay(for: clampedDate)
-        if dateStart == todayStart {
-            return .today
-        }
-        if let yesterdayStart = calendar.date(byAdding: .day, value: -1, to: todayStart),
-           calendar.isDate(dateStart, inSameDayAs: yesterdayStart)
-        {
-            return .yesterday
-        }
-        return .previous
+        DayBoundaries(now: now, calendar: calendar).bucket(for: date)
     }
 
     /// Model identity for one contiguous run of this bucket.
     ///
     /// The sidebar list does not use this as a `ForEach` key. Each row is keyed
-    /// by its own id. `ordinal` keeps a second run of the same day (a pinned
-    /// group separated from later unpinned rows) distinct from the first.
+    /// by its own id. `ordinal` keeps repeated runs of a day distinct during restoration.
     func sectionID(ordinal: Int) -> UUID {
         let bucketByte: UInt8 = switch self {
+        case .pinned:
+            0
         case .today:
             1
         case .yesterday:
@@ -85,8 +127,8 @@ enum AgentSelectedRestorationSettlement: Equatable {
 }
 
 /// Store-owned sidebar restoration baseline (§5.2): captured once per index owner from persisted
-/// metadata only, then extended by admission. While it exists it alone decides row placement and date
-/// headings; it is never persisted and holds no session or live/index dates.
+/// metadata only, then extended by admission. It stabilizes unpinned placement and date headings
+/// and is never persisted. Manual pin ranks are retained independently of the selected sidebar sort.
 struct AgentSidebarRestoreBaseline: Equatable {
     struct Entry: Equatable {
         let ordinal: Int
@@ -148,7 +190,6 @@ struct AgentSidebarRestoreJoin: Equatable {
 
     enum DeferralReason: Equatable {
         case agentModeInactive
-        case initialSystemDeferral
     }
 
     enum IndexSide: Equatable {
@@ -260,7 +301,7 @@ protocol AgentWorkspaceSessionIndexStoreDelegate: AnyObject {
 /// (~500 lines, 107 references). The store owns the DATA and OWNER VALIDATION;
 /// the view model owns the REFRESH FLOW that populates the data.
 @MainActor
-final class AgentWorkspaceSessionIndexStore: ObservableObject {
+final class AgentWorkspaceSessionIndexStore {
     private let perfRecorder: any AgentModePerfRecording
 
     private let restorationDeadlineWait: @Sendable () async throws -> Void
@@ -288,36 +329,55 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
 
     private var suppressDelegateNotifications = false
     private var isApplyingSessionIndexDelta = false
+    private var isPublishingStructuralChange = false
     private var sessionIDsByTabID: [UUID: Set<UUID>] = [:]
     #if DEBUG
         var test_metadataRowsVisited = 0
     #endif
 
-    // MARK: - Published data (formerly @Published on AgentModeViewModel)
+    // MARK: - Indexed session data (formerly @Published on AgentModeViewModel)
 
-    @Published private(set) var sessionIndex: [UUID: AgentSessionIndexEntry] = [:] {
+    private let censusIndexChangesSubject = PassthroughSubject<Void, Never>()
+    var censusIndexChanges: AnyPublisher<Void, Never> {
+        censusIndexChangesSubject.eraseToAnyPublisher()
+    }
+
+    /// Two stores can have the same write count but different sidebar content.
+    let revisionScope = UUID()
+    private var sessionIndexRevision: UInt64 = 0
+    private var sessionListSortDatesRevision: UInt64 = 0
+
+    private static func advance(_ revision: inout UInt64) {
+        revision &+= 1
+        if revision == 0 { revision = 1 }
+    }
+
+    private(set) var sessionIndex: [UUID: AgentSessionIndexEntry] = [:] {
         didSet {
-            if !isApplyingSessionIndexDelta {
-                sessionIDsByTabID.removeAll(keepingCapacity: true)
-                for entry in sessionIndex.values {
-                    sessionIDsByTabID[entry.tabID, default: []].insert(entry.id)
-                }
+            Self.advance(&sessionIndexRevision)
+            guard !isApplyingSessionIndexDelta else { return }
+            sessionIDsByTabID.removeAll(keepingCapacity: true)
+            for entry in sessionIndex.values {
+                sessionIDsByTabID[entry.tabID, default: []].insert(entry.id)
             }
+            censusIndexChangesSubject.send()
             guard !suppressDelegateNotifications else { return }
             delegate?.sessionIndexStore(self, didChangeStateWithReason: .sessionIndex)
         }
     }
 
-    @Published private(set) var sessionListSortDates: [UUID: Date] = [:] {
+    private(set) var sessionListSortDates: [UUID: Date] = [:] {
         didSet {
+            Self.advance(&sessionListSortDatesRevision)
             guard !suppressDelegateNotifications else { return }
             delegate?.sessionIndexStore(self, didChangeStateWithReason: .sortDates)
         }
     }
 
-    @Published private(set) var sessionListCacheReady: Bool = false {
+    private(set) var sessionListCacheReady: Bool = false {
         didSet {
             guard sessionListCacheReady != oldValue else { return }
+            censusIndexChangesSubject.send()
             guard !suppressDelegateNotifications else { return }
             delegate?.sessionIndexStore(self, didChangeStateWithReason: .sessionList)
         }
@@ -328,6 +388,7 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
     private(set) var sessionIndexActivationEpoch: UInt64 = 0
     private(set) var latestSessionIndexOwner: SessionIndexOwner?
     private(set) var sessionIndexOwner: SessionIndexOwner?
+    private var indexWorkspace: AgentSessionWorkspaceDescriptor?
     private(set) var sessionListSortDatesOwner: SessionIndexOwner?
     private(set) var sessionListCacheReadyOwner: SessionIndexOwner?
 
@@ -419,6 +480,13 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
 
     // MARK: - Owner-validated projections
 
+    /// A storage move can keep the same UUID and activation epoch. The old location
+    /// cannot supply either children or proof that the new history has been loaded.
+    func censusIndex(for workspace: AgentSessionWorkspaceDescriptor) -> (entries: [UUID: AgentSessionIndexEntry], ready: Bool) {
+        guard indexWorkspace == workspace else { return ([:], false) }
+        return (ownerValidatedSessionIndex, ownerValidatedSessionListCacheReady)
+    }
+
     var ownerValidatedSessionIndex: [UUID: AgentSessionIndexEntry] {
         guard let owner = sessionIndexOwner,
               isOwnerCurrent(owner)
@@ -426,6 +494,19 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
             return [:]
         }
         return sessionIndex
+    }
+
+    /// Monotonic revision for `ownerValidatedSessionIndex`, returning `0` whenever the
+    /// validated dictionary is empty or unowned. Enables O(1) sidebar fingerprinting
+    /// without retaining or deep-comparing thousands of `AgentSessionIndexEntry` values.
+    var ownerValidatedSessionIndexRevision: UInt64 {
+        guard let owner = sessionIndexOwner,
+              isOwnerCurrent(owner),
+              !sessionIndex.isEmpty
+        else {
+            return 0
+        }
+        return sessionIndexRevision
     }
 
     func ownerValidatedEntries(forTabID tabID: UUID) -> [AgentSessionIndexEntry] {
@@ -445,6 +526,18 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
             return [:]
         }
         return sessionListSortDates
+    }
+
+    /// Monotonic revision for `ownerValidatedSessionListSortDates`, returning `0` whenever
+    /// the validated dictionary is empty or unowned.
+    var ownerValidatedSessionListSortDatesRevision: UInt64 {
+        guard let owner = sessionListSortDatesOwner,
+              isOwnerCurrent(owner),
+              !sessionListSortDates.isEmpty
+        else {
+            return 0
+        }
+        return sessionListSortDatesRevision
     }
 
     var ownerValidatedSessionListCacheReady: Bool {
@@ -501,12 +594,17 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
             delegate?.sessionIndexStore(self, didChangeStateWithReason: .sessionIndex)
         }
         sessionIndexOwner = owner
+        indexWorkspace = workspace.map { AgentSessionWorkspaceDescriptor($0) }
         sessionListSortDatesOwner = owner
         sessionListCacheReadyOwner = owner
         sessionIndexLocalUpserts.removeAll()
         sessionIndexLocalRemovals.removeAll()
-        sessionIndex.removeAll()
-        sessionListSortDates.removeAll()
+        if !sessionIndex.isEmpty {
+            sessionIndex.removeAll()
+        }
+        if !sessionListSortDates.isEmpty {
+            sessionListSortDates.removeAll()
+        }
         sessionListCacheReady = false
         if let workspace, var baseline = delegate?.makeSidebarRestoreBaseline(
             for: workspace,
@@ -687,7 +785,7 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
     /// `publishSessionIndexReplacement` after checking the refresh token.
     func setSessionIndexAndRebuildSortDates(_ replacement: [UUID: AgentSessionIndexEntry]) {
         let indexChanged = sessionIndex != replacement
-        let previousSortDates = sessionListSortDates
+        let previousSortDatesRevision = sessionListSortDatesRevision
 
         // The index and its derived sort dates are one logical sidebar state.
         // Publishing their didSet notifications separately exposed an
@@ -702,7 +800,7 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
             rebuildSessionSortDatesFromIndex()
         }
 
-        let sortDatesChanged = previousSortDates != sessionListSortDates
+        let sortDatesChanged = previousSortDatesRevision != sessionListSortDatesRevision
         guard indexChanged || sortDatesChanged else { return }
         delegate?.sessionIndexStore(
             self,
@@ -716,33 +814,16 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
         sessionIndexLocalUpserts[entry.id] = entry
         let previous = sessionIndex[entry.id]
         guard previous != entry else { return }
-        let wasSuppressed = suppressDelegateNotifications
-        suppressDelegateNotifications = true
-        isApplyingSessionIndexDelta = true
-        if let previous {
-            sessionIDsByTabID[previous.tabID]?.remove(entry.id)
-            if sessionIDsByTabID[previous.tabID]?.isEmpty == true { sessionIDsByTabID.removeValue(forKey: previous.tabID) }
+        if let previous, previous.tabID != entry.tabID {
+            removeTabMembership(previous)
         }
+        isApplyingSessionIndexDelta = true
         sessionIDsByTabID[entry.tabID, default: []].insert(entry.id)
         sessionIndex[entry.id] = entry
         isApplyingSessionIndexDelta = false
-        sessionListSortDatesOwner = sessionIndexOwner
-        if previous?.tabID != entry.tabID || previous?.lastUserMessageAt != entry.lastUserMessageAt || previous?.savedAt != entry.savedAt {
-            let affectedTabs = Set([previous?.tabID, entry.tabID].compactMap(\.self))
-            for tabID in affectedTabs {
-                let entries = ownerValidatedEntries(forTabID: tabID)
-                let dates = AgentSessionRestoreSupport.sidebarSortDates(from: Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0) }))
-                if sessionListSortDates[tabID] != dates[tabID] { sessionListSortDates[tabID] = dates[tabID] }
-            }
-        }
-        suppressDelegateNotifications = wasSuppressed
-        if !wasSuppressed {
-            delegate?.sessionIndexStore(
-                self,
-                didChangeStateWithReason:
-                previous != nil && previous?.parentSessionID == entry.parentSessionID ? .sessionMetadata : .sessionIndex
-            )
-        }
+        let datesChanged = previous?.tabID != entry.tabID || previous?.lastUserMessageAt != entry.lastUserMessageAt || previous?.savedAt != entry.savedAt
+        let reason: SessionIndexStateChangeReason = previous != nil && previous?.parentSessionID == entry.parentSessionID ? .sessionMetadata : .sessionIndex
+        finishLocalChange(affectedTabs: datesChanged ? Set([previous?.tabID, entry.tabID].compactMap(\.self)) : [], reason: reason)
     }
 
     func applyLocalRemoval(sessionID: UUID) {
@@ -753,9 +834,56 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
         }
         sessionIndexLocalUpserts.removeValue(forKey: sessionID)
         sessionIndexLocalRemovals.insert(sessionID)
-        if sessionIndex.removeValue(forKey: sessionID) != nil {
-            rebuildSessionSortDatesFromIndex()
+        guard let removed = sessionIndex[sessionID] else { return }
+        removeTabMembership(removed)
+        isApplyingSessionIndexDelta = true
+        sessionIndex.removeValue(forKey: sessionID)
+        isApplyingSessionIndexDelta = false
+        finishLocalChange(affectedTabs: [removed.tabID], reason: .sessionIndex)
+    }
+
+    private func removeTabMembership(_ entry: AgentSessionIndexEntry) {
+        sessionIDsByTabID[entry.tabID]?.remove(entry.id)
+        if sessionIDsByTabID[entry.tabID]?.isEmpty == true {
+            sessionIDsByTabID.removeValue(forKey: entry.tabID)
         }
+    }
+
+    /// Publish only after the reverse lookup and the affected dates agree. A census
+    /// subscriber can synchronously install a replacement index during delivery.
+    private func finishLocalChange(affectedTabs: Set<UUID>, reason: SessionIndexStateChangeReason) {
+        let wasSuppressed = suppressDelegateNotifications
+        suppressDelegateNotifications = true
+        sessionListSortDatesOwner = sessionIndexOwner
+        for tabID in affectedTabs {
+            let entries = ownerValidatedEntries(forTabID: tabID)
+            let dates = AgentSessionRestoreSupport.sidebarSortDates(from: Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0) }))
+            if sessionListSortDates[tabID] != dates[tabID] { sessionListSortDates[tabID] = dates[tabID] }
+        }
+        suppressDelegateNotifications = wasSuppressed
+        // Only the newest nested write notifies the delegate. A synchronous
+        // rename must still rebuild the census if it interrupted a removal.
+        let revision = sessionIndexRevision
+        let wasPublishingStructuralChange = isPublishingStructuralChange
+        isPublishingStructuralChange = wasPublishingStructuralChange || reason == .sessionIndex
+        censusIndexChangesSubject.send()
+        isPublishingStructuralChange = wasPublishingStructuralChange
+        guard !wasSuppressed, revision == sessionIndexRevision else { return }
+        delegate?.sessionIndexStore(self, didChangeStateWithReason: wasPublishingStructuralChange ? .sessionIndex : reason)
+    }
+
+    @discardableResult
+    func applyLocalRemovals(sessionIDs: Set<UUID>) -> Bool {
+        guard let owner = sessionIndexOwner, isOwnerCurrent(owner), !sessionIDs.isEmpty else { return false }
+        var replacement = sessionIndex
+        for id in sessionIDs {
+            sessionIndexLocalUpserts.removeValue(forKey: id)
+            sessionIndexLocalRemovals.insert(id)
+            replacement.removeValue(forKey: id)
+        }
+        guard replacement.count != sessionIndex.count else { return false }
+        setSessionIndexAndRebuildSortDates(replacement)
+        return true
     }
 
     func rebuildSessionSortDatesFromIndex() {
@@ -763,7 +891,7 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
             let rebuildStartMS = perfRecorder.timestampMSIfEnabled()
             let debugSessionIndexCount = sessionIndex.count
         #endif
-        var sortDates = AgentSessionRestoreSupport.sidebarSortDates(from: sessionIndex)
+        let sortDates = AgentSessionRestoreSupport.sidebarSortDates(from: sessionIndex)
         sessionListSortDatesOwner = sessionIndexOwner
         if sessionListSortDates != sortDates {
             sessionListSortDates = sortDates
@@ -786,12 +914,21 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
     /// view model's `publishSessionIndexReplacement` after it has already
     /// applied the overlay and validated the refresh token.
     func setSessionIndex(_ entries: [UUID: AgentSessionIndexEntry]) {
+        guard sessionIndex != entries else { return }
         sessionIndex = entries
     }
 
     /// Removes a sort-date entry for a tab. Used by session teardown paths
     /// that previously called `sessionListSortDates.removeValue(forKey:)`.
     func removeSortDate(forTabID tabID: UUID) {
+        guard sessionListSortDates[tabID] != nil else {
+            // Clearing a chat can change the live row even when it never had a sort date.
+            // Recheck the fingerprint without manufacturing a date change.
+            if !suppressDelegateNotifications {
+                delegate?.sessionIndexStore(self, didChangeStateWithReason: .sortDates)
+            }
+            return
+        }
         sessionListSortDates.removeValue(forKey: tabID)
     }
 

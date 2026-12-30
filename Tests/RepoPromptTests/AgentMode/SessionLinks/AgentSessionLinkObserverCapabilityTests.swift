@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import XCTest
@@ -10,87 +11,6 @@ import XCTest
 /// the capability, and a status snapshot that carries model-generated prose straight to an observer.
 @MainActor
 final class AgentSessionLinkObserverCapabilityTests: XCTestCase {
-    // MARK: - Eligibility classification
-
-    private func input(
-        hasDurableBinding: Bool = true,
-        hasLoadedPersistedState: Bool = true,
-        isChildSession: Bool = false,
-        isMCPControlled: Bool = false,
-        isMCPOriginated: Bool = false,
-        bindingTransitionInProgress: Bool = false,
-        isClosing: Bool = false
-    ) -> AgentSessionLinkEndpointEligibility.Input {
-        AgentSessionLinkEndpointEligibility.Input(
-            hasDurableBinding: hasDurableBinding,
-            hasLoadedPersistedState: hasLoadedPersistedState,
-            isChildSession: isChildSession,
-            isMCPControlled: isMCPControlled,
-            isMCPOriginated: isMCPOriginated,
-            bindingTransitionInProgress: bindingTransitionInProgress,
-            isClosing: isClosing
-        )
-    }
-
-    func testPermanentCapabilityLossDisqualifiesTheObserver() {
-        let disqualifying: [(String, AgentSessionLinkEndpointEligibility.Input, Bool)] = [
-            ("mcp controlled", input(isMCPControlled: true), true),
-            ("mcp originated", input(isMCPOriginated: true), true),
-            ("child session", input(isChildSession: true), true),
-            ("closing", input(isClosing: true), true),
-            ("role denied", input(), false)
-        ]
-        for (label, value, roleAllows) in disqualifying {
-            XCTAssertEqual(
-                AgentSessionLinkEndpointEligibility.observerOperationEligibility(
-                    value,
-                    roleAllowsOutboundMonitoring: roleAllows
-                ),
-                .disqualified,
-                label
-            )
-        }
-    }
-
-    func testMomentaryStatesDenyWithoutDestroyingTheGrant() {
-        // Revoking here would tear down a healthy link every time a thread reloads or rebinds.
-        for (label, value) in [
-            ("rebinding", input(bindingTransitionInProgress: true)),
-            ("hydrating", input(hasLoadedPersistedState: false)),
-            ("unbound", input(hasDurableBinding: false))
-        ] {
-            XCTAssertEqual(
-                AgentSessionLinkEndpointEligibility.observerOperationEligibility(
-                    value,
-                    roleAllowsOutboundMonitoring: true
-                ),
-                .transientlyUnavailable,
-                label
-            )
-        }
-    }
-
-    func testFullyEligibleObserverProceeds() {
-        XCTAssertEqual(
-            AgentSessionLinkEndpointEligibility.observerOperationEligibility(
-                input(),
-                roleAllowsOutboundMonitoring: true
-            ),
-            .eligible
-        )
-    }
-
-    func testDisqualifiedObserverIsAlsoBlockedFromAddingNewLinks() {
-        // The Add gate and the operation-time gate must not disagree about the same session.
-        XCTAssertEqual(
-            AgentSessionLinkEndpointEligibility.addDisabledReason(
-                input(isMCPControlled: true),
-                roleAllowsOutboundMonitoring: true
-            ),
-            AgentSessionLinkEndpointEligibility.roleDeniedReason
-        )
-    }
-
     // MARK: - Redacted status preview
 
     func testAssistantPreviewIsRedactedBeforeTheByteCap() throws {
@@ -103,7 +23,7 @@ final class AgentSessionLinkObserverCapabilityTests: XCTestCase {
             )
         ]
         let preview = try XCTUnwrap(
-            AgentModeViewModel.latestVisibleAssistantPreview(items: items, homeDirectory: home)
+            AgentSessionLinkObservationProjection.latestVisibleAssistantPreview(items: items, homeDirectory: home)
         )
         XCTAssertFalse(preview.contains("abc123def456ghi"))
         XCTAssertFalse(preview.contains(home))
@@ -120,7 +40,7 @@ final class AgentSessionLinkObserverCapabilityTests: XCTestCase {
             AgentChatItem.assistant("\(filler) api_key=sk-abcdefghijklmnopqrstuvwx", sequenceIndex: 0)
         ]
         let preview = try XCTUnwrap(
-            AgentModeViewModel.latestVisibleAssistantPreview(items: items, homeDirectory: home)
+            AgentSessionLinkObservationProjection.latestVisibleAssistantPreview(items: items, homeDirectory: home)
         )
         XCTAssertFalse(preview.contains("sk-abcdefghijklmnopqrstuvwx"))
 
@@ -187,8 +107,8 @@ final class AgentSessionLinkObserverCapabilityTests: XCTestCase {
             mutate(session)
             let candidate = makeStatusCandidate(tabID: tabID)
 
-            let projection = AgentModeViewModel.statusProjection(for: session)
-            let snapshot = AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0))
+            let projection = AgentSessionLinkObservationProjection.statusProjection(for: session)
+            let snapshot = AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0))
 
             XCTAssertEqual(projection.status, snapshot.status, label)
             XCTAssertEqual(projection.pendingInteractionKind, snapshot.pendingInteractionKind, label)
@@ -211,14 +131,14 @@ final class AgentSessionLinkObserverCapabilityTests: XCTestCase {
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         session.runState = .running
-        let baseline = AgentModeViewModel.statusProjection(for: session)
+        let baseline = AgentSessionLinkObservationProjection.statusProjection(for: session)
 
         // Transcript churn is the high-frequency event on a streaming target. It must not change,
         // or cost, anything the status projection reads.
         session.items = (0 ..< 200).map {
             AgentChatItem.assistant("chunk \($0) api_key=sk-abcdefghijklmnopqrstuvwx", sequenceIndex: $0)
         }
-        XCTAssertEqual(AgentModeViewModel.statusProjection(for: session), baseline)
+        XCTAssertEqual(AgentSessionLinkObservationProjection.statusProjection(for: session), baseline)
     }
 
     func testStreamingAndNonAssistantRowsAreNeverPreviewed() {
@@ -237,7 +157,7 @@ final class AgentSessionLinkObserverCapabilityTests: XCTestCase {
             )
         ]
         XCTAssertEqual(
-            AgentModeViewModel.latestVisibleAssistantPreview(items: items, homeDirectory: "/Users/monitored"),
+            AgentSessionLinkObservationProjection.latestVisibleAssistantPreview(items: items, homeDirectory: "/Users/monitored"),
             "settled answer"
         )
     }

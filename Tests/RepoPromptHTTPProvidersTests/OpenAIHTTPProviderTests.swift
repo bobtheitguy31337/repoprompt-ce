@@ -29,12 +29,12 @@ final class OpenAITransportChunkTests: XCTestCase {
         let heartbeatChoice: [String: Any] = ["delta": [String: Any](), "index": 0]
         let semanticChoice: [String: Any] = ["delta": ["content": "content"], "index": 1]
 
-        XCTAssertTrue(try OpenAIProvider.isTransportActivityChunk(chunk(["choices": [heartbeatChoice]])))
-        XCTAssertTrue(try OpenAIProvider.isTransportActivityChunk(chunk([
+        XCTAssertTrue(try OpenAIChatTransport.isTransportActivityChunk(chunk(["choices": [heartbeatChoice]])))
+        XCTAssertTrue(try OpenAIChatTransport.isTransportActivityChunk(chunk([
             "choices": [heartbeatChoice, semanticChoice]
         ])))
-        XCTAssertFalse(try OpenAIProvider.isTransportActivityChunk(chunk(["choices": []])))
-        XCTAssertFalse(try OpenAIProvider.isTransportActivityChunk(chunk([
+        XCTAssertFalse(try OpenAIChatTransport.isTransportActivityChunk(chunk(["choices": []])))
+        XCTAssertFalse(try OpenAIChatTransport.isTransportActivityChunk(chunk([
             "choices": [["index": 0]]
         ])))
 
@@ -52,15 +52,15 @@ final class OpenAITransportChunkTests: XCTestCase {
             ["refusal": "refusal"]
         ]
         for delta in semanticDeltas {
-            XCTAssertFalse(try OpenAIProvider.isTransportActivityChunk(chunk([
+            XCTAssertFalse(try OpenAIChatTransport.isTransportActivityChunk(chunk([
                 "choices": [["delta": delta, "index": 0]]
             ])))
         }
 
-        XCTAssertFalse(try OpenAIProvider.isTransportActivityChunk(chunk([
+        XCTAssertFalse(try OpenAIChatTransport.isTransportActivityChunk(chunk([
             "choices": [["delta": [String: Any](), "finish_reason": "stop", "index": 0]]
         ])))
-        XCTAssertFalse(try OpenAIProvider.isTransportActivityChunk(chunk([
+        XCTAssertFalse(try OpenAIChatTransport.isTransportActivityChunk(chunk([
             "choices": [heartbeatChoice],
             "usage": ["prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3]
         ])))
@@ -79,7 +79,7 @@ final class OpenAITransportChunkTests: XCTestCase {
             hasFinishReason: Bool = false,
             hasUsage: Bool = false
         ) -> Bool {
-            OpenAIProvider.isTransportActivityChunk(
+            OpenAIChatTransport.isTransportActivityChunk(
                 hasChoice: hasChoice,
                 hasDelta: hasDelta,
                 content: content,
@@ -145,6 +145,39 @@ final class OpenAIMessageEncodingTests: XCTestCase {
         XCTAssertTrue(try jsonText(XCTUnwrap(messages.last)).contains("AQID"))
     }
 
+    func testOpenAIChatMultiTurnKeepsContextAnchoredOnFirstUserTurn() throws {
+        let turn1 = AIMessage(
+            systemPrompt: "shared-system",
+            fileTree: "Sources/App.swift",
+            fileBlocks: ["File: Sources/App.swift\n```swift\nstruct App {}\n```"],
+            conversationMessages: [.init(role: .user, content: "First question")],
+            temperature: nil,
+            promptSectionsOrder: PromptAssemblyBuilder.defaultSectionOrder,
+            disabledPromptSections: []
+        )
+        let turn2 = AIMessage(
+            systemPrompt: "shared-system",
+            fileTree: "Sources/App.swift",
+            fileBlocks: ["File: Sources/App.swift\n```swift\nstruct App {}\n```"],
+            conversationMessages: [
+                .init(role: .user, content: "First question"),
+                .init(role: .assistant, content: "First answer"),
+                .init(role: .user, content: "Second question")
+            ],
+            temperature: nil,
+            promptSectionsOrder: PromptAssemblyBuilder.defaultSectionOrder,
+            disabledPromptSections: []
+        )
+
+        let m1 = try XCTUnwrap(try jsonObject(turn1.openAIChatMessages(embedSystemPrompt: false)) as? [[String: Any]])
+        let m2 = try XCTUnwrap(try jsonObject(turn2.openAIChatMessages(embedSystemPrompt: false)) as? [[String: Any]])
+
+        // System (index 0) and first user turn with repo context (index 1) remain byte-for-byte identical across turns.
+        XCTAssertEqual(try jsonText(m1[0]), try jsonText(m2[0]))
+        XCTAssertEqual(try jsonText(m1[1]), try jsonText(m2[1]))
+        XCTAssertEqual(m2[3]["content"] as? String, "Second question")
+    }
+
     func testOpenAIResponsesAttachesOnlyToFinalUserTurn() throws {
         let json = try jsonObject(makeMessage().openAIResponsesInput())
         let text = try jsonText(json)
@@ -195,23 +228,88 @@ final class OpenAIMessageEncodingTests: XCTestCase {
     }
 }
 
-final class ZAIHTTPProviderEndpointTests: XCTestCase {
-    func testDefaultProviderUsesGeneralZAIEndpoint() {
-        let provider = ZAIProvider(host: HTTPTestHost(), apiKey: "test-key")
-
-        XCTAssertEqual(provider.endpoint, .generalAPI)
-        XCTAssertEqual(provider.endpoint.baseURL.absoluteString, "https://api.z.ai/api/paas")
-    }
-
-    func testCodingPlanProviderUsesDedicatedCodingEndpoint() {
-        let provider = ZAIProvider(host: HTTPTestHost(), apiKey: "test-key", endpoint: .codingPlan)
-
-        XCTAssertEqual(provider.endpoint, .codingPlan)
-        XCTAssertEqual(provider.endpoint.baseURL.absoluteString, "https://api.z.ai/api/coding/paas")
-    }
-}
-
 final class OpenAIHTTPExecutionTests: XCTestCase {
+    func testOpenAIResponsesEmitsStablePromptCacheKeyAcrossModesAndTurnsAndSkipsNonOpenAIHosts() throws {
+        let host = HTTPTestHost()
+        let openAIProvider = OpenAIProvider(host: host)
+        let nonOpenAIURL = try XCTUnwrap(URL(string: "https://generativelanguage.googleapis.com"))
+        let nonOpenAIProvider = OpenAIProvider(host: host, baseURL: nonOpenAIURL)
+
+        // Small prompt below threshold omits prompt_cache_key.
+        let tiny = AIMessage(systemPrompt: "system", userMessage: "Say hello")
+        let tinyJSON = try json(openAIProvider.buildForegroundResponseParameters(tiny, model: .gpt41, maxTokens: 16, stream: false))
+        XCTAssertNil(tinyJSON["prompt_cache_key"])
+
+        // Large cacheable workspace context emits a stable key across Plan/Review modes and multi-turn follow-ups.
+        let largeBody = String(repeating: "func compute(_ value: Int) -> Int { value + 1 }\n", count: 80)
+        let planTurn1 = AIMessage(
+            systemPrompt: "Invariant system prompt",
+            metaPrompts: ["Plan mode instructions"],
+            fileTree: "Sources/App.swift",
+            fileBlocks: ["File: Sources/App.swift\n```swift\n\(largeBody)\n```"],
+            conversationMessages: [.init(role: .user, content: "Make a plan")],
+            temperature: nil,
+            promptSectionsOrder: [.fileMap, .fileContents, .metaPrompts, .userInstructions],
+            disabledPromptSections: []
+        )
+        let reviewTurn2 = AIMessage(
+            systemPrompt: "Invariant system prompt",
+            metaPrompts: ["Review mode instructions"],
+            fileTree: "Sources/App.swift",
+            fileBlocks: ["File: Sources/App.swift\n```swift\n\(largeBody)\n```"],
+            gitDiff: "diff --git a/App.swift b/App.swift",
+            conversationMessages: [
+                .init(role: .user, content: "Make a plan"),
+                .init(role: .assistant, content: "Here is the plan"),
+                .init(role: .user, content: "Now review it")
+            ],
+            temperature: nil,
+            promptSectionsOrder: [.fileMap, .fileContents, .gitDiff, .metaPrompts, .userInstructions],
+            disabledPromptSections: []
+        )
+        let differentWorkspace = AIMessage(
+            systemPrompt: "Invariant system prompt",
+            metaPrompts: ["Plan mode instructions"],
+            fileTree: "Sources/Other.swift",
+            fileBlocks: ["File: Sources/Other.swift\n```swift\n\(largeBody)// changed\n```"],
+            conversationMessages: [.init(role: .user, content: "Make a plan")],
+            temperature: nil,
+            promptSectionsOrder: [.fileMap, .fileContents, .metaPrompts, .userInstructions],
+            disabledPromptSections: []
+        )
+
+        let planFG = try json(openAIProvider.buildForegroundResponseParameters(planTurn1, model: .gpt41, maxTokens: 64, stream: true))
+        let reviewFG = try json(openAIProvider.buildForegroundResponseParameters(reviewTurn2, model: .gpt41, maxTokens: 64, stream: true))
+        let planBG = try json(openAIProvider.buildBackgroundResponseParameters(planTurn1, model: .gpt41, maxTokens: 64))
+        let otherFG = try json(openAIProvider.buildForegroundResponseParameters(differentWorkspace, model: .gpt41, maxTokens: 64, stream: true))
+        let nonOpenAIFG = try json(nonOpenAIProvider.buildForegroundResponseParameters(planTurn1, model: .gpt41, maxTokens: 64, stream: true))
+
+        let planKey = try XCTUnwrap(planFG["prompt_cache_key"] as? String)
+        XCTAssertTrue(planKey.hasPrefix("rpce-v1-"))
+        XCTAssertLessThanOrEqual(planKey.count, 64)
+        XCTAssertEqual(reviewFG["prompt_cache_key"] as? String, planKey)
+        XCTAssertEqual(planBG["prompt_cache_key"] as? String, planKey)
+        XCTAssertNotEqual(otherFG["prompt_cache_key"] as? String, planKey)
+        XCTAssertNil(nonOpenAIFG["prompt_cache_key"])
+
+        for (order, role) in [
+            ([PromptSection.metaPrompts, .fileContents], ConversationEntry.Role.user),
+            ([.fileContents], .assistant)
+        ] {
+            let message = AIMessage(
+                systemPrompt: "small",
+                metaPrompts: ["new turn"],
+                fileBlocks: [largeBody],
+                conversationMessages: [.init(role: role, content: "text")],
+                temperature: nil,
+                promptSectionsOrder: order,
+                disabledPromptSections: []
+            )
+            let request = try json(openAIProvider.buildForegroundResponseParameters(message, model: .gpt41, maxTokens: 64, stream: true))
+            XCTAssertNil(request["prompt_cache_key"])
+        }
+    }
+
     func testResponseBuildersReadCurrentHostAtEachExistingPolicySite() throws {
         let host = HTTPTestHost()
         let provider = OpenAIProvider(host: host)
@@ -274,6 +372,25 @@ final class OpenAIHTTPExecutionTests: XCTestCase {
         XCTAssertEqual(second["temperature"] as? Double, 0.2)
         XCTAssertEqual(second["max_tokens"] as? Int, 17)
         XCTAssertEqual(host.calls.count(where: { $0 == "effectiveTemperature" }), 2)
+    }
+
+    func testIncompleteResponsesStreamRetainsCacheReadUsage() async throws {
+        let provider = OpenAIProvider(host: HTTPTestHost())
+        let data = Data(#"{"type":"response.incomplete","response":{"created_at":0,"id":"resp-fixture","metadata":{},"model":"fixture","object":"response","output":[],"parallel_tool_calls":false,"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":30,"output_tokens":6,"total_tokens":36,"input_tokens_details":{"cached_tokens":20}}}}"#.utf8)
+        let event = try JSONDecoder().decode(ResponseStreamEvent.self, from: data)
+        let source = AsyncThrowingStream<ResponseStreamEvent, Error> { continuation in
+            continuation.yield(event)
+            continuation.finish()
+        }
+        var terminal: AIStreamResult?
+        for try await value in provider.bridgeResponseStream(source) {
+            terminal = value
+        }
+        XCTAssertEqual(terminal?.type, AIStreamResult.incompleteType)
+        XCTAssertEqual(terminal?.stopReason, "max_output_tokens")
+        XCTAssertEqual(terminal?.promptTokens, 30)
+        XCTAssertEqual(terminal?.cacheReadTokens, 20)
+        XCTAssertEqual(terminal?.completionTokens, 6)
     }
 
     func testInjectedSDKStreamKeepsTransportActivityBeforeAnswerAndTerminalUsage() async throws {
@@ -360,6 +477,212 @@ final class OpenAIHTTPExecutionTests: XCTestCase {
     }
 }
 
+/// The SDK chat path parses SSE itself; these pin its request parity with SwiftOpenAI and
+/// its handling of in-band errors and marker-less end-of-file.
+final class OpenAIChatStreamParsingTests: XCTestCase {
+    func testChatStreamRequestMatchesSwiftOpenAIForEachServiceConfiguration() async throws {
+        struct Case { let label: String
+            let baseURL: URL?
+            let version: String?
+            let includeUsage: Bool
+        }
+        let host = "fixture-\(UUID().uuidString.lowercased()).invalid"
+        let cases = [
+            // Without a base URL the service uses factory defaults, ignoring both overrides.
+            Case(label: "default endpoint", baseURL: nil, version: "v9", includeUsage: false),
+            Case(label: "proxy path and version", baseURL: URL(string: "https://\(host)/proxy"), version: "v4", includeUsage: false),
+            Case(label: "trailing slash, empty version", baseURL: URL(string: "https://\(host)/"), version: "", includeUsage: true)
+        ]
+        var parameters = try ChatCompletionParameters(
+            messages: AIMessage(systemPrompt: "system", userMessage: "question").openAIChatMessages(embedSystemPrompt: false),
+            model: .custom("fixture-model")
+        )
+        parameters.maxTokens = 99
+        parameters.temperature = 0.5
+
+        for testCase in cases {
+            let fixture = HTTPFixture(mode: .sse("data: [DONE]\n\n"), baseURL: testCase.baseURL ?? URL(string: "https://api.openai.com"))
+            defer { fixture.dispose() }
+            let sdk: OpenAIService = if let baseURL = testCase.baseURL {
+                OpenAIServiceFactory.service(
+                    apiKey: "fixture-key",
+                    overrideBaseURL: baseURL.absoluteString,
+                    configuration: fixture.sessionConfiguration(),
+                    overrideVersion: testCase.version,
+                    includeUsageInStream: testCase.includeUsage,
+                    debugEnabled: false
+                )
+            } else {
+                OpenAIServiceFactory.service(apiKey: "fixture-key", configuration: fixture.sessionConfiguration())
+            }
+            for try await _ in try await sdk.startStreamedChat(parameters: parameters) {}
+            let expected = try XCTUnwrap(fixture.requests.first, testCase.label)
+
+            let provider = OpenAIProvider(
+                host: HTTPTestHost(),
+                apiKey: "fixture-key",
+                baseURL: testCase.baseURL,
+                overrideVersion: testCase.version,
+                includeUsageInStream: testCase.includeUsage
+            )
+            let actual = try provider.buildChatStreamRequest(parameters)
+
+            XCTAssertEqual(actual.url, expected.url, testCase.label)
+            XCTAssertEqual(actual.httpMethod, "POST", testCase.label)
+            // URLSession adds Content-Length on the wire; the body comparison covers it.
+            XCTAssertEqual(actual.allHTTPHeaderFields, expected.headers.filter { $0.key != "Content-Length" }, testCase.label)
+            let actualBody = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(actual.httpBody)) as? NSDictionary)
+            let expectedBody = try XCTUnwrap(JSONSerialization.jsonObject(with: expected.body) as? NSDictionary)
+            XCTAssertEqual(actualBody, expectedBody, testCase.label)
+            XCTAssertEqual(actualBody["stream"] as? Bool, true, testCase.label)
+        }
+    }
+
+    func testInBandErrorAfterContentFailsWithUpstreamMessageAndNoCompletion() async throws {
+        let cases: [(label: String, tail: String, expected: [String])] = [
+            (
+                "error object",
+                #"data: {"error":{"message":"upstream ended without a completion","type":"litellm_malformed_stream","code":502}}"#,
+                ["upstream ended without a completion", "Type: litellm_malformed_stream", "Code: 502"]
+            ),
+            ("error event with message", "event: error\n" + #"data: {"message":"proxy failed"}"#, ["proxy failed"]),
+            ("error string", #"data: {"error":"plain failure"}"#, ["plain failure"]),
+            ("error without a space", #"data:{"error":"tight failure"}"#, ["tight failure"])
+        ]
+        for testCase in cases {
+            let fixture = HTTPFixture(mode: .sse(Self.sse([Self.contentChunk("partial")]) + testCase.tail + "\n\n"))
+            defer { fixture.dispose() }
+            let (events, error) = await Self.collect(FixtureOpenAIProvider(host: HTTPTestHost(), fixture: fixture))
+
+            XCTAssertEqual(events.map(\.type), ["content"], testCase.label)
+            XCTAssertEqual(events.first?.text, "partial", testCase.label)
+            let message = try XCTUnwrap(error as? AIProviderError, testCase.label).localizedDescription
+            for fragment in testCase.expected {
+                XCTAssertTrue(message.contains(fragment), "\(testCase.label): \(message)")
+            }
+            XCTAssertEqual(fixture.requests.count, 1, testCase.label)
+        }
+    }
+
+    func testEndOfFileWithoutFinishReasonReportsDiagnosticsInsteadOfCompletion() async throws {
+        let afterContent = HTTPFixture(mode: .sse(Self.sse([Self.contentChunk("partial")])))
+        defer { afterContent.dispose() }
+        let (contentEvents, contentError) = await Self.collect(FixtureOpenAIProvider(host: HTTPTestHost(), fixture: afterContent))
+        XCTAssertNil(contentError)
+        XCTAssertEqual(contentEvents.map(\.type), ["content", AIStreamResult.streamEndDiagnosticsType])
+        let contentDiagnostics = try XCTUnwrap(contentEvents.last?.streamEndDiagnostics)
+        XCTAssertTrue(contentDiagnostics.receivedContent)
+        XCTAssertNotNil(contentDiagnostics.secondsSinceLastContent)
+        XCTAssertFalse(contentDiagnostics.sawFinishReason)
+        XCTAssertEqual(contentDiagnostics.decodedEventCount, 1)
+
+        // A proxy keep-alive: an SSE comment plus an empty-delta chunk, repeated, then EOF.
+        let keepaliveBody = String(repeating: ": keepalive\n\n" + Self.sse([#"{"choices":[{"index":0,"delta":{}}]}"#]), count: 2)
+        let keepaliveOnly = HTTPFixture(mode: .sse(keepaliveBody))
+        defer { keepaliveOnly.dispose() }
+        let (keepaliveEvents, keepaliveError) = await Self.collect(FixtureOpenAIProvider(host: HTTPTestHost(), fixture: keepaliveOnly))
+        XCTAssertNil(keepaliveError)
+        XCTAssertEqual(keepaliveEvents.map(\.type), [
+            AIStreamResult.transportActivityType, AIStreamResult.transportActivityType, AIStreamResult.streamEndDiagnosticsType
+        ])
+        let diagnostics = try XCTUnwrap(keepaliveEvents.last?.streamEndDiagnostics)
+        XCTAssertTrue(diagnostics.receivedOnlyKeepalives)
+        XCTAssertFalse(diagnostics.receivedContent)
+        XCTAssertNil(diagnostics.secondsSinceLastContent)
+        XCTAssertEqual(diagnostics.keepaliveEventCount, 2)
+        XCTAssertEqual(diagnostics.decodedEventCount, 2)
+        XCTAssertEqual(diagnostics.byteCount, keepaliveBody.utf8.count)
+        XCTAssertTrue(diagnostics.summary.hasPrefix("received only keep-alive events for "), diagnostics.summary)
+    }
+
+    func testExplicitFinishReasonsKeepTheirTerminalMapping() async {
+        let cases: [(reason: String, terminal: String, stopReason: String?)] = [
+            ("stop", "message_stop", nil),
+            ("length", AIStreamResult.incompleteType, "length")
+        ]
+        for testCase in cases {
+            // `"error": null` appears in some compatible endpoints' ordinary chunks.
+            let finish = #"{"error":null,"choices":[{"index":0,"delta":{},"finish_reason":"\#(testCase.reason)"}]}"#
+            let fixture = HTTPFixture(mode: .sse(Self.sse([Self.contentChunk("answer"), finish]) + "data: [DONE]\n\n"))
+            defer { fixture.dispose() }
+            let (events, error) = await Self.collect(FixtureOpenAIProvider(host: HTTPTestHost(), fixture: fixture))
+            XCTAssertNil(error, testCase.reason)
+            XCTAssertEqual(events.map(\.type), ["content", testCase.terminal], testCase.reason)
+            XCTAssertEqual(events.last?.stopReason, testCase.stopReason, testCase.reason)
+        }
+    }
+
+    func testDoneMarkerFinishesTheStreamWhileTheConnectionStaysOpen() async {
+        let usage = #"{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#
+        let finish = #"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#
+        // A bare CR is already a line ending and needs no next byte or EOF.
+        let fixture = HTTPFixture(mode: .sseHeldOpen(Self.sse([Self.contentChunk("answer"), finish, usage]) + "data: [DONE]\r"))
+        defer { fixture.dispose() }
+        let provider = FixtureOpenAIProvider(host: HTTPTestHost(), fixture: fixture)
+        let finished = expectation(description: "stream finished after [DONE]")
+        let collector = Task {
+            let result = await Self.collect(provider)
+            finished.fulfill()
+            return result
+        }
+        await fulfillment(of: [finished], timeout: 5)
+        collector.cancel()
+        let (events, error) = await collector.value
+        XCTAssertNil(error)
+        XCTAssertEqual(events.map(\.type), ["content", "message_stop"])
+        XCTAssertEqual(events.last?.promptTokens, 3)
+        XCTAssertEqual(events.last?.completionTokens, 2)
+        await fulfillment(of: [fixture.stopped], timeout: 5)
+    }
+
+    func testSSEFieldParsingFollowsTheSpecForSpacesAndEventBoundaries() async {
+        let body = "event: error\n\n"
+            + "data:" + Self.contentChunk("answer") + "\n\n"
+            + "data:" + #"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"# + "\n\n"
+            + "data:[DONE]\n\n"
+        let fixture = HTTPFixture(mode: .sse(body))
+        defer { fixture.dispose() }
+        let (events, error) = await Self.collect(FixtureOpenAIProvider(host: HTTPTestHost(), fixture: fixture))
+        XCTAssertNil(error)
+        XCTAssertEqual(events.map(\.type), ["content", "message_stop"])
+        XCTAssertEqual(events.first?.text, "answer")
+    }
+
+    func testNonSSEBodyIsNotReportedAsKeepalives() async throws {
+        let fixture = HTTPFixture(mode: .sse(#"{"id":"x","choices":[{"index":0,"message":{"content":"SECRET-ANSWER"}}]}"#))
+        defer { fixture.dispose() }
+        let (events, error) = await Self.collect(FixtureOpenAIProvider(host: HTTPTestHost(), fixture: fixture))
+        XCTAssertNil(error)
+        XCTAssertEqual(events.map(\.type), [AIStreamResult.streamEndDiagnosticsType])
+        let diagnostics = try XCTUnwrap(events.last?.streamEndDiagnostics)
+        XCTAssertFalse(diagnostics.receivedOnlyKeepalives)
+        XCTAssertEqual(diagnostics.dataEventCount, 0)
+        XCTAssertEqual(diagnostics.unrecognizedLineCount, 1)
+        XCTAssertTrue(diagnostics.summary.hasPrefix("received no SSE events for "), diagnostics.summary)
+        XCTAssertFalse(diagnostics.summary.contains("SECRET"))
+    }
+
+    private static func contentChunk(_ text: String) -> String {
+        #"{"id":"chatcmpl-fixture","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"\#(text)"}}]}"#
+    }
+
+    private static func sse(_ rows: [String]) -> String {
+        rows.map { "data: \($0)\n\n" }.joined()
+    }
+
+    private static func collect(_ provider: OpenAIProvider) async -> ([AIStreamResult], Error?) {
+        var events: [AIStreamResult] = []
+        do {
+            for try await event in try await provider.streamMessage(.init(systemPrompt: "", userMessage: "question"), model: .gpt41, maxTokens: nil) {
+                events.append(event)
+            }
+            return (events, nil)
+        } catch {
+            return (events, error)
+        }
+    }
+}
+
 private enum HTTPFixtureError: Error, Equatable { case endpointDenied, missingFixture, unreadableBody }
 
 /// Test-only mutable policy. It stores fixture answers, never production policy switches.
@@ -439,15 +762,17 @@ private final class FixtureOpenAIProvider: OpenAIProvider {
     }
 
     override func getService() throws -> OpenAIService {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [HTTPFixtureURLProtocol.self]
-        return OpenAIServiceFactory.service(apiKey: "fixture-key", overrideBaseURL: fixture.baseURL.absoluteString, configuration: configuration)
+        OpenAIServiceFactory.service(apiKey: "fixture-key", overrideBaseURL: fixture.baseURL.absoluteString, configuration: fixture.sessionConfiguration())
     }
 }
 
 private final class HTTPFixture {
-    enum Mode: Equatable { case completion, stream, parkedStream }
-    struct CapturedRequest { let body: Data }
+    enum Mode: Equatable { case completion, stream, parkedStream, sse(String), sseHeldOpen(String) }
+    struct CapturedRequest { let url: URL?
+        let headers: [String: String]
+        let body: Data
+    }
+
     let mode: Mode
     let baseURL: URL
     let started = XCTestExpectation(description: "intercepted SDK request started")
@@ -457,10 +782,16 @@ private final class HTTPFixture {
     private var hasStarted = false
     private var hasStopped = false
 
-    init(mode: Mode) {
+    init(mode: Mode, baseURL: URL? = nil) {
         self.mode = mode
-        baseURL = URL(string: "https://fixture-\(UUID().uuidString.lowercased()).invalid")!
+        self.baseURL = baseURL ?? URL(string: "https://fixture-\(UUID().uuidString.lowercased()).invalid")!
         HTTPFixtureURLProtocol.register(self)
+    }
+
+    func sessionConfiguration() -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [HTTPFixtureURLProtocol.self]
+        return configuration
     }
 
     var requests: [CapturedRequest] {
@@ -493,7 +824,7 @@ private final class HTTPFixture {
             }
         }
         lock.lock()
-        recorded.append(.init(body: body))
+        recorded.append(.init(url: request.url, headers: request.allHTTPHeaderFields ?? [:], body: body))
         lock.unlock()
     }
 
@@ -567,6 +898,12 @@ private final class HTTPFixtureURLProtocol: URLProtocol {
             let body = rows.map { "data: \($0)\n\n" }.joined() + "data: [DONE]\n\n"
             client?.urlProtocol(self, didLoad: Data(body.utf8))
             client?.urlProtocolDidFinishLoading(self)
+        } else if case let .sse(body) = selected.mode {
+            client?.urlProtocol(self, didLoad: Data(body.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+        } else if case let .sseHeldOpen(body) = selected.mode {
+            // The server keeps the connection open after the body.
+            client?.urlProtocol(self, didLoad: Data(body.utf8))
         }
         selected.noteStarted()
     }

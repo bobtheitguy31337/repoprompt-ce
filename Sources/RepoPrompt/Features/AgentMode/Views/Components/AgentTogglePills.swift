@@ -1,3 +1,5 @@
+import RepoPromptAgentRuntime
+import RepoPromptDesignSystem
 import SwiftUI
 
 @MainActor
@@ -13,53 +15,13 @@ private func togglePillContent(isOn: Bool, cornerRadius: CGFloat, @ViewBuilder c
 
 // MARK: - Auto Edit Pill
 
-struct AgentAutoEditPill: View {
-    let isOn: Bool
-    let onToggle: () -> Void
-
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
-
-    private var tooltipText: String {
-        if isOn {
-            return "Auto Edit is on: apply_edits writes files immediately after the agent proposes them."
-        }
-        return "Auto Edit is off: apply_edits requires approval. If sandbox permissions still allow file edits, those changes bypass RepoPrompt review."
-    }
-
-    var body: some View {
-        let cornerRadius = AgentPillMetrics.cornerRadius()
-        let dotSize = fontPreset.scaledMetric(CGFloat(7))
-        Button(action: onToggle) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(isOn ? Color.green : Color.secondary.opacity(0.35))
-                    .frame(width: dotSize, height: dotSize)
-                Text("Auto Edit")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 12, weight: .medium))
-                    .foregroundStyle(isOn ? Color.green : .secondary)
-            }
-            .padding(.horizontal, AgentPillMetrics.horizontalPadding())
-            .frame(height: AgentPillMetrics.height())
-            .agentPillSurface(cornerRadius: cornerRadius, strokeColor: isOn ? Color.green.opacity(0.35) : Color.secondary.opacity(0.15), lineWidth: isOn ? 0.8 : 0.5)
-        }
-        .buttonStyle(.plain)
-        .hoverTooltip(tooltipText, .top)
-    }
-}
-
 // MARK: - Interview Pill
 
 struct AgentInterviewPill: View {
     let isOn: Bool
     let onToggle: () -> Void
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var tooltipPlainText: String {
         if isOn {
@@ -109,7 +71,7 @@ struct AgentIconTogglePill: View {
     let isBusy: Bool
     let onToggle: () -> Void
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     init(
         systemImage: String,
@@ -134,7 +96,7 @@ struct AgentIconTogglePill: View {
                     ProgressView().controlSize(.small)
                 } else {
                     Image(systemName: systemImage)
-                        .font(fontScale.preset.swiftUIFont(sizeAtNormal: 14, weight: .semibold))
+                        .font(fontPreset.swiftUIFont(sizeAtNormal: 14, weight: .semibold))
                         .foregroundStyle(isOn ? Color.accentColor : .secondary)
                 }
             }
@@ -223,15 +185,14 @@ struct AgentModelRouterPill: View {
     let onToggle: () -> Void
     let onOpenSettings: () -> Void
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var routedModelDisplayName: String? {
         props.isOn ? props.routedModelDisplayName : nil
     }
 
     private var tooltip: String {
-        guard props.isOn || props.isAvailable else { return routingTooltip }
-        return routingTooltip + (props.usageBalancing ? " Usage balancing is on." : "")
+        routingTooltip
     }
 
     private var routingTooltip: String {
@@ -261,17 +222,70 @@ struct AgentModelRouterPill: View {
                 systemImage: "arrow.triangle.branch",
                 isBusy: props.isRouting,
                 title: routedModelDisplayName,
-                fontPreset: fontScale.preset
+                fontPreset: fontPreset
             )
             .foregroundStyle(props.isOn ? Color.accentColor : .secondary)
             .background(props.isOn ? Color.accentColor.opacity(0.12) : Color.clear)
-            .agentPillSurface(cornerRadius: cornerRadius, strokeColor: (props.isOn || props.usageBalancing) ? Color.accentColor.opacity(0.4) : Color.secondary.opacity(0.15), lineWidth: (props.isOn || props.usageBalancing) ? 0.8 : 0.5)
+            .agentPillSurface(cornerRadius: cornerRadius, strokeColor: props.isOn ? Color.accentColor.opacity(0.4) : Color.secondary.opacity(0.15), lineWidth: props.isOn ? 0.8 : 0.5)
         }
         .buttonStyle(.plain)
         .disabled(props.isRouting)
         .hoverTooltip(tooltip, .top)
         .accessibilityLabel("Model Router")
-        .accessibilityValue((routedModelDisplayName.map { "On, last routed model \($0)" } ?? (props.isOn ? "On" : "Off")) + (props.usageBalancing ? ", usage balancing on" : ""))
+        .accessibilityValue(routedModelDisplayName.map { "On, last routed model \($0)" } ?? (props.isOn ? "On" : "Off"))
+    }
+}
+
+// MARK: - Usage Balancing Pill
+
+struct AgentUsageBalancingPill: View {
+    let props: AgentUsageBalancingPillProps
+    let onToggle: () -> Void
+    let onOpenSettings: () -> Void
+
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
+
+    private var tooltip: String {
+        guard props.isOn else {
+            return "Usage Balancing off. Click to balance new tasks across connected Codex, Claude, and Antigravity quota pools."
+        }
+        var parts = ["Usage Balancing on (\(props.strategyTitle))."]
+        if let moved = props.movedModelDisplayName {
+            if let reason = props.lastReasonSummary {
+                parts.append("Moved to \(moved) (\(reason)).")
+            } else {
+                parts.append("Moved to \(moved).")
+            }
+        }
+        if let summary = props.poolStatusSummary {
+            parts.append(summary)
+        } else {
+            parts.append("Waiting for fresh quota readings.")
+        }
+        parts.append("Click to turn off.")
+        return parts.joined(separator: " ")
+    }
+
+    var body: some View {
+        let cornerRadius = AgentPillMetrics.cornerRadius()
+        Button(action: onToggle) {
+            AgentRoutingPillLabel(
+                systemImage: "scale.3d",
+                isBusy: false,
+                title: props.isOn ? props.movedModelDisplayName : nil,
+                fontPreset: fontPreset
+            )
+            .foregroundStyle(props.isOn ? Color.accentColor : .secondary)
+            .background(props.isOn ? Color.accentColor.opacity(0.12) : Color.clear)
+            .agentPillSurface(cornerRadius: cornerRadius, strokeColor: props.isOn ? Color.accentColor.opacity(0.4) : Color.secondary.opacity(0.15), lineWidth: props.isOn ? 0.8 : 0.5)
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button("Usage Balancing Settings…", action: onOpenSettings)
+        }
+        .hoverTooltip(tooltip, .top)
+        .accessibilityLabel("Usage Balancing")
+        .accessibilityValue(props.isOn ? "On, \(props.strategyTitle)" : "Off")
     }
 }
 
@@ -282,7 +296,7 @@ struct AgentAutoEffortPill: View {
     let onToggle: () -> Void
     let onOpenSettings: () -> Void
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
     @State private var showingEnableConfirmation = false
 
     private var feedback: AutoEffortTurnFeedback? {
@@ -328,7 +342,7 @@ struct AgentAutoEffortPill: View {
                     default: nil
                     }
                 },
-                fontPreset: fontScale.preset
+                fontPreset: fontPreset
             )
             .foregroundStyle(props.isOn ? Color.accentColor : .secondary)
             .background(props.isOn ? Color.accentColor.opacity(0.12) : Color.clear)

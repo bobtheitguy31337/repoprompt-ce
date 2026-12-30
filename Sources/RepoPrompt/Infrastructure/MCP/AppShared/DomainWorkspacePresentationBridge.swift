@@ -1,9 +1,11 @@
 #if DEBUG
     import Combine
 #endif
+import Darwin
 import Foundation
 import RepoPromptDomainRuntime
 import RepoPromptShared
+import RepoPromptWorkspaceCore
 
 struct DomainWorkspaceSaveOperationIDs {
     let working: UUID
@@ -72,6 +74,19 @@ struct DomainWorkspaceAuthorityClient {
         await store.canonicalWorkspaceSnapshot(workspaceID)
     }
 
+    func withCanonicalWorkspacePublication(
+        _ workspaceID: UUID,
+        validate: @Sendable () async -> Bool,
+        publish: @MainActor @Sendable (DomainWorkspaceSnapshot?) -> Bool
+    ) async -> Bool {
+        await store.withCanonicalWorkspacePublication(workspaceID) { snapshot, fence in
+            guard await validate(), !Task.isCancelled else { return false }
+            return await MainActor.run {
+                fence.publishIfCurrent { publish(snapshot) }
+            }
+        }
+    }
+
     func agentAdmissionSnapshot(_ workspaceID: UUID) async -> DomainWorkspaceAdmissionSnapshot {
         await store.agentAdmissionSnapshot(workspaceID)
     }
@@ -82,7 +97,8 @@ struct DomainWorkspaceAuthorityClient {
         _ workspace: WorkspaceModel,
         fileURL: URL
     ) async throws -> DomainWorkspaceSnapshot {
-        try await store.registerReadDocument(Self.document(for: workspace, fileURL: fileURL))
+        let document = try await WorkspaceFileDecodeCache.shared.documentPreparation.document(for: workspace, fileURL: fileURL)
+        return await store.registerReadDocument(document)
     }
 
     func create(
@@ -91,7 +107,7 @@ struct DomainWorkspaceAuthorityClient {
         expectedCatalogRevision: UInt64? = nil,
         operationID: UUID = UUID()
     ) async throws -> DomainCommandOutcome {
-        let document = try Self.document(for: workspace, fileURL: fileURL)
+        let document = try await WorkspaceFileDecodeCache.shared.documentPreparation.document(for: workspace, fileURL: fileURL)
         let envelope = DomainWorkspaceCommandEnvelope(
             operationID: operationID,
             expectedCatalogRevision: expectedCatalogRevision,
@@ -118,7 +134,7 @@ struct DomainWorkspaceAuthorityClient {
         canonicalRootPath: String,
         operationID: UUID = UUID()
     ) async throws -> DomainCommandOutcome {
-        let document = try Self.document(for: workspace, fileURL: fileURL)
+        let document = try await WorkspaceFileDecodeCache.shared.documentPreparation.document(for: workspace, fileURL: fileURL)
         return await executeStable(.init(
             operationID: operationID,
             expectedWorkspaceRevision: 0,
@@ -130,18 +146,368 @@ struct DomainWorkspaceAuthorityClient {
         ))
     }
 
+    // MARK: - Explicit Folder Workspace Commands (#2060 Phase 5)
+
+    struct FolderWorkspaceResolution {
+        let workspace: WorkspaceModel
+        let provenance: PersistentFolderOpenProvenance
+        let outcome: DomainCommandOutcome
+        let snapshot: DomainWorkspaceSnapshot
+    }
+
+    enum FolderWorkspaceResolutionFailure: LocalizedError {
+        case snapshot(Error)
+        case command(UUID, Error)
+        case outcome(UUID, DomainCommandOutcome)
+        case projection(Error)
+
+        var underlying: Error {
+            switch self {
+            case let .snapshot(error), let .command(_, error), let .projection(error): error
+            case let .outcome(_, outcome): DomainWorkspaceAuthorityOperationError(outcome: outcome)
+            }
+        }
+
+        var errorDescription: String? {
+            underlying.localizedDescription
+        }
+    }
+
+    static let openFolderPanelTitle = "Open Folder"
+    static let openFolderPanelMessage = "Choose a folder to open. If it matches an existing workspace root, that workspace will reopen."
+
+    /// Explicit "open matching workspace, or create one if none matches" authority command.
+    /// Replaces `PersistentFolderWorkspaceResolver.resolve(...)` with zero duplicate consolidation.
+    @MainActor
+    func openMatchingOrCreateFolderWorkspace(
+        folderURL: URL,
+        fileURL: (WorkspaceModel) -> URL,
+        afterSnapshot: () async -> Void = {},
+        operationID: UUID = UUID()
+    ) async throws -> FolderWorkspaceResolution {
+        var directory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: folderURL.path, isDirectory: &directory), directory.boolValue else {
+            throw PersistentFolderOpenError.invalidFolder
+        }
+        let summary = await store.catalogSummarySnapshot()
+        await afterSnapshot()
+        try Task.checkCancellation()
+        let workspace = WorkspaceModel(
+            name: Self.uniqueFolderWorkspaceName(baseName: folderURL.lastPathComponent, existingNames: summary.entries.map(\.name)),
+            repoPaths: [folderURL.path],
+            isSavedWorkspace: true
+        )
+        let targetFileURL = fileURL(workspace)
+        guard let canonicalRootPath = WorkspaceRootSetKey(paths: [folderURL.path])
+            .normalizedPaths.first?.lowercased()
+        else {
+            throw PersistentFolderOpenError.invalidFolder
+        }
+        let outcome: DomainCommandOutcome
+        do {
+            outcome = try await resolveOrCreatePersistentWorkspace(
+                workspace,
+                fileURL: targetFileURL,
+                canonicalRootPath: canonicalRootPath,
+                operationID: operationID
+            )
+        } catch {
+            throw FolderWorkspaceResolutionFailure.command(workspace.id, error)
+        }
+        guard outcome.disposition == .applied || outcome.disposition == .unchanged || outcome.disposition == .deduplicated,
+              let outcomeWorkspace = outcome.workspace
+        else {
+            throw FolderWorkspaceResolutionFailure.outcome(workspace.id, outcome)
+        }
+
+        let provenance: PersistentFolderOpenProvenance
+        switch outcome.exactRootResolution {
+        case .created:
+            provenance = .created
+        case .reused:
+            provenance = .reused
+        case .recoveryBlocked, nil:
+            throw FolderWorkspaceResolutionFailure.outcome(workspace.id, outcome)
+        }
+
+        let canonical: WorkspaceModel
+        do {
+            canonical = try await documentPreparation.committedProjection(from: outcomeWorkspace.document)
+        } catch {
+            throw FolderWorkspaceResolutionFailure.projection(error)
+        }
+        return FolderWorkspaceResolution(
+            workspace: canonical,
+            provenance: provenance,
+            outcome: outcome,
+            snapshot: outcomeWorkspace
+        )
+    }
+
+    /// Explicit "create a new distinct workspace from folder(s)" authority command.
+    /// Allows users to create multiple distinct saved workspaces that share the same folder or
+    /// overlapping monorepo subfolders without auto-consolidating or colliding with existing records.
+    @MainActor
+    func createDistinctWorkspaceForFolders(
+        folderURLs: [URL],
+        name: String? = nil,
+        fileURL: (WorkspaceModel) -> URL,
+        operationID: UUID = UUID()
+    ) async throws -> FolderWorkspaceResolution {
+        guard !folderURLs.isEmpty else {
+            throw PersistentFolderOpenError.invalidFolder
+        }
+        var verifiedPaths: [String] = []
+        for url in folderURLs {
+            var directory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &directory), directory.boolValue else {
+                throw PersistentFolderOpenError.invalidFolder
+            }
+            verifiedPaths.append(url.standardizedFileURL.path)
+        }
+        let summary = await store.catalogSummarySnapshot()
+        try Task.checkCancellation()
+        let baseName = (name?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? folderURLs.map(\.lastPathComponent).joined(separator: ", ")
+        let resolvedName = Self.uniqueFolderWorkspaceName(
+            baseName: baseName,
+            existingNames: summary.entries.map(\.name)
+        )
+        let workspace = WorkspaceModel(
+            name: resolvedName,
+            repoPaths: verifiedPaths,
+            isSavedWorkspace: true
+        )
+        let targetFileURL = fileURL(workspace)
+        let outcome: DomainCommandOutcome
+        do {
+            outcome = try await create(workspace, fileURL: targetFileURL, operationID: operationID)
+        } catch {
+            throw FolderWorkspaceResolutionFailure.command(workspace.id, error)
+        }
+        guard outcome.disposition == .applied || outcome.disposition == .deduplicated,
+              let outcomeWorkspace = outcome.workspace
+        else {
+            throw FolderWorkspaceResolutionFailure.outcome(workspace.id, outcome)
+        }
+        let canonical: WorkspaceModel
+        do {
+            canonical = try await documentPreparation.committedProjection(from: outcomeWorkspace.document)
+        } catch {
+            throw FolderWorkspaceResolutionFailure.projection(error)
+        }
+        return FolderWorkspaceResolution(
+            workspace: canonical,
+            provenance: .created,
+            outcome: outcome,
+            snapshot: outcomeWorkspace
+        )
+    }
+
+    @MainActor
+    static func openMatchingOrCreateFolderWorkspace(folderURL: URL) async throws -> FolderWorkspaceResolution {
+        let runtime = AppDomainRuntimeComposition.shared.runtime
+        let client = DomainWorkspaceAuthorityClient(
+            store: runtime.workspaceStore,
+            windowID: 0,
+            metadataPathPolicy: runtime.configuration.metadataPathPolicy
+        )
+        let root = runtime.configuration.workspaceStorageDirectory
+        let resolution = try await client.openMatchingOrCreateFolderWorkspace(
+            folderURL: folderURL.standardizedFileURL,
+            fileURL: {
+                ($0.customStoragePath ?? root.appendingPathComponent($0.id.uuidString, isDirectory: true))
+                    .appendingPathComponent("workspace.json")
+            }
+        )
+        if resolution.provenance == .created {
+            NotificationCenter.default.post(
+                name: .workspaceDidCreate,
+                object: nil,
+                userInfo: ["workspaceID": resolution.workspace.id]
+            )
+        }
+        return resolution
+    }
+
+    enum AgentFolderResolution: Equatable {
+        case resolved(UUID)
+        case ambiguous([DomainWorkspaceCatalogEntry])
+        case unavailable
+        case ineligible
+    }
+
+    nonisolated static func canonicalAgentFolder(_ path: String) -> String? {
+        guard let root = StandardizedPath.canonicalWorkspaceRootPath(path) else { return nil }
+        let resolved = URL(fileURLWithPath: root, isDirectory: true).resolvingSymlinksInPath()
+        return StandardizedPath.canonicalWorkspaceRootPath(resolved.path)
+    }
+
+    static let folderProbe = WorkspaceRootDirectoryProbe()
+
+    /// Compare real directories. A case-folded path can select a different
+    /// project on case-sensitive volumes, and a symlink can move during consent.
+    struct AgentFolder: Equatable {
+        let input: String
+        let path: String
+        private let device: dev_t
+        private let inode: ino_t
+
+        init?(_ input: String) {
+            guard let path = DomainWorkspaceAuthorityClient.canonicalAgentFolder(input) else { return nil }
+            var info = stat()
+            guard stat(path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, access(path, R_OK | X_OK) == 0 else { return nil }
+            self.input = input
+            self.path = path
+            device = info.st_dev
+            inode = info.st_ino
+        }
+
+        func matches(_ root: String) -> Bool {
+            guard let other = Self(root) else { return false }
+            return device == other.device && inode == other.inode
+        }
+
+        func isCurrent(in roots: [String]) async -> Bool {
+            let result: Bool? = await DomainWorkspaceAuthorityClient.folderProbe.read {
+                Self(input) == self && roots.contains(where: matches)
+            }
+            return result == true
+        }
+    }
+
+    struct AgentFolderPlan {
+        let folder: AgentFolder
+        let matches: [DomainWorkspaceCatalogEntry]
+        let creation: WorkspaceModel?
+        let catalogRevision: UInt64
+
+        var destination: WorkspaceModel.AgentOpenDestination? {
+            if let creation { return creation.agentOpenDestination }
+            guard matches.count == 1, let entry = matches.first else { return nil }
+            return .init(id: entry.workspaceID, name: entry.name, repoPaths: entry.repoPaths)
+        }
+    }
+
+    enum AgentFolderPlanRefusal: Error, Equatable {
+        case folderUnavailable, catalogUnavailable, catalogIncomplete, cancelled
+    }
+
+    /// Resolve the whole saved destination before displaying an approval.
+    /// An unmatched folder creates only an in-memory proposal at this point.
+    @MainActor
+    func planAgentFolder(_ input: String) async -> Result<AgentFolderPlan, AgentFolderPlanRefusal> {
+        let summary = await store.catalogSummarySnapshot()
+        guard !Task.isCancelled else { return .failure(.cancelled) }
+        guard summary.isBootstrapped else { return .failure(.catalogUnavailable) }
+        let entries = summary.entries
+        let sample: (AgentFolder, [DomainWorkspaceCatalogEntry])? = await Self.folderProbe.read {
+            guard let folder = AgentFolder(input) else { return nil }
+            let matches = try entries.filter { entry in
+                try Task.checkCancellation()
+                return WorkspaceManagerViewModel.qualifiesAsAgentOpenDestination(entry) && entry.repoPaths.contains(where: folder.matches)
+            }
+            return (folder, matches)
+        }
+        guard !Task.isCancelled else { return .failure(.cancelled) }
+        guard let (folder, matches) = sample else { return .failure(.folderUnavailable) }
+        var proposed: WorkspaceModel?
+        if matches.isEmpty {
+            guard summary.health.acceptsMutations else { return .failure(.catalogUnavailable) }
+            // Repeated under the creation gate: approval cannot outlive a missing document's return.
+            if !summary.unavailableWorkspaceIDs.isEmpty {
+                let absent = await store.unavailableWorkspacesAreProvenAbsent(summary.unavailableWorkspaceIDs)
+                guard !Task.isCancelled else { return .failure(.cancelled) }
+                guard absent else { return .failure(.catalogIncomplete) }
+            }
+            let name = Self.uniqueFolderWorkspaceName(
+                baseName: URL(fileURLWithPath: folder.path, isDirectory: true).lastPathComponent,
+                existingNames: summary.entries.map(\.name)
+            )
+            proposed = WorkspaceModel(name: name, repoPaths: [folder.path], isSavedWorkspace: true)
+        }
+        return .success(AgentFolderPlan(folder: folder, matches: matches, creation: proposed, catalogRevision: summary.catalogRevision))
+    }
+
+    @MainActor
+    func resolveAgentFolder(
+        _ input: String, approved: AgentFolderPlan? = nil,
+        fileURL: (WorkspaceModel) -> URL,
+        canDispatch: @escaping @MainActor @Sendable () -> Bool
+    ) async throws -> AgentFolderResolution {
+        try Task.checkCancellation()
+        guard canDispatch() else { return .ineligible }
+        let replanned = await planAgentFolder(input)
+        try Task.checkCancellation()
+        guard case let .success(current) = replanned else { return .unavailable }
+        guard canDispatch() else { return .ineligible }
+        let plan = approved ?? current
+        guard plan.folder == current.folder else { return .unavailable }
+        if current.matches.count > 1 { return .ambiguous(current.matches) }
+        if let existing = current.matches.first {
+            guard plan.creation == nil, plan.destination == current.destination else { return .unavailable }
+            return .resolved(existing.workspaceID)
+        }
+        guard let workspace = plan.creation, current.catalogRevision == plan.catalogRevision,
+              workspace.repoPaths == [plan.folder.path], current.creation?.name == workspace.name else { return .unavailable }
+        let document = try Self.document(for: workspace, fileURL: fileURL(workspace))
+        let envelope = DomainWorkspaceCommandEnvelope(
+            operationID: UUID(), expectedCatalogRevision: plan.catalogRevision, expectedWorkspaceRevision: 0,
+            conflictRecoveryPolicy: .failClosed, origin: .appPresentation(windowID: windowID), command: .createWorkspace(document)
+        )
+        #if DEBUG
+            await commandWillExecuteForTesting?(envelope)
+        #endif
+        // An edit to another workspace's roots can change the match without
+        // advancing the catalog revision. Re-read under the authority's gate.
+        let validatesCreation: @MainActor @Sendable () async -> Bool = {
+            guard case let .success(latest) = await planAgentFolder(input), latest.folder == plan.folder,
+                  latest.creation?.name == workspace.name, latest.matches.isEmpty else { return false }
+            return !Task.isCancelled && canDispatch()
+        }
+        let outcome = await store.createAgentWorkspace(envelope, validatesOrigin: validatesCreation)
+        guard outcome.isSuccessfulDomainMutation, outcome.workspace?.document.workspaceID == workspace.id else {
+            try Task.checkCancellation()
+            return canDispatch() ? .unavailable : .ineligible
+        }
+        NotificationCenter.default.post(name: .workspaceDidCreate, object: nil, userInfo: ["workspaceID": workspace.id])
+        return .resolved(workspace.id)
+    }
+
+    private static func uniqueFolderWorkspaceName(baseName: String, existingNames: [String]) -> String {
+        let existing = Set(existingNames)
+        if !existing.contains(baseName) { return baseName }
+        var counter = 1
+        while existing.contains("\(baseName) (\(counter))") {
+            counter += 1
+        }
+        return "\(baseName) (\(counter))"
+    }
+
     func replaceWorking(
         _ workspace: WorkspaceModel,
         fileURL: URL,
         expectedWorkspaceRevision: UInt64?,
         operationID: UUID = UUID()
     ) async throws -> DomainCommandOutcome {
-        let document = try Self.document(for: workspace, fileURL: fileURL)
+        let document = try await WorkspaceFileDecodeCache.shared.documentPreparation.document(for: workspace, fileURL: fileURL)
         return await executeStable(.init(
             operationID: operationID,
             expectedWorkspaceRevision: expectedWorkspaceRevision,
             origin: .appPresentation(windowID: windowID),
             command: .replaceWorkingDocument(document)
+        ))
+    }
+
+    func updateMetadata(
+        workspaceID: UUID,
+        patch: DomainWorkspaceMetadataPatch,
+        operationID: UUID = UUID()
+    ) async -> DomainCommandOutcome {
+        await executeStable(.init(
+            operationID: operationID,
+            origin: .appPresentation(windowID: windowID),
+            command: .updateWorkspaceMetadata(workspaceID: workspaceID, patch: patch)
         ))
     }
 
@@ -197,7 +563,7 @@ struct DomainWorkspaceAuthorityClient {
         expectedContentDigest: String?,
         operationIDs: DomainWorkspaceSaveOperationIDs = .init()
     ) async throws -> DomainWorkspacePhasedSaveOutcome {
-        let document = try Self.document(for: workspace, fileURL: fileURL)
+        let document = try await WorkspaceFileDecodeCache.shared.documentPreparation.document(for: workspace, fileURL: fileURL)
         var saveRevision = expectedWorkspaceRevision
         var workingOutcome: DomainCommandOutcome?
         if document.contentDigest != expectedContentDigest {
@@ -241,6 +607,22 @@ struct DomainWorkspaceAuthorityClient {
         ))
     }
 
+    /// Saves the working revision agent tools left dirty, submitting no new bytes. Nil when the
+    /// dirty state is not entirely theirs. A newer commit turns the pinned save into a conflict.
+    func saveAgentToolWorkingRevision(workspaceID: UUID) async -> (revision: UInt64, outcome: DomainCommandOutcome)? {
+        guard let revision = await store.agentToolWorkingRevision(workspaceID) else { return nil }
+        let outcome = await executeStable(.init(
+            operationID: UUID(),
+            expectedCatalogRevision: revision.catalog,
+            expectedWorkspaceRevision: revision.workspace,
+            expectedAgentToolOperationID: revision.operationID,
+            conflictRecoveryPolicy: .failClosed,
+            origin: .appPresentation(windowID: windowID),
+            command: .saveWorkspaceDocument(workspaceID: workspaceID)
+        ))
+        return (revision.workspace, outcome)
+    }
+
     /// Saves one exact captured document without replaying or rebasing it after any durable or
     /// external conflict. Used by operations whose preflight authority must remain their authority.
     func saveFailClosed(
@@ -263,9 +645,11 @@ struct DomainWorkspaceAuthorityClient {
         _ document: DomainWorkspaceDocument,
         expectedWorkspaceRevision: UInt64,
         expectedContentDigest: String,
-        operationIDs: DomainWorkspaceSaveOperationIDs = .init()
+        operationIDs: DomainWorkspaceSaveOperationIDs = .init(),
+        origin: DomainCommandOrigin? = nil
     ) async throws -> DomainWorkspaceFailClosedSaveOutcome {
         try Task.checkCancellation()
+        let writeOrigin = origin ?? .appPresentation(windowID: windowID)
         var saveRevision = expectedWorkspaceRevision
         var workingOutcome: DomainCommandOutcome?
         if document.contentDigest != expectedContentDigest {
@@ -273,7 +657,7 @@ struct DomainWorkspaceAuthorityClient {
                 operationID: operationIDs.working,
                 expectedWorkspaceRevision: expectedWorkspaceRevision,
                 conflictRecoveryPolicy: .failClosed,
-                origin: .appPresentation(windowID: windowID),
+                origin: writeOrigin,
                 command: .replaceWorkingDocument(document)
             ))
             workingOutcome = working
@@ -291,7 +675,7 @@ struct DomainWorkspaceAuthorityClient {
             operationID: operationIDs.saved,
             expectedWorkspaceRevision: saveRevision,
             conflictRecoveryPolicy: .failClosed,
-            origin: .appPresentation(windowID: windowID),
+            origin: writeOrigin,
             command: .saveWorkspaceDocument(workspaceID: document.workspaceID)
         ))
         return DomainWorkspaceFailClosedSaveOutcome(
@@ -350,7 +734,12 @@ private extension DomainCommandOutcome {
 final class DomainWorkspacePresentationBridge {
     private weak var workspaceManager: WorkspaceManagerViewModel?
     private let client: DomainWorkspaceAuthorityClient
+    private weak var catalogStore: WorkspaceCatalogStore?
+    private let publishAcceptedMetadata: ([DomainWorkspaceSnapshot]) -> Void
     private var subscriptionTask: Task<Void, Never>?
+    private var initialChooserTask: Task<Void, Never>?
+    private var initialProjectionIsPending = false
+    private var initialProjectionWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     /// Subscription incarnation created by `start()` and invalidated by `stop()`. An authority read
     /// that returns after stop must neither apply a stale snapshot nor credit a newer run.
     private var subscriptionRunID: UUID?
@@ -368,13 +757,21 @@ final class DomainWorkspacePresentationBridge {
     private var catalogRefreshTask: Task<Void, Never>?
     private var catalogRefreshID: UUID?
 
-    init(workspaceManager: WorkspaceManagerViewModel, client: DomainWorkspaceAuthorityClient) {
+    init(
+        workspaceManager: WorkspaceManagerViewModel,
+        client: DomainWorkspaceAuthorityClient,
+        catalogStore: WorkspaceCatalogStore? = nil,
+        publishAcceptedMetadata: @escaping ([DomainWorkspaceSnapshot]) -> Void = { _ in }
+    ) {
+        self.publishAcceptedMetadata = publishAcceptedMetadata
         self.workspaceManager = workspaceManager
         self.client = client
+        self.catalogStore = catalogStore ?? workspaceManager.workspaceCatalogStore
     }
 
     deinit {
         subscriptionTask?.cancel()
+        initialChooserTask?.cancel()
         catalogRefreshTask?.cancel()
     }
 
@@ -392,6 +789,7 @@ final class DomainWorkspacePresentationBridge {
             }
         #endif
         subscriptionTask = nil
+        finishInitialProjection()
         acceptedReconciliationGeneration = nil
         projectedDigests.removeAll(keepingCapacity: false)
         projectedModels.removeAll(keepingCapacity: false)
@@ -483,23 +881,6 @@ final class DomainWorkspacePresentationBridge {
         /// Holds the real preparation/apply boundary, never substitutes decoded models.
         var catalogPreparationDidFinishForTesting: (@MainActor (_ wasOnMainThread: Bool) async -> Void)?
 
-        private var initialDefaultCreateOverride: (outcome: DomainCommandOutcome, observeCandidate: (WorkspaceModel) -> Void)?
-
-        /// Only unsuccessful initial Default outcomes may bypass the command; never simulates a mutation.
-        @discardableResult
-        func setInitialDefaultCreateOutcomeForTesting(
-            _ outcome: DomainCommandOutcome?,
-            observeCandidate: @escaping (WorkspaceModel) -> Void = { _ in }
-        ) -> Bool {
-            guard let outcome else {
-                initialDefaultCreateOverride = nil
-                return true
-            }
-            guard !outcome.isSuccessfulDomainMutation else { return false }
-            initialDefaultCreateOverride = (outcome, observeCandidate)
-            return true
-        }
-
         /// A completed manager application by one subscription incarnation.
         struct ProjectionCheckpoint: Equatable {
             typealias Application = ProjectionApplication
@@ -568,9 +949,6 @@ final class DomainWorkspacePresentationBridge {
             projectionObservationSubject.eraseToAnyPublisher()
         }
 
-        func suppressSelfEchoForTesting(_ event: DomainWorkspaceEvent) async -> Bool {
-            await suppressSelfEcho(for: event, runID: nil)
-        }
     #endif
 
     /// Records a completed manager application for the still-current incarnation (DEBUG only).
@@ -596,15 +974,80 @@ final class DomainWorkspacePresentationBridge {
         #endif
     }
 
+    /// Programmatic saved-workspace routes need local catalog membership. A point read of
+    /// Default can finish window initialization while this first projection is still pending.
+    func awaitInitialProjection() async {
+        guard initialProjectionIsPending, !Task.isCancelled else { return }
+        let waiterID = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard initialProjectionIsPending, !Task.isCancelled else {
+                    continuation.resume()
+                    return
+                }
+                initialProjectionWaiters[waiterID] = continuation
+            }
+        } onCancel: { [weak self] in
+            Task { @MainActor in
+                self?.initialProjectionWaiters.removeValue(forKey: waiterID)?.resume()
+            }
+        }
+    }
+
+    private func finishInitialProjection() {
+        initialProjectionIsPending = false
+        initialChooserTask?.cancel()
+        initialChooserTask = nil
+        if workspaceManager?.initialChooser != nil { workspaceManager?.initialChooser = nil }
+        let finishedWaiters = initialProjectionWaiters
+        initialProjectionWaiters.removeAll()
+        for waiter in finishedWaiters.values {
+            waiter.resume()
+        }
+    }
+
+    #if DEBUG
+        var initialProjectionWaiterCountForTesting: Int {
+            initialProjectionWaiters.count
+        }
+    #endif
+
     func start() {
         guard subscriptionTask == nil, let manager = workspaceManager, !manager.isPreparingForWindowClose else { return }
         let initialAttempt = manager.beginDomainCatalogAttempt()
         let runID = UUID()
         subscriptionRunID = runID
+        initialProjectionIsPending = true
+        if let catalogStore, case .loading = manager.workspaceChooserPresentation {
+            initialChooserTask = Task { [weak self] in
+                guard let entries = await catalogStore.initialChooserEntries(),
+                      let self, isCurrentRun(runID), initialProjectionIsPending,
+                      let manager = workspaceManager, case .loading = manager.workspaceChooserPresentation,
+                      !manager.requiresFullCatalogReconciliation else { return }
+                manager.initialChooser = .init(entries: entries) { [weak self] entry in
+                    guard let self, isCurrentRun(runID) else { return nil }
+                    await awaitInitialProjection()
+                    guard isCurrentRun(runID), let manager = workspaceManager,
+                          !manager.requiresFullCatalogReconciliation,
+                          case let .ready(catalog, .current) = manager.workspaceChooserPresentation,
+                          !catalog.unavailableDocuments.contains(entry.id),
+                          let current = catalog.workspaces.first(where: { $0.id == entry.id }),
+                          !current.isSystemWorkspace, !current.isHiddenInMenus,
+                          current.repoPaths == entry.repoPaths, current.name == entry.name,
+                          current.isTemporaryWorkspace == entry.isTemporaryWorkspace else { return nil }
+                    return current
+                }
+            }
+        }
         subscriptionTask = Task { [weak self, client] in
             let subscription = await client.store.subscribe()
-            if let self, isCurrentRun(runID) {
-                await projectInitial(subscription.snapshot, attempt: initialAttempt, runID: runID)
+            if let self {
+                if isCurrentRun(runID) {
+                    await projectInitial(subscription.snapshot, attempt: initialAttempt, runID: runID)
+                }
+                if subscriptionRunID == runID {
+                    finishInitialProjection()
+                }
             }
             for await event in subscription.events {
                 guard !Task.isCancelled, let self, isCurrentRun(runID) else { return }
@@ -627,41 +1070,8 @@ final class DomainWorkspacePresentationBridge {
     ) async {
         let projectionSpan = StartupPhaseLog.begin(.bridgeInitialProjection, window: client.windowID)
         defer { projectionSpan.end() }
-        var initial = snapshot
-        if initial.isBootstrapped, initial.workspaces.isEmpty,
-           let candidate = workspaceManager?.runtimeOwnedDefaultWorkspaceCandidate()
-        {
-            let fileURL = workspaceManager?.workspaceFileURL(for: candidate)
-            if let fileURL {
-                do {
-                    let outcome: DomainCommandOutcome
-                    #if DEBUG
-                        if let override = initialDefaultCreateOverride {
-                            override.observeCandidate(candidate)
-                            outcome = override.outcome
-                        } else {
-                            outcome = try await client.create(candidate, fileURL: fileURL)
-                        }
-                    #else
-                        outcome = try await client.create(candidate, fileURL: fileURL)
-                    #endif
-                    guard isCurrentRun(runID) else { return }
-                    if !outcome.isSuccessfulDomainMutation {
-                        workspaceManager?.reportDomainAuthorityIssue(outcome, operation: "create_default")
-                    }
-                } catch {
-                    guard isCurrentRun(runID) else { return }
-                    workspaceManager?.reportDomainAuthorityFailure(
-                        error,
-                        workspaceID: candidate.id,
-                        operation: "create_default"
-                    )
-                }
-                initial = await client.snapshot()
-            }
-        }
         guard isCurrentRun(runID) else { return }
-        await projectResolvingStaleness(initial, attempt: attempt, runID: runID)
+        await projectResolvingStaleness(snapshot, attempt: attempt, runID: runID)
     }
 
     private func consume(_ event: DomainWorkspaceEvent, runID: UUID) async {
@@ -750,6 +1160,7 @@ final class DomainWorkspacePresentationBridge {
         let digests = Dictionary(uniqueKeysWithValues: snapshot.workspaces.map {
             ($0.document.workspaceID, $0.document.contentDigest)
         })
+        publishChangedMetadata(snapshot.workspaces)
         cacheAcceptedModels(snapshot.workspaces, availableModelIDs: Set(digests.keys))
         commitAccepted(receipt, digests: digests, runID: runID)
         return true
@@ -800,6 +1211,7 @@ final class DomainWorkspacePresentationBridge {
         // Manager acceptance proves this canonical document belongs to the local edit lineage.
         // Preserve a newer local edit without treating an unrelated newer canonical snapshot as
         // its write baseline. Cached overlays remain subject to the same per-record witness.
+        publishChangedMetadata([workspace])
         projectedModels[workspaceID] = model
         projectedDigests[workspaceID] = workspace.document.contentDigest
         projectedAdoptionGenerations[workspaceID] = generation
@@ -869,6 +1281,7 @@ final class DomainWorkspacePresentationBridge {
             case let .accepted(receipt):
                 guard isCurrentRun(runID) else { return nil }
                 if coveredMetadataIsQualified {
+                    publishChangedMetadata(records)
                     cacheAcceptedModels(records, availableModelIDs: Set(nextDigests.keys))
                 }
                 commitAccepted(receipt, digests: nextDigests, runID: runID)
@@ -889,6 +1302,10 @@ final class DomainWorkspacePresentationBridge {
         var reusableIDs: Set<UUID> = []
         var failedIDs: Set<UUID> = []
         var nextModels: [UUID: WorkspaceModel] = [:]
+        #if DEBUG
+            var usedSharedDecodeCache = false
+            var didInvokePreparationHook = false
+        #endif
         while true {
             guard isCurrentRun(runID) else { return .cancelled }
             if let rejection = manager.catalogReadRejection(snapshot, attempt: attempt) {
@@ -923,18 +1340,42 @@ final class DomainWorkspacePresentationBridge {
                     preparedIDs.insert(workspaceID)
                     do {
                         try manager.checkDomainWorkspaceCatalogRecordDecoding(record)
-                        recordsToDecode.append(record)
+                        if !manager.requiresFullCatalogReconciliation,
+                           let shared = catalogStore?.cachedDecodedModel(
+                               workspaceID: workspaceID,
+                               contentDigest: record.document.contentDigest,
+                               fileURL: record.document.fileURL
+                           )
+                        {
+                            nextModels[workspaceID] = shared
+                            #if DEBUG
+                                usedSharedDecodeCache = true
+                            #endif
+                        } else {
+                            recordsToDecode.append(record)
+                        }
                     } catch {
                         failedIDs.insert(workspaceID)
                     }
                 }
             }
             if recordsToDecode.isEmpty {
+                #if DEBUG
+                    if usedSharedDecodeCache, !didInvokePreparationHook, let hook = catalogPreparationDidFinishForTesting {
+                        didInvokePreparationHook = true
+                        await hook(false)
+                        guard isCurrentRun(runID) else { return .cancelled }
+                        if let rejection = manager.catalogReadRejection(snapshot, attempt: attempt) {
+                            return rejection
+                        }
+                    }
+                #endif
                 break
             }
             do {
                 let prepared = try await WorkspaceFileDecodeCache.shared.documentPreparation.decode(recordsToDecode)
                 #if DEBUG
+                    didInvokePreparationHook = true
                     await catalogPreparationDidFinishForTesting?(prepared.wasOnMainThread)
                 #endif
                 guard isCurrentRun(runID) else { return .cancelled }
@@ -946,6 +1387,7 @@ final class DomainWorkspacePresentationBridge {
                         AgentModePerfDiagnostics.increment("workspace.prepare.projectionReplanned")
                     }
                 #endif
+                catalogStore?.storeDecodedModels(prepared, for: recordsToDecode)
                 nextModels.merge(prepared.models) { _, prepared in prepared }
                 failedIDs.formUnion(prepared.failedIDs)
             } catch {
@@ -981,12 +1423,18 @@ final class DomainWorkspacePresentationBridge {
         )
         guard case let .accepted(receipt) = result else { return result.rejection }
         guard isCurrentRun(runID) else { return nil }
+        publishChangedMetadata(available.workspaces)
         // Accepted chooser publication can synchronously adopt another model for the same digest.
         // Read each model and its witness together after those callbacks; never stamp an older
         // pre-application overlay with a newly observed owner generation.
         cacheAcceptedModels(records, availableModelIDs: Set(nextModels.keys))
         commitAccepted(receipt, digests: nextDigests, runID: runID)
         return nil
+    }
+
+    private func publishChangedMetadata(_ records: [DomainWorkspaceSnapshot]) {
+        let changed = records.filter { projectedDigests[$0.document.workspaceID] != $0.document.contentDigest }
+        if !changed.isEmpty { publishAcceptedMetadata(changed) }
     }
 
     private func cacheAcceptedModels(_ records: [DomainWorkspaceSnapshot], availableModelIDs: Set<UUID>) {

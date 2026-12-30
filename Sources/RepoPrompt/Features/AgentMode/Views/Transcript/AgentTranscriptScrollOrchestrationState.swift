@@ -1,3 +1,6 @@
+import Combine
+import Observation
+import RepoPromptDesignSystem
 import SwiftUI
 
 // These types split AgentModeChatDetailView's transcript scroll state into
@@ -5,8 +8,81 @@ import SwiftUI
 
 struct AgentTranscriptScrollViewState {
     var presentation = TranscriptPresentationViewState()
-    var attachment = FollowAttachmentState()
-    var bottomAffordance = AgentTranscriptBottomAffordanceState()
+}
+
+/// Tiny reactive store observed exclusively by the floating transcript navigation overlay
+/// so toggling scroll / navigation affordances during scrolling never invalidates the
+/// transcript `ScrollView` or `LazyVStack`.
+@MainActor
+@Observable
+final class AgentTranscriptScrollOverlayButtonStore {
+    private(set) var showScrollToBottom = false
+    private(set) var showScrollToTop = false
+    private(set) var canHopToPreviousResponse = false
+    private(set) var canHopToNextResponse = false
+    private(set) var hasExpandableToolContent = false
+    private(set) var areToolsBulkFolded = false
+    private(set) var showStressForceDetach = false
+
+    func update(
+        showScrollToBottom: Bool,
+        showScrollToTop: Bool = false,
+        canHopToPreviousResponse: Bool = false,
+        canHopToNextResponse: Bool = false,
+        hasExpandableToolContent: Bool = false,
+        areToolsBulkFolded: Bool = false,
+        showStressForceDetach: Bool
+    ) {
+        if self.showScrollToBottom != showScrollToBottom {
+            self.showScrollToBottom = showScrollToBottom
+        }
+        if self.showScrollToTop != showScrollToTop {
+            self.showScrollToTop = showScrollToTop
+        }
+        if self.canHopToPreviousResponse != canHopToPreviousResponse {
+            self.canHopToPreviousResponse = canHopToPreviousResponse
+        }
+        if self.canHopToNextResponse != canHopToNextResponse {
+            self.canHopToNextResponse = canHopToNextResponse
+        }
+        if self.hasExpandableToolContent != hasExpandableToolContent {
+            self.hasExpandableToolContent = hasExpandableToolContent
+        }
+        if self.areToolsBulkFolded != areToolsBulkFolded {
+            self.areToolsBulkFolded = areToolsBulkFolded
+        }
+        if self.showStressForceDetach != showStressForceDetach {
+            self.showStressForceDetach = showStressForceDetach
+        }
+    }
+}
+
+struct PendingHistoryPrependAnchor {
+    let tabID: UUID?
+    let anchorBlockID: String
+    let previousMetrics: AgentTranscriptScrollMetrics
+    let previousSuffixCount: Int
+    let previousTail: AgentTranscriptRenderBlock
+    let revealsArchivedHistory: Bool
+    let expandsExistingRows: Bool
+}
+
+struct HistoryPrependAnchorState {
+    var isArmedForTopAutoLoad = true
+    var pendingAnchor: PendingHistoryPrependAnchor?
+    var navigationResponseID: String?
+    var navigationTabID: UUID?
+
+    mutating func userMoved() {
+        pendingAnchor = nil
+        navigationResponseID = nil
+        navigationTabID = nil
+    }
+
+    mutating func reset() {
+        isArmedForTopAutoLoad = true
+        userMoved()
+    }
 }
 
 // MARK: - 2a. TranscriptPresentationViewState
@@ -14,14 +90,9 @@ struct AgentTranscriptScrollViewState {
 struct TranscriptPresentationViewState {
     var legacyIsNearBottom = false
     var transcriptScrollResetRevision = 0
-    var activationRepaintRemountKey: AgentTranscriptRehydrateRetryKey?
-    var activationRepaintRemountCount = 0
     var showCompressedHistory = false
-    var transcriptBlockExpansion: [String: Bool] = [:]
-    var transcriptBlockDefaultExpansion: [String: Bool] = [:]
     var composerBottomInset: CGFloat = 0
     var transcriptBottomClearance: CGFloat = 0
-    var didChatChange = false
 }
 
 struct AgentTranscriptBottomAffordanceState: Equatable {
@@ -41,16 +112,24 @@ struct AgentTranscriptBottomAffordanceState: Equatable {
 /// properties — mutations must never trigger SwiftUI view invalidation.
 @MainActor
 final class AgentTranscriptScrollEngine: ObservableObject {
+    var attachment = FollowAttachmentState()
+    var bottomAffordance = AgentTranscriptBottomAffordanceState()
+    let scrollOverlayButtonStore = AgentTranscriptScrollOverlayButtonStore()
     var scrollMetrics = AgentTranscriptScrollMetrics()
+    var viewportSize: CGSize = .zero
+    var lastHandledTranscriptPresentation: AgentTranscriptPresentationSnapshot?
     var pendingCompressionRestoreStrategy: AgentTranscriptCompressionRestoreStrategy?
     var hasUserInteractedWithScroll = false
     var isUserInteractingWithScroll = false
     var pinnedMaintenance = PinnedMaintenanceState()
     var smoothSend = SmoothSendEnvelopeState()
     var rehydrate = RehydrateRestoreState()
+    var revealLayout = AgentModeChatDetailView.BottomReveal.RevealLayout()
     var detachedRebase = DetachedRebaseCaptureState()
     var userScroll = UserScrollInteractionState()
     var bottomScrollOutcome = BottomScrollOutcomeState()
+    var historyPrepend = HistoryPrependAnchorState()
+    let contentOffsetCommandSubject = PassthroughSubject<CGFloat, Never>()
     var programmaticScrollGate = ProgrammaticScrollGate()
     #if DEBUG
         var stressTelemetryState = AgentChatStressTelemetryState()
@@ -139,7 +218,11 @@ struct RehydrateRestoreState {
     var phase: AgentTranscriptRehydrateRestorePhase = .idle
     var layoutPassToken: UInt64 = 0
     var lastSettledRetryKey: AgentTranscriptRehydrateRetryKey?
+    var settledLiveBottomRetryCount = 0
     var currentLayoutSampleKey: AgentTranscriptRehydrateRetryKey?
+    var activationRepaintRemountKey: AgentTranscriptRehydrateRetryKey?
+    var activationRepaintRemountCount = 0
+    var didChatChange = false
     var coldRestoreStartedAt: Date?
     var scrollResponsivenessSuppressedUntil: Date?
     var pinnedJumpTelemetrySuppressedUntil: Date?
@@ -148,10 +231,25 @@ struct RehydrateRestoreState {
         phase != .idle
     }
 
+    /// A lazy stack can refine its height after the reveal deadline. An idle
+    /// restore gets one correction for this layout pass. Streaming can need
+    /// several as chunks arrive, still bounded across presentation revisions.
+    mutating func claimSettledBottomRetry(for key: AgentTranscriptRehydrateRetryKey, isStreaming: Bool) -> Bool {
+        if isStreaming {
+            guard settledLiveBottomRetryCount < 4 else { return false }
+            settledLiveBottomRetryCount += 1
+        } else {
+            guard lastSettledRetryKey != key else { return false }
+        }
+        lastSettledRetryKey = key
+        return true
+    }
+
     mutating func reset() {
         phase = .idle
         layoutPassToken = 0
         lastSettledRetryKey = nil
+        settledLiveBottomRetryCount = 0
         currentLayoutSampleKey = nil
         coldRestoreStartedAt = nil
         // Note: suppressions intentionally NOT cleared here — they have their own TTL.
@@ -197,10 +295,6 @@ struct UserScrollInteractionState {
     var lastIntent: DetachedManualScrollDirection = .unknown
     var lastIntentAt: Date?
 
-    var isSessionActive: Bool {
-        session != nil
-    }
-
     mutating func reset() {
         phase = .idle
         session = nil
@@ -217,6 +311,17 @@ struct BottomScrollOutcomeState {
     var lastLayoutMutationAt: Date?
     var generationToken: UInt64 = 0
     var deferredResolveTask: Task<Void, Never>?
+
+    func generation(for tabID: UUID?, source: AgentTranscriptBottomScrollOutcomeSource?) -> UInt64? {
+        guard let pendingOutcome, pendingOutcome.tabID == tabID, pendingOutcome.source == source else { return nil }
+        return generationToken
+    }
+
+    func shouldCancelRevealOutcome(generation: UInt64?, invalidated: Bool) -> Bool {
+        guard let pendingOutcome, generation == generationToken else { return false }
+        // A replacement request can reuse an unexecuted outcome for the same source.
+        return invalidated || pendingOutcome.didExecute
+    }
 
     mutating func prepareForNewPendingOutcome() {
         generationToken &+= 1

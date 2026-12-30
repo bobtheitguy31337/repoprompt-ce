@@ -4,6 +4,7 @@ import Foundation
 import RepoPromptFileSystem
 import RepoPromptSettingsCore
 import RepoPromptShared
+import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 import XCTest
 
@@ -386,7 +387,7 @@ import XCTest
             let payloadFile = folder.appendingPathComponent("Payload.swift")
             try Data("let payload = true\n".utf8).write(to: payloadFile)
             let storedPromptTitle = "Cancelled Creation Stored Prompt \(UUID().uuidString)"
-            let sessionProvider = FolderCommandWorkspaceSwitchSessionProvider()
+            let sessionProvider = StaticWorkspaceSwitchSessionProvider(id: "folder-command")
             window.workspaceManager.registerSwitchSessionProvider(sessionProvider)
             window.promptManager.promptText = "before"
             var completions: [AppCommandExecutionResult] = []
@@ -1751,7 +1752,9 @@ import XCTest
                 )
             ) { completions.append($0) }
 
-            var snapshotRaceCount = 0
+            var resolutionPasses = 0
+            var admissionPasses = 0
+            window.workspaceManager.setPersistentFolderOpenDidSnapshotHandlerForTesting { resolutionPasses += 1 }
             window.workspaceManager.setWorkspaceRoutingAuthorityDidSnapshotHandlerForTesting {
                 guard window.workspaceManager.activeWorkspaceID == target.id,
                       let activeIndex = window.workspaceManager.workspaces.firstIndex(where: {
@@ -1760,13 +1763,20 @@ import XCTest
                 else {
                     return
                 }
-                snapshotRaceCount += 1
-                window.workspaceManager.workspaces[activeIndex].isHiddenInMenus = true
+                admissionPasses += 1
+                if admissionPasses == 1 {
+                    window.workspaceManager.workspaces[activeIndex].isHiddenInMenus = true
+                }
+            }
+            defer {
+                window.workspaceManager.setPersistentFolderOpenDidSnapshotHandlerForTesting(nil)
+                window.workspaceManager.setWorkspaceRoutingAuthorityDidSnapshotHandlerForTesting(nil)
             }
 
             await window.processCommands()
 
-            XCTAssertEqual(snapshotRaceCount, 2)
+            XCTAssertEqual(resolutionPasses, 2)
+            XCTAssertEqual(admissionPasses, 1)
             XCTAssertEqual(completions, [.failed(.routeChangedAfterRetry)])
             XCTAssertEqual(window.queuedCommandCountForTesting, 0)
             XCTAssertEqual(window.workspaceManager.activeWorkspaceID, target.id)
@@ -1780,7 +1790,8 @@ import XCTest
             })
 
             await window.processCommands()
-            XCTAssertEqual(snapshotRaceCount, 2)
+            XCTAssertEqual(resolutionPasses, 2)
+            XCTAssertEqual(admissionPasses, 1)
             XCTAssertEqual(completions, [.failed(.routeChangedAfterRetry)])
             XCTAssertEqual(window.queuedCommandCountForTesting, 0)
             XCTAssertEqual(window.promptManager.promptText, "before")
@@ -1790,6 +1801,44 @@ import XCTest
             XCTAssertFalse(window.promptManager.storedPrompts.contains {
                 $0.title == storedPromptTitle
             })
+        }
+
+        func testFolderCommandCannotReviveWorkspaceRemovedDuringResolution() async throws {
+            let runtime = try await makeDomainRuntime()
+            let authorityWindow = await makeWindow(domainRuntime: runtime)
+            let window = await makeWindow(domainRuntime: runtime)
+            let folder = try makeFolder(named: "RemovedDuringResolution")
+            let target = WorkspaceModel(name: "Removed During Resolution", repoPaths: [folder.path])
+            try await saveAuthoritativeWorkspace(target, in: authorityWindow, runtime: runtime)
+            try await waitUntil {
+                window.workspaceManager.workspace(withID: target.id) != nil
+            }
+            window.setAutomaticCommandProcessingForTesting(false)
+            window.stopDomainWorkspaceProjectionForTesting()
+            let initialID = window.workspaceManager.activeWorkspaceID
+            window.promptManager.promptText = "before"
+            var completions: [AppCommandExecutionResult] = []
+            window.enqueueCommand(folderCommand(folderPath: folder.path, promptText: "after")) {
+                completions.append($0)
+            }
+            var resolutionPasses = 0
+            window.workspaceManager.setPersistentFolderOpenDidSnapshotHandlerForTesting {
+                resolutionPasses += 1
+                if resolutionPasses == 1 {
+                    window.workspaceManager.workspaces.removeAll { $0.id == target.id }
+                }
+            }
+            defer { window.workspaceManager.setPersistentFolderOpenDidSnapshotHandlerForTesting(nil) }
+
+            await window.processCommands()
+            await window.processCommands()
+
+            XCTAssertEqual(resolutionPasses, 1)
+            XCTAssertEqual(completions, [.failed(.workspaceUnavailable)])
+            XCTAssertEqual(window.queuedCommandCountForTesting, 0)
+            XCTAssertNil(window.workspaceManager.workspace(withID: target.id))
+            XCTAssertEqual(window.workspaceManager.activeWorkspaceID, initialID)
+            XCTAssertEqual(window.promptManager.promptText, "before")
         }
 
         func testAuthorityBackedActivationRejectsWorkspaceAbsentFromCanonicalCatalog() async throws {
@@ -2328,6 +2377,26 @@ import XCTest
             XCTAssertEqual(secondWindow.queuedCommandCountForTesting, 0)
         }
 
+        func testCancelledFolderCatalogReadDoesNotEnqueueAnUnresolvedOpen() async throws {
+            let runtime = try await makeDomainRuntime()
+            let window = await makeWindow(domainRuntime: runtime)
+            window.setAutomaticCommandProcessingForTesting(false)
+            let folder = try makeFolder(named: "CancelledOpen")
+            let url = try XCTUnwrap(URL(string: "repoprompt-ce://open/\(folder.path)"))
+            let pending = WindowStatesManager.shared.pendingURLs.count
+            window.workspaceManager.setWorkspaceRoutingAuthorityDidSnapshotHandlerForTesting {
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+            defer { window.workspaceManager.setWorkspaceRoutingAuthorityDidSnapshotHandlerForTesting(nil) }
+            let route = Task { @MainActor in
+                await AppDeepLinkRouter(windowStatesManager: .shared).route(url: url, preferredLegacyWindow: window)
+            }
+            await route.value
+            XCTAssertTrue(route.isCancelled)
+            XCTAssertEqual(window.queuedCommandCountForTesting, 0)
+            XCTAssertEqual(WindowStatesManager.shared.pendingURLs.count, pending)
+        }
+
         func testRouteRetriesAnotherWindowWhenReceiverClosesDuringAuthorityAwait() async throws {
             let runtime = try await makeDomainRuntime()
             let retryWindow = await makeWindow(domainRuntime: runtime)
@@ -2424,6 +2493,67 @@ import XCTest
             XCTAssertEqual(oldestWindow.workspaceManager.activeWorkspace?.repoPaths, [folder.path])
         }
 
+        func testBareFolderURLRevealsTheExistingWindowWithoutSwitchingTheReceiver() async throws {
+            let owner = await makeWindow()
+            let receiver = await makeWindow()
+            let folder = try makeFolder(named: "Existing Project")
+            let workspace = WorkspaceModel(name: "Existing Workspace", repoPaths: [folder.path])
+            owner.workspaceManager.workspaces.append(workspace)
+            receiver.workspaceManager.workspaces.append(workspace)
+            let opened = await owner.workspaceManager.switchWorkspace(
+                to: workspace, saveState: false, reason: "bareFolderURLFixture"
+            )
+            XCTAssertEqual(opened, .switched)
+            let initialWorkspace = receiver.workspaceManager.activeWorkspaceID
+            XCTAssertNotEqual(initialWorkspace, workspace.id)
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 320, height: 240),
+                styleMask: [.titled], backing: .buffered, defer: false
+            )
+            owner.attachWindow(window)
+            window.orderOut(nil)
+            defer {
+                window.orderOut(nil)
+                owner.attachWindow(nil)
+            }
+            owner.promptManager.promptText = "keep this draft"
+            owner.setAutomaticCommandProcessingForTesting(false)
+            receiver.setAutomaticCommandProcessingForTesting(false)
+            let url = try XCTUnwrap(URL(string: "repoprompt-ce://open/\(folder.path)"))
+            XCTAssertFalse(window.isVisible)
+
+            await AppDeepLinkRouter(windowStatesManager: .shared).route(url: url, preferredLegacyWindow: receiver)
+            await receiver.processCommands()
+            await owner.processCommands()
+
+            XCTAssertTrue(window.isVisible)
+            XCTAssertEqual(owner.workspaceManager.activeWorkspaceID, workspace.id)
+            XCTAssertEqual(owner.promptManager.promptText, "keep this draft")
+            XCTAssertEqual(receiver.workspaceManager.activeWorkspaceID, initialWorkspace)
+        }
+
+        func testFolderURLRespectsExplicitBackgroundAndPayloadRouting() async throws {
+            let window = await makeWindow()
+            let base = "repoprompt-ce://open//Users/example/projects/sample"
+            let bare = try XCTUnwrap(URL(string: base))
+            let open = try XCTUnwrap(window.decodeOpenCommand(from: bare))
+            XCTAssertEqual(open.folderPath, "/Users/example/projects/sample")
+            XCTAssertEqual(open.focus, true)
+            let encoded = try XCTUnwrap(URL(string: base + "%20A%252FB"))
+            XCTAssertEqual(window.decodeOpenCommand(from: encoded)?.folderPath, "/Users/example/projects/sample A%2FB")
+            for invalidPath in ["%00", "%FF"] {
+                let invalid = try XCTUnwrap(URL(string: base + invalidPath))
+                XCTAssertNil(window.decodeOpenCommand(from: invalid))
+            }
+            let background = try XCTUnwrap(URL(string: base + "?focus=false"))
+            XCTAssertEqual(window.decodeOpenCommand(from: background)?.focus, false)
+            for query in ["?files=main.swift", "?prompt=review", "?ephemeral=true", "?focus=invalid"] {
+                let url = try XCTUnwrap(URL(string: base + query))
+                let command = try XCTUnwrap(window.decodeOpenCommand(from: url))
+                XCTAssertNil(command.focus, query)
+            }
+        }
+
         func testFocusedPersistentRouteUsesAlreadyActiveMatchingWindow() async throws {
             let activeWindow = await makeWindow()
             let receivingWindow = await makeWindow()
@@ -2518,7 +2648,7 @@ import XCTest
                 reason: "folderCommandFocusedBlockedReceivingFixture"
             )
             XCTAssertEqual(receivingSwitch, .switched)
-            let sessionProvider = FolderCommandWorkspaceSwitchSessionProvider()
+            let sessionProvider = StaticWorkspaceSwitchSessionProvider(id: "folder-command")
             receivingWindow.workspaceManager.registerSwitchSessionProvider(sessionProvider)
             activeWindow.promptManager.promptText = "active-before"
             receivingWindow.promptManager.promptText = "receiving-before"
@@ -2630,7 +2760,7 @@ import XCTest
             let countBeforeCommand = window.workspaceManager.workspaces.count
             window.promptManager.promptText = "before"
             let storedPromptTitle = "Cancelled Stored Prompt \(UUID().uuidString)"
-            let sessionProvider = FolderCommandWorkspaceSwitchSessionProvider()
+            let sessionProvider = StaticWorkspaceSwitchSessionProvider(id: "folder-command")
             window.workspaceManager.registerSwitchSessionProvider(sessionProvider)
             var completions: [AppCommandExecutionResult] = []
 
@@ -2908,20 +3038,6 @@ import XCTest
                 waiter = continuation
             }
         }
-    }
-
-    @MainActor
-    private final class FolderCommandWorkspaceSwitchSessionProvider: WorkspaceSwitchSessionProvider {
-        func switchSessionItems() -> [WorkspaceSwitchSessionItem] {
-            [WorkspaceSwitchSessionItem(
-                id: "folder-command",
-                count: 1,
-                singularLabel: "active session",
-                pluralLabel: "active sessions"
-            )]
-        }
-
-        func cancelSwitchSessions() async {}
     }
 
     private enum WindowStateOpenFolderCommandTestError: Error {

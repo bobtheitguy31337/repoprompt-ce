@@ -5,15 +5,11 @@ client. It is not a network version of the existing Unix-socket MCP transport.
 
 ## Standalone wire contract
 
-RepoPrompt CE owns its Foundation-only protocol implementation in
-`Sources/RepoPromptRemoteProtocol/` and builds it as an internal SwiftPM target.
-It has no source, package, path, submodule, or build dependency on any companion
-application repository. `Sources/RepoPromptShared/RemoteProtocolExports.swift`
-re-exports the internal target for desktop consumers without importing the app
-UI or MCP implementation.
-
-Companion clients build their protocol implementations independently. The
-shared Swift sources and JSON fixtures define the versioned Iroh wire contract.
+Both applications consume the same `RepoPromptRemoteNetworking` Swift package
+from the RepoPrompt Remote repository. The desktop pins a package revision.
+`RepoPromptShared` re-exports the Foundation-only protocol module for existing
+desktop consumers. Additive fields and compatibility fixtures let each
+application upgrade independently.
 
 `RemoteSnapshot` is the authoritative fleet projection sent after pairing and
 on reconnect. It contains desktop and connection state, authorization, all saved
@@ -94,19 +90,25 @@ uses `RemoteSnapshotBuilder`, `WindowRemoteReadService`, and
 The command boundary rechecks authorization before dispatching Agent Mode
 start, follow-up, steer, response, cancel, and resume operations.
 
-Enabling Remote starts the Iroh gateway. Generate a pairing code explicitly on
-an unpaired Mac. Codes are short-lived and single-use. The Mac stores the Iroh endpoint secret and the paired-device
-credential in its signed secure-storage domain. Unpairing revokes the stored
-credential before clearing the live connection.
+Enabling Remote starts the Iroh gateway. In Settings → Remote, generate a
+single-use code for the first device. Choose **Add another device** for each
+additional device. The Mac lists each device’s connection status and expiration.
+Choose **Rename** to give a device a unique nickname on this Mac. Nicknames
+ignore case and surrounding whitespace when checking for duplicates. The Mac
+numbers duplicate default names automatically, for example “iPhone (2)”.
+
+All paired devices share the Mac’s default authority. Workspace Voice data
+sharing requires a separate opt-in for each pairing. Unpairing from a device
+revokes only that device. On the Mac, use **Unpair** next to the device’s name.
+The Mac saves the revocation before clearing that device’s session and drafts.
 
 ## Local development integration
 
-RepoPrompt CE and RepoPrompt Remote are standalone repositories. CE owns its
-protocol implementation in `Sources/RepoPromptRemoteProtocol` and its Iroh
-transport package in `Packages/RepoPromptIrohTransport`; neither package resolves
-source from a sibling checkout. Remote owns its corresponding implementation.
-Wire fixtures and additive protocol contract tests—not shared source
-distribution—keep the two applications compatible.
+Use `REPOPROMPT_REMOTE_NETWORKING_PATH` with an absolute path to the
+RepoPrompt Remote checkout when testing desktop and package changes together.
+Set `REPOPROMPT_IROH_USE_LOCAL_ARTIFACT=1` to use the XCFramework rebuilt in that
+checkout. The normal desktop build resolves the pinned package revision and
+checksum-verified XCFramework without a sibling checkout.
 
 When developing the standalone mobile checkout, run `xcodegen generate`. A fast
 Simulator Debug build may disable signing:
@@ -148,9 +150,10 @@ and record the CLI start/wait result that the phone observes.
 Run acceptance in sequence: pair Simulator through the Debug manual field with
 the copied short-lived `rpremote://pair?...` value, then test a registered
 physical iPhone by camera on the same non-isolated LAN. On the device, verify
-Iroh reconnect after a network change and a CE restart. Only one device credential is active: forget the
-pairing in iOS and revoke it in CE before re-pairing, and confirm the old
-credential is rejected.
+Iroh reconnect after a network change and a CE restart. Keep both devices
+paired. Rename each one and verify that the names persist after restarting
+CE. Unpair one from iOS and check that its credential is rejected while the
+other keeps syncing. Repeat from the Mac using the device’s **Unpair** button.
 
 The gateway currently rejects push registration with `notifications_unavailable`
 and does not deliver previously registered notifications. Re-enabling delivery

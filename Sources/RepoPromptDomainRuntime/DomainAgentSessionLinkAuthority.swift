@@ -43,8 +43,8 @@ package final class DomainAgentSessionLinkCapabilityElevation: @unchecked Sendab
 package actor DomainAgentSessionLinkAuthority {
     #if DEBUG
         /// W0(d) feasibility only, not a product metric, cache or decision input.
-        package struct TestScanMeasurement: Sendable {
-            package enum Kind: Sendable { case inboundInventory, presentationSnapshot }
+        package struct TestScanMeasurement {
+            package enum Kind { case inboundInventory, presentationSnapshot }
             package let kind: Kind
             package let recordVisits: Int
             package let elapsed: Duration
@@ -52,9 +52,6 @@ package actor DomainAgentSessionLinkAuthority {
 
         private var test_scanObserver: (@Sendable (TestScanMeasurement) -> Void)?
 
-        package func test_observeScans(_ observer: (@Sendable (TestScanMeasurement) -> Void)?) {
-            test_scanObserver = observer
-        }
     #endif
 
     private var scopeConsent: DomainDelegationScopeLinkConsent?
@@ -207,7 +204,7 @@ package actor DomainAgentSessionLinkAuthority {
     private struct TargetRecord {
         var endpoint: DomainAgentSessionLinkEndpointIdentity
         var snapshot: DomainAgentSessionObservationSnapshot
-        var runFacts: AgentRunQuietFacts?
+        var supplementalNeedsUser: Bool?
         var changeSequence: UInt64
         /// Only publications strictly newer than this mark are accepted.
         var sourcePublicationHighWater: UInt64
@@ -463,7 +460,7 @@ package actor DomainAgentSessionLinkAuthority {
         reservation: DomainAgentSessionLinkPendingReservation,
         initialSnapshot: DomainAgentSessionObservationSnapshot,
         sourcePublicationSequence: UInt64,
-        runFacts: AgentRunQuietFacts? = nil
+        supplementalNeedsUser: Bool? = nil
     ) -> DomainAgentSessionLinkActivationDisposition {
         guard !isDraining, !isShutDown else {
             pendingReservations.removeValue(forKey: reservation.linkID)
@@ -534,7 +531,7 @@ package actor DomainAgentSessionLinkAuthority {
             targets[reservation.target.sessionID] = TargetRecord(
                 endpoint: reservation.target,
                 snapshot: canonicalSnapshot(initialSnapshot, previous: nil),
-                runFacts: runFacts,
+                supplementalNeedsUser: supplementalNeedsUser,
                 changeSequence: sequence,
                 // Seeded only from the chain that is actually installing.
                 sourcePublicationHighWater: sourcePublicationSequence,
@@ -589,12 +586,27 @@ package actor DomainAgentSessionLinkAuthority {
     package func activeGrant(
         for reference: DomainAgentSessionLinkReference
     ) -> DomainAgentSessionLinkGrant? {
+        activeRecord(for: reference)?.grant
+    }
+
+    private func activeRecord(for reference: DomainAgentSessionLinkReference) -> LinkRecord? {
         guard let record = links[reference.linkID],
               record.grant.generation == reference.generation, hasSourceConsent(record.grant)
-        else {
-            return nil
-        }
-        return record.grant
+        else { return nil }
+        return record
+    }
+
+    /// Pin the issuing record, not the observer's entire inventory. A relink has a new fence.
+    package func overseerMessageWithdrawal(
+        observer: DomainAgentSessionLinkEndpointIdentity,
+        reference: DomainAgentSessionLinkReference,
+        source: DomainAgentSessionLinkEndpointIdentity
+    ) -> DomainOverseerMessageWithdrawal? {
+        guard !isDraining, !isShutDown, let record = activeRecord(for: reference),
+              record.grant.observer == observer, record.grant.target == source else { return nil }
+        return DomainOverseerMessageWithdrawal(
+            grant: record.grant, fence: record.revocationFence, consent: scopeConsent, now: now
+        )
     }
 
     // MARK: - Inventory
@@ -838,7 +850,8 @@ package actor DomainAgentSessionLinkAuthority {
             displayName: outbound ? targets[record.grant.target.sessionID]?.snapshot.displayName : nil,
             capabilities: record.grant.capabilities,
             createdAt: record.grant.createdAt,
-            sourceScopeID: record.grant.sourceScopeID
+            sourceScopeID: record.grant.sourceScopeID,
+            targetWorkspaceID: record.grant.target.workspaceID
         )
     }
 
@@ -861,8 +874,19 @@ package actor DomainAgentSessionLinkAuthority {
         }
     }
 
-    /// Captured at actual catalog ingress only. Consent expiry can change advertisement without
-    /// changing membership revisions; visit only this exact endpoint's existing link indexes.
+    /// Samples only this exact endpoint's outbound records. The sample cannot confer any link
+    /// capability or recognize a replacement grant; mutation must use the original record fence.
+    package func outboundGrantCommit(
+        observerEndpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> DomainAgentSessionLinkOutboundCommit {
+        let records = (outboundLinksByEndpoint[observerEndpoint] ?? []).compactMap { links[$0] }
+            .filter { $0.grant.observer == observerEndpoint && hasSourceConsent($0.grant) }
+            .map { ($0.grant, $0.revocationFence) }
+        return .init(records: records, scopeConsent: scopeConsent, now: now)
+    }
+
+    /// Captured at actual catalog ingress and rechecked for a retained offer. Consent expiry can
+    /// change advertisement without membership revisions; visit only this endpoint's link indexes.
     package func catalogConsentExpiresAt(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Date? {
         let outbound = outboundLinksByEndpoint[endpoint] ?? []
         let inbound = targets[endpoint.sessionID].flatMap { $0.endpoint == endpoint ? $0.inboundLinkIDs : nil } ?? []
@@ -889,6 +913,36 @@ package actor DomainAgentSessionLinkAuthority {
             if let grant = links[id]?.grant, grant.target == endpoint, hasSourceConsent(grant) { return grant }
         }
         return nil
+    }
+
+    package func activeLinkReference(
+        observer: DomainAgentSessionLinkEndpointIdentity,
+        target: DomainAgentSessionLinkEndpointIdentity
+    ) -> DomainAgentSessionLinkReference? {
+        for id in outboundLinksByEndpoint[observer] ?? [] {
+            if let grant = links[id]?.grant, grant.target == target, hasSourceConsent(grant) {
+                return DomainAgentSessionLinkReference(linkID: grant.id, generation: grant.generation)
+            }
+        }
+        return nil
+    }
+
+    /// Presentation-only sample of this exact target's stored Manage grants. The existing
+    /// commit fences keep revocation and source consent live across the actor hop.
+    package func inboundManagePresentationProofs(
+        targetEndpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> [DomainAgentSessionLinkCommitAuthorization] {
+        guard !isDraining, !isShutDown,
+              let target = targets[targetEndpoint.sessionID], target.endpoint == targetEndpoint else { return [] }
+        return target.inboundLinkIDs.compactMap { id in
+            guard let grant = links[id]?.grant, grant.target == targetEndpoint,
+                  grant.capabilities.contains(.manage),
+                  case let .success(lease) = authorize(
+                      operation: .monitorRespond, observerEndpoint: grant.observer,
+                      targetSessionID: targetEndpoint.sessionID
+                  ), lease.linkID == grant.id, lease.linkGeneration == grant.generation else { return nil }
+            return commitAuthorization(for: lease)
+        }
     }
 
     package func hasActiveLink(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
@@ -1196,7 +1250,7 @@ package actor DomainAgentSessionLinkAuthority {
         endpoint: DomainAgentSessionLinkEndpointIdentity,
         snapshot: DomainAgentSessionObservationSnapshot,
         sourcePublicationSequence: UInt64,
-        runFacts: AgentRunQuietFacts? = nil
+        supplementalNeedsUser: Bool? = nil
     ) -> DomainAgentSessionLinkTargetChangeDisposition {
         guard !isShutDown else { return .shuttingDown }
         guard var record = targets[endpoint.sessionID] else { return .unknownTarget }
@@ -1207,11 +1261,10 @@ package actor DomainAgentSessionLinkAuthority {
             return .stale(currentSourcePublicationSequence: record.sourcePublicationHighWater)
         }
         record.sourcePublicationHighWater = sourcePublicationSequence
-        // Nil is an accepted producer value too. Update it before public equality can return.
-        record.runFacts = runFacts
+        record.supplementalNeedsUser = supplementalNeedsUser
         let canonical = canonicalSnapshot(snapshot, previous: record.snapshot)
         let publishedStateChanged = !canonical.hasSamePublishedState(as: record.snapshot)
-        // Accept private availability as well as run facts/high-water without creating public debt.
+        // Accept private availability and wait evidence without creating a public change.
         record.snapshot = canonical
         guard publishedStateChanged else {
             targets[endpoint.sessionID] = record
@@ -1252,6 +1305,7 @@ package actor DomainAgentSessionLinkAuthority {
             idleSince: idleSince,
             waitingOn: incoming.waitingOn,
             pendingInteractionKind: incoming.pendingInteractionKind,
+            pendingApprovalID: incoming.pendingApprovalID,
             latestVisibleAssistantPreview: incoming.latestVisibleAssistantPreview,
             visibleRowCount: incoming.visibleRowCount,
             lastActivityAt: incoming.lastActivityAt,
@@ -1265,7 +1319,7 @@ package actor DomainAgentSessionLinkAuthority {
         guard let record = targets[endpoint.sessionID], record.endpoint == endpoint else { return nil }
         return DomainAgentSessionLinkObservationEnvelope(
             endpoint: record.endpoint, sourcePublicationSequence: record.sourcePublicationHighWater,
-            snapshot: record.snapshot, runFacts: record.runFacts
+            snapshot: record.snapshot, supplementalNeedsUser: record.supplementalNeedsUser
         )
     }
 
@@ -1328,7 +1382,8 @@ package actor DomainAgentSessionLinkAuthority {
             linkGeneration: record.grant.generation,
             snapshot: target.snapshot,
             changeSequence: target.changeSequence,
-            waitCursor: handle
+            waitCursor: handle,
+            targetWorkspaceID: record.grant.target.workspaceID
         )
     }
 
@@ -1383,6 +1438,7 @@ package actor DomainAgentSessionLinkAuthority {
         requests: [DomainAgentSessionLinkWaitRequest],
         until predicate: DomainAgentSessionLinkWaitPredicate = .change,
         timeoutSeconds: TimeInterval,
+        deadline: ContinuousClock.Instant? = nil,
         observerInput: DomainAgentSessionLinkWaitInput? = nil,
         onAdmission: (@Sendable () -> Void)? = nil
     ) async -> DomainAgentSessionLinkWaitResult {
@@ -1463,7 +1519,11 @@ package actor DomainAgentSessionLinkAuthority {
             onAdmission?()
             return waitResult(outcome: outcome, registrations: registrations)
         }
-        if timeoutSeconds <= 0 {
+        // Admission may have suspended in the app before the authority received this request.
+        let clock = ContinuousClock()
+        let relativeDeadline = clock.now.advanced(by: .nanoseconds(DomainAgentWaitTimeout.nanoseconds(timeoutSeconds)))
+        let waitDeadline = min(deadline ?? relativeDeadline, relativeDeadline)
+        if waitDeadline <= clock.now {
             onAdmission?()
             return waitResult(outcome: .timedOut, registrations: registrations)
         }
@@ -1520,7 +1580,7 @@ package actor DomainAgentSessionLinkAuthority {
 
                 let timeoutTask = Task { [weak self] in
                     do {
-                        try await Task.sleep(nanoseconds: Self.timeoutNanoseconds(timeoutSeconds))
+                        try await clock.sleep(until: waitDeadline, tolerance: .milliseconds(50))
                         await self?.timeoutWaiter(waiterID)
                     } catch {}
                 }
@@ -1541,25 +1601,6 @@ package actor DomainAgentSessionLinkAuthority {
         } onCancel: {
             Task { await self.cancelWaiter(waiterID) }
         }
-    }
-
-    /// Converts seconds to nanoseconds, saturating strictly below `UInt64.max`.
-    ///
-    /// `Double(UInt64.max)` rounds up to exactly 2^64, so clamping the *seconds* against it and then
-    /// multiplying produces a Double equal to 2^64, and converting that to `UInt64` traps. Clamping
-    /// after the multiplication, against a value that is strictly representable, avoids the trap for
-    /// any finite input including `.infinity` and absurdly large caller timeouts.
-    static func timeoutNanoseconds(_ timeoutSeconds: TimeInterval) -> UInt64 {
-        guard timeoutSeconds.isFinite, timeoutSeconds > 0 else { return 0 }
-        let nanoseconds = (timeoutSeconds * 1_000_000_000).rounded(.up)
-        // The multiplication itself can overflow to infinity for an absurdly large caller timeout.
-        // That means "longer than we can represent", so it must saturate rather than collapse to 0 —
-        // a 0 here would fire the timeout task immediately and silently convert a long wait into an
-        // instant timeout.
-        guard nanoseconds.isFinite else { return UInt64.max }
-        guard nanoseconds > 0 else { return 0 }
-        guard nanoseconds < Double(UInt64.max) else { return UInt64.max }
-        return UInt64(nanoseconds)
     }
 
     private func firstSatisfiedOutcome(
@@ -1848,46 +1889,6 @@ package actor DomainAgentSessionLinkAuthority {
     private static let stopMessageDigest = DomainContentDigest.sha256(
         Data("agent_session_link.stop/v1".utf8)
     )
-
-    /// Non-mutating ledger lookup for one exact lease, key, and digest.
-    ///
-    /// Reserves nothing, so a queued send can learn that its key is already spent — or already
-    /// conflicting — without occupying an in-flight slot for the whole time its message sits waiting
-    /// for the target to become sendable. The disposition order deliberately mirrors `beginSend`, so
-    /// the two can never disagree about what a stored entry means.
-    package func probeSend(
-        lease: DomainAgentSessionLinkLease,
-        idempotencyKey: String,
-        messageDigest: String
-    ) -> DomainAgentSessionLinkSendLedgerProbe {
-        guard !isDraining, !isShutDown else { return .rejected(.runtimeShuttingDown) }
-        if let error = validate(lease: lease) { return .rejected(error) }
-        guard Self.leaseMayUseSendLedger(lease) else { return .rejected(.capabilityDenied) }
-        let trimmedKey = idempotencyKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedKey.isEmpty,
-              trimmedKey.utf8.count <= DomainAgentSessionLinkTextBudget.idempotencyKeyMaxBytes,
-              !messageDigest.isEmpty,
-              messageDigest.utf8.count <= DomainAgentSessionLinkTextBudget.messageDigestMaxBytes
-        else {
-            return .rejected(.invalidRequest)
-        }
-        guard let existing = sendLedger[SendLedgerKey(
-            linkID: lease.linkID,
-            linkGeneration: lease.linkGeneration,
-            idempotencyKey: trimmedKey
-        )] else {
-            return .unused
-        }
-        guard existing.reservation.messageDigest == messageDigest else { return .conflict }
-        // Checked before the receipt for the same reason `beginSend` does it: a tombstone must never
-        // be mistaken for an undelivered retry.
-        if existing.isIndeterminate { return .indeterminate }
-        if let receipt = existing.receipt {
-            guard case let .send(sendReceipt) = receipt else { return .conflict }
-            return .duplicate(sendReceipt.markedDuplicate())
-        }
-        return .inProgress
-    }
 
     /// Only a send lease or a management lease may reserve in the shared idempotency ledger: a steer
     /// is a managed delivery and shares the same exactly-once bookkeeping as a send.

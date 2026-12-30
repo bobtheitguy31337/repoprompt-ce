@@ -77,98 +77,6 @@ final class CodexNativeSessionControllerInterruptTests: XCTestCase {
     }
 }
 
-final class CodexCLIProviderPerfRecorderTests: XCTestCase {
-    private final class RecorderSpy: AgentModePerfRecording, @unchecked Sendable {
-        private let fallback = NoopAgentModePerfRecorder()
-        private let lock = NSLock()
-        private var phases: [AgentPerfCodexLifecyclePhase] = []
-
-        var isEnabled: Bool {
-            true
-        }
-
-        func timestampMSIfEnabled() -> Double? {
-            1
-        }
-
-        func timestampMS() -> Double {
-            fallback.timestampMS()
-        }
-
-        func elapsedMS(since startMS: Double) -> Double {
-            fallback.elapsedMS(since: startMS)
-        }
-
-        func formatMS(_ value: Double) -> String {
-            fallback.formatMS(value)
-        }
-
-        func formatElapsedMS(since startMS: Double) -> String {
-            fallback.formatElapsedMS(since: startMS)
-        }
-
-        func shortID(_ id: UUID?) -> String {
-            fallback.shortID(id)
-        }
-
-        func counterKey(_ base: String, source: String?) -> String {
-            fallback.counterKey(base, source: source)
-        }
-
-        func increment(_: String, tabID _: UUID?, by _: Int) {}
-        func event(_: String, tabID _: UUID?, fields _: [String: String]) {}
-        func durationEvent(_: String, startMS _: Double?, tabID _: UUID?, fields _: [String: String]) {}
-        func recordStoreUpdate(_: String, published _: Bool, details _: [String: String]) {}
-        func recordConversationReplay(_: AgentPerfConversationReplayEvent, startMS _: Double?) {}
-        func beginSidebarDelete(_: AgentPerfSidebarDeleteBeginContext) -> UUID {
-            UUID()
-        }
-
-        func markSidebarDeleteVisibleRemoved(tabID _: UUID, source _: String, fields _: [String: String]) {}
-        func markSidebarDeleteAgentCleanupComplete(tabID _: UUID, source _: String, fields _: [String: String]) {}
-        func markSidebarDeleteFullCleanupComplete(tabID _: UUID, source _: String, fields _: [String: String]) {}
-        func cancelSidebarDeleteTracking(tabID _: UUID, source _: String, fields _: [String: String]) {}
-        func recordSessionSnapshot(tabID _: UUID, fields _: [String: AgentPerfSnapshotValue]) {}
-        func recordCodexLifecyclePhase(
-            _ phase: AgentPerfCodexLifecyclePhase,
-            outcome _: AgentPerfCodexLifecycleOutcome,
-            startMS _: Double?,
-            tabID _: UUID,
-            transportGeneration _: UInt64?
-        ) {
-            lock.lock()
-            phases.append(phase)
-            lock.unlock()
-        }
-
-        func recordedPhases() -> [AgentPerfCodexLifecyclePhase] {
-            lock.lock()
-            defer { lock.unlock() }
-            return phases
-        }
-    }
-
-    func testDefaultInteractiveControllerReceivesProviderRecorder() async throws {
-        let recorder = RecorderSpy()
-        let provider = CodexCLIProvider(perfRecorder: recorder)
-        let client = CodexAppServerClient()
-        let controller = try XCTUnwrap(provider.makeInteractiveSessionController(
-            appServerClient: client,
-            excludeServers: [],
-            requestTimeout: 10
-        ) as? CodexNativeSessionController)
-
-        XCTAssertTrue(provider.interactiveSessionOptions(
-            excludeServers: [], requestTimeout: 10
-        ).exactResponseUsageEnabled)
-        XCTAssertFalse(CodexNativeSessionController.Options.agentModeDefault().exactResponseUsageEnabled)
-
-        await controller.debugRecordLifecyclePhaseForTesting()
-
-        XCTAssertEqual(recorder.recordedPhases(), [.runtimeResolution])
-    }
-}
-
 final class CodexMCPDiscoveryPolicyTests: XCTestCase {
     /// Pure configuration tests: no controller/provider factory or process is reachable.
     func testOnlyRepoPromptIsRequiredWithoutChangingThirdPartyEnablement() {
@@ -455,8 +363,6 @@ final class CodexAppServerFramingTests: XCTestCase {
                 let runID = UUID()
                 session.installRunID(runID)
                 let owner = session.beginRunAttempt(source: "buffered-token-scope")
-                let wakeID = UUID()
-                session.quietLedger.markRoutineWake(owner: owner, wakeID: wakeID)
                 let controller = CodexNativeSessionController(
                     client: client, runID: runID, tabID: session.tabID, windowID: 1,
                     workspacePaths: .uniform(NSTemporaryDirectory())
@@ -511,14 +417,11 @@ final class CodexAppServerFramingTests: XCTestCase {
                 XCTAssertEqual(usage.totalTotalTokens, 456)
                 XCTAssertEqual(usage.modelContextWindow, 1000)
                 if let tokenEvent { await harness.host.test_codexCoordinator.test_handleCodexNativeEvent(tokenEvent, session: session, sourceController: controller) }
-                XCTAssertEqual(session.quietLedger.candidateStartKey(owner: owner) != nil, includesTurnID, "Unscoped replay vetoes before ordinary terminal settlement")
                 _ = await AgentRunTerminalCommitBarrier().commit(.init(
                     binding: harness.hooks.bindTerminalSession(session), ownership: owner, expectedRunID: runID,
                     terminalState: .completed, source: "buffered-token-scope", attachmentDisposition: .deleteFiles,
-                    finalizeNonCodexUsage: false, supportsFollowUp: false, notifyTurnComplete: false, classifiesQuietCheckIn: true
+                    finalizeNonCodexUsage: false, supportsFollowUp: false, notifyTurnComplete: false
                 ))
-                XCTAssertEqual(session.quietLedger.facts, .init(settledThrough: 1, ordinaryThrough: 1), "Scoped token replay is not a quiet declaration")
-                XCTAssertFalse(session.quietLedger.hiddenSourceIDs.contains(wakeID))
                 let pending = await client.debugPendingRequestCount()
                 let timers = await client.debugTimeoutTaskCount()
                 XCTAssertEqual(pending, 0)

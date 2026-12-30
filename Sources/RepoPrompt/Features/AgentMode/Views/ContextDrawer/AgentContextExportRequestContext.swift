@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptSettingsCore
 import RepoPromptVCS
 import RepoPromptWorkspaceContext
@@ -49,7 +50,7 @@ struct AgentContextExportViewContext {
             await AgentContextExportResolver.lookupContext(source: source, store: store)
         },
         completeGitDiffResolver: @escaping CompleteGitDiffResolver = { rootPath, compareIntent in
-            await AgentContextExportViewContext.resolveCompleteGitDiff(
+            await OraclePromptPackaging.resolveCompleteGitDiff(
                 rootPath: rootPath,
                 compareIntent: compareIntent
             )
@@ -69,8 +70,7 @@ struct AgentContextExportViewContext {
     }
 
     var selectionChangesPublisher: AnyPublisher<WorkspaceSelectionCoordinator.Change, Never> {
-        selectionCoordinator?.changes
-            ?? Empty<WorkspaceSelectionCoordinator.Change, Never>(completeImmediately: false).eraseToAnyPublisher()
+        promptManager.fileManager.selectionChanges.publisher(for: selectionCoordinator)
     }
 
     var modelRequestIdentity: AgentSelectedFilesModelIdentity {
@@ -235,32 +235,6 @@ struct AgentContextExportViewContext {
         }
         return {
             await resolver(rootPath, compareIntent) ?? ""
-        }
-    }
-
-    private static func resolveCompleteGitDiff(
-        rootPath: String,
-        compareIntent: ReviewGitCompareIntent
-    ) async -> String? {
-        guard let resolvedRepo = await VCSService.shared.resolveRepo(
-            from: URL(fileURLWithPath: rootPath, isDirectory: true)
-        ) else { return nil }
-        let target: GitDiffTarget = switch compareIntent {
-        case .uncommittedHEAD:
-            .uncommitted(base: "HEAD")
-        case let .uncommittedMergeBase(symbolicBase):
-            .uncommittedMergeBase(base: symbolicBase)
-        }
-        do {
-            let result = try await GitDiffEngine.shared.diffText(
-                target: target,
-                scope: .all,
-                selectedAbsolutePaths: [],
-                repoURL: resolvedRepo.rootURL
-            )
-            return result.text.isEmpty ? nil : result.text
-        } catch {
-            return nil
         }
     }
 }

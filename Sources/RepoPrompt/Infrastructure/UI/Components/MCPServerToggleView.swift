@@ -1,5 +1,5 @@
 import AppKit
-import Combine
+import RepoPromptDesignSystem
 import RepoPromptSettingsCore
 import SwiftUI
 
@@ -37,31 +37,8 @@ private struct MCPToolbarVisualState: Equatable {
             return "Review MCP status for this window"
         }
     }
-}
 
-@MainActor
-private final class MCPToolbarStateObserver: ObservableObject {
-    @Published private(set) var visualState: MCPToolbarVisualState
-
-    private var cancellables = Set<AnyCancellable>()
-
-    init(server: MCPServerViewModel) {
-        visualState = Self.makeState(
-            windowToolsEnabled: server.windowToolsEnabled,
-            lastErrorMessage: server.lastErrorMessage
-        )
-
-        Publishers.CombineLatest(
-            server.$windowToolsEnabled.removeDuplicates(),
-            server.$lastErrorMessage.removeDuplicates()
-        )
-        .map(Self.makeState(windowToolsEnabled:lastErrorMessage:))
-        .removeDuplicates()
-        .sink { [weak self] in self?.visualState = $0 }
-        .store(in: &cancellables)
-    }
-
-    private static func makeState(windowToolsEnabled: Bool, lastErrorMessage: String?) -> MCPToolbarVisualState {
+    static func make(windowToolsEnabled: Bool, lastErrorMessage: String?) -> MCPToolbarVisualState {
         if let lastErrorMessage, !lastErrorMessage.isEmpty {
             return MCPToolbarVisualState(kind: .attention, message: lastErrorMessage)
         }
@@ -80,30 +57,31 @@ struct MCPServerToggleView: View {
     // TOOLBAR POPOVER FIX: Accept binding from parent to survive toolbar re-evaluation
     @Binding var showPopover: Bool
     @State private var isProcessing = false
-    @StateObject private var toolbarStateObserver: MCPToolbarStateObserver
 
     init(windowState: WindowState, showPopover: Binding<Bool>) {
-        let server = windowState.mcpServer
-        self.server = server
+        server = windowState.mcpServer
         promptViewModel = windowState.promptManager
         windowID = windowState.windowID
         _showPopover = showPopover
-        _toolbarStateObserver = StateObject(wrappedValue: MCPToolbarStateObserver(server: server))
     }
 
-    private var buttonIconColor: Color {
-        isProcessing ? .accentColor : toolbarStateObserver.visualState.iconColor
+    private var visualState: MCPToolbarVisualState {
+        MCPToolbarVisualState.make(
+            windowToolsEnabled: server.windowToolsEnabled,
+            lastErrorMessage: server.lastErrorMessage
+        )
     }
 
     var body: some View {
+        let state = visualState
         Button(action: { showPopover.toggle() }) {
             Label("MCP Server", systemImage: "server.rack")
                 .labelStyle(.iconOnly)
                 .imageScale(.medium)
-                .foregroundColor(buttonIconColor)
+                .foregroundColor(isProcessing ? .accentColor : state.iconColor)
         }
-        .hoverTooltip(toolbarStateObserver.visualState.helpText, .bottom)
-        .accessibilityHint(toolbarStateObserver.visualState.helpText)
+        .hoverTooltip(state.helpText, .bottom)
+        .accessibilityHint(state.helpText)
         .popover(isPresented: $showPopover, attachmentAnchor: .rect(.bounds), arrowEdge: .top) {
             popoverContent()
         }
@@ -117,7 +95,7 @@ struct MCPServerToggleView: View {
             windowID: windowID,
             onDismiss: { showPopover = false }
         )
-        .environmentObject(server)
+        .environment(server)
     }
 
     private func toggleServer() {
@@ -138,12 +116,12 @@ struct MCPServerToggleView: View {
 struct MCPServerPopoverContent: View {
     @Binding var isProcessing: Bool
     let toggleServer: () -> Void
-    @ObservedObject var promptViewModel: PromptViewModel
+    let promptViewModel: PromptViewModel
     let windowID: Int
     var onDismiss: (() -> Void)?
 
     // Access current running-tool indicator
-    @EnvironmentObject private var server: MCPServerViewModel
+    @Environment(MCPServerViewModel.self) private var server
     private var isServerRunning: Bool {
         server.isRunning
     }
@@ -152,10 +130,7 @@ struct MCPServerPopoverContent: View {
         server.windowToolsEnabled
     }
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var popoverWidth: CGFloat {
         fontPreset.scaledClamped(380, min: 380, max: 500)
@@ -195,7 +170,7 @@ struct MCPServerPopoverContent: View {
     @State private var showProAlert = false
 
     /// Track active tool count
-    @StateObject private var toolStore = ToolAvailabilityStore.shared
+    private let toolStore = ToolAvailabilityStore.shared
 
     /// Cache active tool count to avoid frequent recalculation
     @State private var activeToolCount: Int = 0
@@ -203,7 +178,7 @@ struct MCPServerPopoverContent: View {
     @State private var didCancelTool = false
     @State private var showErrorPopover = false
 
-    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
+    private let globalSettings = GlobalSettingsStore.shared
 
     private var autoStartServerBinding: Binding<Bool> {
         Binding(
@@ -318,30 +293,6 @@ struct MCPServerPopoverContent: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-    }
-
-    private var proLockSection: some View {
-        VStack(alignment: .center, spacing: rowSpacing) {
-            Image(systemName: "lock.circle.fill")
-                .font(.system(size: 40 * fontPreset.scaleFactor))
-                .foregroundColor(.orange)
-
-            Text("Feature")
-                .font(fontPreset.headlineFont)
-
-            Text("MCP Server integration is available in RepoPrompt CE")
-                .font(fontPreset.captionFont)
-                .foregroundColor(.secondary)
-                .multilineTextAlignment(.center)
-
-            Button("OK") {
-                showProAlert = true
-            }
-            .buttonStyle(CustomButtonStyle())
-            .frame(minHeight: buttonMinHeight)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 8)
     }
 
     private var serverControlSection: some View {
@@ -676,11 +627,13 @@ struct MCPServerPopoverContent: View {
                             showMCPFeedback("VS Code configured")
                         }
                         Button("Codex CLI") {
-                            let result = MCPIntegrationHelper.installInCodex()
-                            if result.success {
-                                showMCPFeedback(result.wasAlreadyPresent ? "Codex already configured" : "Codex configured")
-                            } else {
-                                showMCPFeedback(result.errorMessage ?? "Codex config failed", isError: true)
+                            Task { @MainActor in
+                                let result = await MCPIntegrationHelper.installInCodex()
+                                if result.success {
+                                    showMCPFeedback(result.wasAlreadyPresent ? "Codex already configured" : "Codex configured")
+                                } else {
+                                    showMCPFeedback(result.errorMessage ?? "Codex config failed", isError: true)
+                                }
                             }
                         }
                         Button("OpenCode") {
@@ -1030,21 +983,6 @@ struct MCPServerPopoverContent: View {
         )
     }
 
-    private func showPlanningModelHelp() {
-        let alert = NSAlert()
-        alert.messageText = "About Fallback Model"
-        alert.informativeText = """
-        When Model Presets are enabled but none are configured, MCP chat will use the fallback model you pick here.
-
-        Tips:
-        • Choose a model with strong reasoning for planning-oriented workflows.
-        • This setting only applies when there are no presets; once presets exist, they control model selection.
-        """
-        alert.alertStyle = .informational
-        alert.addButton(withTitle: "OK")
-        alert.runModal()
-    }
-
     // MARK: – Clipboard helper
 
     /// Copies a JSON configuration block that points to the **stable user-space
@@ -1065,32 +1003,5 @@ struct MCPServerPopoverContent: View {
     /// Returns true on success.  Will NOT create the \"Claude\" directory if missing.
     private func installInClaude() -> Bool {
         MCPIntegrationHelper.installInClaude()
-    }
-}
-
-private struct StatusButtonStyle: ButtonStyle {
-    @Environment(\.isEnabled) private var isEnabled
-
-    func makeBody(configuration: Configuration) -> some View {
-        HoverableButton(configuration: configuration) { hovering in
-            configuration.label
-                .font(.system(size: 12, weight: .medium))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(
-                    Capsule()
-                        .fill(
-                            hovering ? Color.primary.opacity(0.05) : Color.primary.opacity(0.02)
-                        )
-                )
-                .overlay(
-                    Capsule()
-                        .stroke(Color.primary.opacity(hovering ? 0.15 : 0.08), lineWidth: 1)
-                )
-                .foregroundColor(.primary.opacity(0.8))
-                .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
-                .animation(.easeOut(duration: 0.1), value: configuration.isPressed)
-                .animation(.easeOut(duration: 0.1), value: hovering)
-        }
     }
 }

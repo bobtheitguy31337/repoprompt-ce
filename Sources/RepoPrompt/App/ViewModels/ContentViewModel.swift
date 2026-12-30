@@ -1,4 +1,5 @@
 import Combine
+import Observation
 import RepoPromptSettingsCore
 import SwiftUI
 
@@ -21,17 +22,39 @@ enum WorkspaceEntryTab: Equatable {
 // MARK: - ContentViewModel
 
 @MainActor
-class ContentViewModel: ObservableObject {
-    // App-level routing
-    @Published var rootRoute: AppRootRoute = .main
-    @Published var workspaceEntryTab: WorkspaceEntryTab = .workspaces
-    @Published var onboardingViewModel: AgentOnboardingWizardViewModel?
+@Observable
+class ContentViewModel {
+    /// App-level routing
+    var rootRoute: AppRootRoute = .main {
+        didSet {
+            #if DEBUG
+                rootRouteChangeHandlerForTesting?(rootRoute)
+            #endif
+        }
+    }
+
+    var workspaceEntryTab: WorkspaceEntryTab = .workspaces
+    var onboardingViewModel: AgentOnboardingWizardViewModel?
+
+    var mcpApproval: PendingMCPClient? {
+        guard !state.isClosing,
+              windowStatesManager.mcpApprovalHostWindowID == state.windowID,
+              let client = state.mcpServer.pendingClient,
+              client.generation != nil
+        else { return nil }
+        return client
+    }
+
+    var isMCPApprovalPresentedHere: Bool {
+        mcpApproval != nil
+    }
 
     /// Using Combine for notification handling
-    private var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored private var cancellables = Set<AnyCancellable>()
 
     #if DEBUG
-        private var workspaceRouteConsumptionHandlerForTesting: ((UUID?) -> Void)?
+        @ObservationIgnored private var workspaceRouteConsumptionHandlerForTesting: ((UUID?) -> Void)?
+        @ObservationIgnored private var rootRouteChangeHandlerForTesting: ((AppRootRoute) -> Void)?
 
         func setWorkspaceRouteConsumptionHandlerForTesting(_ handler: ((UUID?) -> Void)?) {
             precondition(
@@ -39,6 +62,15 @@ class ContentViewModel: ObservableObject {
                 "Workspace route consumption supports only one test recorder"
             )
             workspaceRouteConsumptionHandlerForTesting = handler
+        }
+
+        func setRootRouteChangeHandlerForTesting(_ handler: ((AppRootRoute) -> Void)?) {
+            precondition(
+                rootRouteChangeHandlerForTesting == nil || handler == nil,
+                "Root route observation supports only one test recorder"
+            )
+            rootRouteChangeHandlerForTesting = handler
+            handler?(rootRoute)
         }
     #endif
 
@@ -58,12 +90,15 @@ class ContentViewModel: ObservableObject {
         state.workspaceManager
     }
 
+    let windowStatesManager: WindowStatesManager
+
     init(state: WindowState) {
         self.state = state
+        windowStatesManager = state.windowStatesManager ?? .shared
 
         // Sync workspace changes to drive routing. The consumer deliberately rereads current
         // manager state after scheduling rather than trusting the emitted ID.
-        state.workspaceManager.$activeWorkspaceID
+        state.workspaceManager.events.activeWorkspaceIDChanges
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 guard let self else { return }
@@ -75,36 +110,21 @@ class ContentViewModel: ObservableObject {
                 #endif
             }
             .store(in: &cancellables)
-
-        // The root shell reads approval state through this model. Forward only
-        // presentation changes so a request can appear without unrelated root
-        // navigation, without invalidating the root for every MCP dashboard update.
-        state.mcpServer.$pendingClientID
-            .combineLatest(state.mcpServer.$isApprovalOverlayVisible)
-            .removeDuplicates { $0.0 == $1.0 && $0.1 == $1.1 }
-            .dropFirst()
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.objectWillChange.send()
-            }
-            .store(in: &cancellables)
     }
 
     // MARK: - Route Management
 
-    /// Whether the active workspace is the system fallback (i.e. no real workspace selected).
+    /// Whether this window has no active workspace loaded (empty/chooser state).
     var isInSystemFallback: Bool {
-        capturedSelectionRouteState().isSystemFallback
+        capturedSelectionRouteState().isEmptyWindow
     }
 
     /// Reads the active ID exactly once and resolves that same ID, so one evaluation cannot
     /// mix two different selections.
-    private func capturedSelectionRouteState() -> (activeID: UUID?, isSystemFallback: Bool) {
+    private func capturedSelectionRouteState() -> (activeID: UUID?, isEmptyWindow: Bool) {
         let activeID = state.workspaceManager.activeWorkspaceID
-        guard let workspace = state.workspaceManager.workspace(withID: activeID) else {
-            return (activeID, true)
-        }
-        return (activeID, workspace.isSystemWorkspace)
+        let hasActiveWorkspace = state.workspaceManager.workspace(withID: activeID) != nil
+        return (activeID, !hasActiveWorkspace)
     }
 
     /// Called on first appear to determine initial route and optionally show onboarding.
@@ -137,7 +157,7 @@ class ContentViewModel: ObservableObject {
             rootRoute = .main
             return selection.activeID
         }
-        if selection.isSystemFallback {
+        if selection.isEmptyWindow {
             if rootRoute != .workspaceEntry {
                 rootRoute = .workspaceEntry
                 workspaceEntryTab = .workspaces
@@ -156,17 +176,6 @@ class ContentViewModel: ObservableObject {
         onboardingViewModel?.resetToStart()
         workspaceEntryTab = .setupGuide
         rootRoute = .workspaceEntry
-    }
-
-    /// Dismiss workspace entry if the user explicitly invoked it (not forced by system fallback).
-    func dismissWorkspaceEntryIfAllowed() {
-        if AppLaunchConfiguration.current.forcedRootRoute == .main {
-            rootRoute = .main
-            return
-        }
-        if !isInSystemFallback {
-            rootRoute = .main
-        }
     }
 
     /// Completes onboarding from either first launch or the manually opened setup guide.

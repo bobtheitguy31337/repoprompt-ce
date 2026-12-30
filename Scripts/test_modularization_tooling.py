@@ -63,6 +63,42 @@ class CatalogTests(unittest.TestCase):
             }):
                 self.assertTrue(any('new Swift source belongs in Core' in error
                                     for error in modules.check(root, package, catalog)))
+            (root / 'Sources/Core/Core.swift').write_text('import Foundation\n')
+            catalog['frozen_app_directories'] = {
+                'Sources/RepoPrompt/Infrastructure/LegacyBridge': {'owner': 'Core'}
+            }
+            with mock.patch.object(modules, 'added_swift_paths', return_value={
+                'Sources/RepoPrompt/Infrastructure/LegacyBridge/MoreBridge.swift'
+            }):
+                self.assertTrue(any(
+                    'frozen_app_directory[Sources/RepoPrompt/Infrastructure/LegacyBridge]' in error
+                    and 'belongs in Core' in error
+                    for error in modules.check(root, package, catalog)
+                ))
+            with mock.patch.object(modules, 'added_swift_paths', return_value={
+                'Sources/RepoPrompt/Features/UI/AllowedView.swift'
+            }):
+                self.assertEqual(modules.check(root, package, catalog), [])
+
+    def test_frozen_directories_include_quoted_renames_and_untracked_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+
+            def git(*args: str) -> None:
+                subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+
+            git("init", "-q")
+            (root / "Old.swift").write_text("struct Old {}\n")
+            git("add", "Old.swift")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-m", "Fixture")
+            git("update-ref", "refs/remotes/origin/main", "HEAD")
+            directory = "Sources/RepoPrompt/Infrastructure/LegacyBridge"
+            (root / directory).mkdir(parents=True)
+            git("mv", "Old.swift", directory + "/移動.swift")
+            (root / directory / "追加.swift").write_text("struct New {}\n")
+            self.assertEqual(modules.added_swift_paths(root),
+                             {directory + "/移動.swift", directory + "/追加.swift"})
 
     def test_explicit_target_edges_and_actual_app_free_closure(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -356,15 +392,40 @@ class CatalogTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout), {'include': [{'module': 'CoreTests'}]})
 
-    def test_workflow_uses_full_main_module_coverage_and_supported_cache_inputs(self) -> None:
-        main = (SCRIPT_DIR.parent / '.github/workflows/ci-main.yml').read_text()
-        ci = (SCRIPT_DIR.parent / '.github/workflows/ci.yml').read_text()
-        self.assertIn('modularization_affected_tests.py --all', ci)
-        self.assertNotIn('matrix.module', main)
+    def test_workflow_uses_single_root_build_and_supported_cache_inputs(self) -> None:
+        workflows = SCRIPT_DIR.parent / '.github/workflows'
+        self.assertFalse((workflows / 'ci-main.yml').exists())
+        self.assertFalse((workflows / 'pr-gate.yml').exists())
+        ci = (workflows / 'ci.yml').read_text()
+        self.assertNotIn('modularization_affected_tests.py --all', ci)
         self.assertIn('name: Style', ci)
         cache_save = ci.split('uses: actions/cache/save@v6', 1)[1].split('\n      - name:', 1)[0]
         self.assertNotIn('compression-level:', cache_save)
         self.assertNotIn('if-no-files-found:', cache_save)
+
+    def test_workflows_cache_binary_artifacts_independently_of_root_workspace_state(self) -> None:
+        workflows = SCRIPT_DIR.parent / '.github/workflows'
+        binary_keys = []
+        binary_paths = []
+        for filename in ('ci.yml', 'ci-integration-products.yml'):
+            with self.subTest(workflow=filename):
+                workflow = (workflows / filename).read_text()
+                self.assertNotIn('.build/workspace-state.json', workflow)
+                self.assertNotIn('            .build\n', workflow)
+                restore, = (step for step in workflow.split('\n      - name: ')
+                            if 'swiftpm-binaries-' in step)
+                paths, key = restore.split('          path: |\n', 1)[1].split('          key: ', 1)
+                self.assertIn("'Package.resolved'", key)
+                self.assertNotIn("'Package.swift'", key)
+                binary_paths.append(paths)
+                binary_keys.append(key.splitlines()[0])
+                if filename == 'ci.yml':
+                    save = workflow.split('      - name: Save checksum-verified SwiftPM binary artifacts', 1)[1]
+                    saved_paths, saved_key = save.split('          path: |\n', 1)[1].split('          key: ', 1)
+                    binary_paths.append(saved_paths)
+                    self.assertEqual(saved_key.splitlines()[0], '${{ steps.binaries-cache.outputs.cache-primary-key }}')
+        self.assertEqual(len(set(binary_keys)), 1)
+        self.assertEqual(len(set(binary_paths)), 1)
 
     def test_required_style_retains_core_and_sentry_without_release_builds(self) -> None:
         ci = (SCRIPT_DIR.parent / '.github/workflows/ci.yml').read_text()
@@ -374,16 +435,34 @@ class CatalogTests(unittest.TestCase):
         self.assertIn('if: always()', final)
         self.assertIn('ci_test_coverage.py', final)
         self.assertEqual(ci.count('runs-on: macos-26\n'), 2)  # shared root build + four-worker matrix template
+        integration = ci.split('\n  integration-products:\n', 1)[1].split('\n  build-test-bundles:\n', 1)[0]
+        self.assertIn('needs: [candidate, build-test-bundles, secret-scan]', integration)
+        self.assertNotIn('build-and-test', integration)
         products = (SCRIPT_DIR.parent / '.github/workflows/ci-integration-products.yml').read_text()
         self.assertEqual(products.count('runs-on: macos-26\n'), 1)  # Sentry/privacy only
-        self.assertIn('SentryTelemetryPrivacyTests', products)
+        self.assertIn('RepoPromptSentryTests', products)
+        self.assertIn('support-repositories-v2-', products)
+        self.assertIn("if: github.event_name != 'workflow_dispatch'", products)
+        self.assertNotIn("github.event_name == 'workflow_call'", products)
+        verify_sentry = products.split('id: verify-immutable-candidate', 1)[1].split('      - name:', 1)[0]
+        self.assertIn("if: github.event_name != 'workflow_dispatch'", verify_sentry)
+        self.assertIn('ci_admission.py verify', verify_sentry)
+        style_script = (SCRIPT_DIR / 'swift_style.sh').read_text()
+        swiftlint_config = (SCRIPT_DIR.parent / '.swiftlint.yml').read_text()
+        self.assertIn('Tests/RepoPromptSentryTests', style_script)
+        self.assertIn('Tests/RepoPromptSentryTests', swiftlint_config)
         self.assertNotIn('release artifact', products)
         self.assertNotIn('macos-compatibility.yml', products)
         self.assertNotIn('continue-on-error', products)
         worker = ci.split('\n  build-and-test:\n', 1)[1].split('\n  style:\n', 1)[0]
         self.assertIn('shard: [1, 2, 3, 4]', worker)
         self.assertIn('fail-fast: false', worker)
-        self.assertIn('--shard-count 4 --shard-index ${{ matrix.shard }} --timeout 1800', worker)
+        self.assertIn('--shard-count 4 --shard-index ${{ matrix.shard }} --jobs 2 --timeout 1800', worker)
+        self.assertIn('root-debug-build-v1-', ci)
+        self.assertIn('ci_build_cache_mtimes.py', ci)
+        self.assertIn('--changed-range "$ADMISSION_RANGE"', ci)
+        self.assertIn('sentry-swiftbuild-v1-', products)
+        self.assertIn('ci_build_cache_mtimes.py', products)
         self.assertNotIn('continue-on-error', ci)
         for line in ci.splitlines():
             if line.startswith('    name:') and line != '    name: Test Root Shard (No Build) (${{ matrix.shard }})':
@@ -463,9 +542,10 @@ class CatalogTests(unittest.TestCase):
         self.assertIn('Scripts/test_modularization_index_graph.py LibraryBindingTests', native)
 
     def test_supplemental_product_workflows_are_manual_only(self) -> None:
-        # Sentry is already blocking; universal qualification belongs to publication
-        # or an explicit diagnostic, not another automatic copy per push.
-        for name in ('ci-main.yml', 'release-candidate.yml'):
+        # Sentry is already blocking (with optional manual dispatch); universal
+        # qualification belongs to publication or an explicit diagnostic, not
+        # another automatic copy per push.
+        for name in ('release-candidate.yml',):
             with self.subTest(workflow=name):
                 workflow = (SCRIPT_DIR.parent / '.github/workflows' / name).read_text()
                 events = workflow.split('\non:\n', 1)[1].split('\n\n', 1)[0]

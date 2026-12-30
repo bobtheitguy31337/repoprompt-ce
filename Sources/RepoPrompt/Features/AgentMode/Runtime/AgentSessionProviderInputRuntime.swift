@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
@@ -8,12 +9,6 @@ import RepoPromptSettingsCore
 import RepoPromptShared
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
-
-struct AgentSlashSkillToken: Equatable {
-    let name: String
-    let tokenRange: NSRange
-    let argumentsRange: NSRange
-}
 
 struct AgentResolvedSlashSkillInvocation: Equatable {
     let definition: AgentSkillDefinition
@@ -47,38 +42,42 @@ final class AgentSessionProviderInputRuntime {
         taggedFileAttachments: [AgentTaggedFileAttachment],
         agent: AgentProviderKind,
         context: Context?,
+        inferredPaths: [String]? = nil,
         session: AgentTabSession?,
         handoff: AgentSessionHandoffRuntime,
         ignoresPendingHandoff: Bool,
         isCurrent: @MainActor () -> Bool,
         onTaggedFileFailures: ([ExplicitFileFailure]) -> Void = { _ in }
     ) async -> String {
-        let tagged = await Self.prepareTaggedFileContents(text, taggedFileAttachments: taggedFileAttachments, context: context)
+        let tagged = await Self.prepareTaggedFileContents(
+            text, taggedFileAttachments: taggedFileAttachments, context: context, inferredPaths: inferredPaths
+        )
         let withTaggedFiles = tagged.warningText
         guard isCurrent() else { return withTaggedFiles }
         onTaggedFileFailures(tagged.failures)
-        let rendered = Self.renderProviderMessage(text: withTaggedFiles, attachments: attachments, agent: agent)
+        let rendered = AgentUserTurnPreparationPolicy.renderProviderMessage(text: withTaggedFiles, attachments: attachments, agent: agent)
         if let session, !ignoresPendingHandoff {
             return handoff.prependPendingHandoffIfNeeded(rendered, session: session)
         }
         return rendered
     }
 
-    private static let taggedFileTrailingTrimSet = CharacterSet(charactersIn: ").,;:!?]}")
-    private static let taggedFileTerminatingScalars = CharacterSet.whitespacesAndNewlines
     nonisolated static let taggedFileContentsTokenBudget = 12000
     nonisolated static let taggedFileContentsMaxFiles = 5
-    private static let slashSkillNameScalars = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
 
     func resolvedSlashSkillInvocations(in text: String, agentKind: AgentProviderKind) -> [AgentResolvedSlashSkillInvocation] {
-        Self.extractSlashSkillTokens(from: text).compactMap { token in
-            // Keep Claude's native maintenance command distinct from a same-named local skill.
-            // The skill remains reachable via the existing explicit /skill: namespace.
-            if agentKind == .claudeCode,
-               token.name.lowercased() == AgentProviderControlCommand.Kind.compact.rawValue
-            {
-                return nil
-            }
+        resolvedSlashSkillInvocations(tokens: Self.localSlashSkillTokens(in: text, agentKind: agentKind))
+    }
+
+    private static func localSlashSkillTokens(in text: String, agentKind: AgentProviderKind) -> [AgentSlashSkillToken] {
+        AgentUserTurnPreparationPolicy.extractSlashSkillTokens(from: text).filter { token in
+            // Claude's native /compact remains distinct from an explicit /skill:compact.
+            agentKind != .claudeCode || token.name.lowercased() != AgentProviderControlCommand.Kind.compact.rawValue
+        }
+    }
+
+    private func resolvedSlashSkillInvocations(tokens: [AgentSlashSkillToken]) -> [AgentResolvedSlashSkillInvocation] {
+        tokens.compactMap { token in
             let resolvedName: String = {
                 let normalizedName = token.name.trimmingCharacters(in: .whitespacesAndNewlines)
                 if normalizedName.lowercased().hasPrefix("skill:") {
@@ -95,223 +94,52 @@ final class AgentSessionProviderInputRuntime {
         }
     }
 
-    /// Extract a slash-skill token only when `/` is the first non-whitespace character in the text.
-    /// This allows literal slashes deeper in the input (e.g. file paths) without triggering skill expansion.
-    static func extractSlashSkillTokens(from text: String) -> [AgentSlashSkillToken] {
-        guard !text.isEmpty else { return [] }
-        let fullText = text as NSString
-        let length = fullText.length
-        guard length > 0 else { return [] }
-
-        // Find the first non-whitespace character; it must be `/` for a skill token.
-        var slashIndex = 0
-        while slashIndex < length {
-            let ch = fullText.character(at: slashIndex)
-            if let scalar = UnicodeScalar(ch), CharacterSet.whitespacesAndNewlines.contains(scalar) {
-                slashIndex += 1
-                continue
-            }
-            break
-        }
-        guard slashIndex < length, fullText.character(at: slashIndex) == 47 /* "/" */ else {
-            return []
-        }
-
-        // Scan the skill name immediately after the `/`
-        var cursor = slashIndex + 1
-        var hasNameCharacter = false
-        var isInvalidToken = false
-        while cursor < length {
-            let current = fullText.character(at: cursor)
-            guard let scalar = UnicodeScalar(current) else {
-                isInvalidToken = true
-                break
-            }
-            if CharacterSet.whitespacesAndNewlines.contains(scalar) {
-                break
-            }
-            if Self.slashSkillNameScalars.contains(scalar) {
-                hasNameCharacter = true
-                cursor += 1
-                continue
-            }
-            if scalar == ":",
-               fullText.substring(with: NSRange(location: slashIndex + 1, length: cursor - slashIndex - 1)).lowercased() == "skill"
-            {
-                hasNameCharacter = true
-                cursor += 1
-                continue
-            }
-            isInvalidToken = true
-            break
-        }
-
-        guard hasNameCharacter, !isInvalidToken else { return [] }
-
-        let nameRange = NSRange(location: slashIndex + 1, length: cursor - slashIndex - 1)
-        let name = fullText.substring(with: nameRange)
-        let tokenRange = NSRange(location: slashIndex, length: cursor - slashIndex)
-        let argumentsRange = NSRange(location: cursor, length: length - cursor)
-        return [AgentSlashSkillToken(name: name, tokenRange: tokenRange, argumentsRange: argumentsRange)]
+    static func nativeCodexCommand(
+        in text: String, provider: AgentProviderKind
+    ) -> (command: CodexNativeSlashCommand, token: AgentSlashSkillToken)? {
+        guard provider == .codexExec,
+              let token = AgentUserTurnPreparationPolicy.extractSlashSkillTokens(from: text).first,
+              !token.name.lowercased().hasPrefix("skill:"),
+              let command = CodexNativeSlashCommand(rawValue: token.name.lowercased())
+        else { return nil }
+        return (command, token)
     }
 
-    static func renderProviderMessage(
-        text: String,
-        attachments: [AgentFileAttachment],
-        agent: AgentProviderKind
+    static func renderOrdinaryUserTurn(
+        _ text: String,
+        mentions: AgentModelMentions?,
+        computerUse: Bool,
+        includesInterview: Bool,
+        workflow: AgentWorkflowDefinition?,
+        housekeeping: @autoclosure () -> RepoPromptWorkflowPrompts.Housekeeping
     ) -> String {
-        guard !attachments.isEmpty else { return text }
-        switch agent {
-        case .claudeCode, .claudeCodeGLM, .kimiCode, .customClaudeCompatible, .openCode, .cursor, .antigravity:
-            return renderAtPathAttachmentMessage(text: text, attachments: attachments)
-        case .codexExec, .grokBuild, .devin:
-            // These transports deliver pixels natively but no file path, so the agent could not
-            // otherwise name the file in ask_oracle `attachments`.
-            return renderAttachmentPathNote(text: text, attachments: attachments)
+        var effectiveUserText = mentions?.providerText ?? text
+        if computerUse {
+            effectiveUserText = CodexComputerUseWorkflow.renderProviderPrompt(userInstructions: effectiveUserText)
         }
-    }
-
-    static let attachmentPathNoteHeader =
-        "Attached files (to share one with the Oracle, pass its path in ask_oracle `attachments`):"
-
-    private static func renderAttachmentPathNote(text: String, attachments: [AgentFileAttachment]) -> String {
-        let paths = attachments.compactMap { attachment -> String? in
-            guard case let .localFile(path) = attachment.source else { return nil }
-            let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : trimmed
-        }
-        guard !paths.isEmpty else { return text }
-        let note = ([Self.attachmentPathNoteHeader] + paths.map { "- \($0)" }).joined(separator: "\n")
-        return text.isEmpty ? note : text + "\n\n" + note
-    }
-
-    private static func renderAtPathAttachmentMessage(text: String, attachments: [AgentFileAttachment]) -> String {
-        var lines: [String] = []
-        for attachment in attachments {
-            switch attachment.source {
-            case let .localFile(path):
-                let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmedPath.isEmpty else { continue }
-                lines.append("@\(escapePathForAtCommand(trimmedPath))")
-            case let .url(url):
-                let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmedURL.isEmpty else { continue }
-                lines.append(trimmedURL)
-            }
-        }
-        guard !lines.isEmpty else { return text }
-        if !text.isEmpty {
-            lines.append("")
-            lines.append(text)
-        }
-        return lines.joined(separator: "\n")
-    }
-
-    nonisolated static func escapePathForAtCommand(_ path: String) -> String {
-        var escaped = ""
-        for character in path {
-            switch character {
-            case "\\", " ", ",", ";", "!", "?", "(", ")", "[", "]", "{", "}":
-                escaped.append("\\")
-                escaped.append(character)
-            default:
-                escaped.append(character)
-            }
-        }
-        return escaped
-    }
-
-    static func extractTaggedPaths(from text: String) -> [String] {
-        guard !text.isEmpty else { return [] }
-        let scalars = Array(text.unicodeScalars)
-        var ordered: [String] = []
-        ordered.reserveCapacity(8)
-        var seen = Set<String>()
-        var index = 0
-
-        while index < scalars.count {
-            let scalar = scalars[index]
-            guard scalar == "@" else {
-                index += 1
-                continue
-            }
-            if index > 0 {
-                let previous = scalars[index - 1]
-                if !taggedFileTerminatingScalars.contains(previous) {
-                    index += 1
-                    continue
-                }
-            }
-
-            var cursor = index + 1
-            var tokenScalars: [UnicodeScalar] = []
-            var isEscaped = false
-
-            while cursor < scalars.count {
-                let current = scalars[cursor]
-                if isEscaped {
-                    tokenScalars.append(current)
-                    isEscaped = false
-                    cursor += 1
-                    continue
-                }
-                if current == "\\" {
-                    isEscaped = true
-                    cursor += 1
-                    continue
-                }
-                if taggedFileTerminatingScalars.contains(current) {
-                    break
-                }
-                tokenScalars.append(current)
-                cursor += 1
-            }
-
-            var token = String(String.UnicodeScalarView(tokenScalars))
-            token = token.trimmingCharacters(in: taggedFileTrailingTrimSet)
-            if !token.isEmpty {
-                let lowered = token.lowercased()
-                if !lowered.hasPrefix("/"),
-                   !lowered.hasPrefix("~"),
-                   !lowered.hasPrefix("file://"),
-                   seen.insert(token).inserted
-                {
-                    ordered.append(token)
-                }
-            }
-
-            index = cursor
+        if includesInterview {
+            effectiveUserText = """
+            <interview_first>
+            Before starting this task, interview me to make sure you fully understand what I need. Follow these rules exactly:
+            \("")
+            1. Ask ONE question at a time using the `ask_user` tool. Always include an `options` array with 2–4 concrete multiple-choice answers so I can respond quickly. Add a final option like "Other (I'll explain)" when my answer might not be listed.
+            2. After each answer, adapt your next question based on what I told you. Narrow in on specifics — don't repeat what you already know.
+            3. Ask 1–3 questions total. Stop early if the task is already clear enough.
+            4. After the interview, briefly summarize what you learned and how it shapes your approach, then proceed with the task.
+            \("")
+            Example flow:
+            - Q1: "What's the main goal?" → options: ["Add new feature", "Fix a bug", "Refactor existing code", "Other (I'll explain)"]
+            - User picks "Add new feature"
+            - Q2 (adapted): "Where should this feature live?" → options: ["Extend FooView", "New standalone view", "Backend service layer", "Other (I'll explain)"]
+            - ...and so on, each question building on previous answers.
+            </interview_first>
+            \("")
+            \(effectiveUserText)
+            """
         }
 
-        return ordered
-    }
-
-    static func unescapeTaggedPath(_ value: String) -> String {
-        guard value.contains("\\") else {
-            return value.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        let scalars = Array(value.unicodeScalars)
-        var output: [UnicodeScalar] = []
-        output.reserveCapacity(scalars.count)
-        var index = 0
-        while index < scalars.count {
-            let current = scalars[index]
-            if current == "\\", index + 1 < scalars.count {
-                let next = scalars[index + 1]
-                switch next {
-                case "\\", " ", ",", ";", "!", "?", "(", ")", "[", "]", "{", "}":
-                    output.append(next)
-                default:
-                    output.append(current)
-                    output.append(next)
-                }
-                index += 2
-                continue
-            }
-            output.append(current)
-            index += 1
-        }
-        return String(String.UnicodeScalarView(output)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let wrapped = workflow?.wrapUserText(effectiveUserText, housekeeping: housekeeping()) ?? effectiveUserText
+        return mentions?.appendingMetadata(to: wrapped) ?? wrapped
     }
 
     static func taggedFileContentsXMLForTaggedPaths(
@@ -345,22 +173,19 @@ final class AgentSessionProviderInputRuntime {
         workspacePaths: [String],
         shouldPublishCatalog: @MainActor () -> Bool = { true }
     ) async -> String {
-        guard !text.isEmpty else { return text }
-        let effectiveAgent = agentKind
-        await skillCatalog.refreshIfNeeded(workspacePaths: workspacePaths, agentKind: effectiveAgent, shouldPublish: shouldPublishCatalog)
+        let tokens = Self.localSlashSkillTokens(in: text, agentKind: agentKind)
+        guard !tokens.isEmpty else { return text }
+        await skillCatalog.refreshIfNeeded(workspacePaths: workspacePaths, agentKind: agentKind, shouldPublish: shouldPublishCatalog)
         guard shouldPublishCatalog() else { return text }
-        var invocations = resolvedSlashSkillInvocations(in: text, agentKind: effectiveAgent)
+        var invocations = resolvedSlashSkillInvocations(tokens: tokens)
 
         // Defensive fallback: if slash-skill tokens were detected syntactically but none
         // resolved (e.g. a skill was just installed and we missed the dirty signal),
         // force-refresh once and retry resolution.
         if invocations.isEmpty {
-            let syntacticTokens = Self.extractSlashSkillTokens(from: text)
-            if !syntacticTokens.isEmpty {
-                await skillCatalog.refresh(workspacePaths: workspacePaths, agentKind: effectiveAgent, shouldPublish: shouldPublishCatalog)
-                guard shouldPublishCatalog() else { return text }
-                invocations = resolvedSlashSkillInvocations(in: text, agentKind: effectiveAgent)
-            }
+            await skillCatalog.refresh(workspacePaths: workspacePaths, agentKind: agentKind, shouldPublish: shouldPublishCatalog)
+            guard shouldPublishCatalog() else { return text }
+            invocations = resolvedSlashSkillInvocations(tokens: tokens)
         }
 
         guard invocations.count == 1, let invocation = invocations.first else {
@@ -451,18 +276,6 @@ final class AgentSessionProviderInputRuntime {
             .replacingOccurrences(of: ">", with: "&gt;")
     }
 
-    @MainActor
-    static func augmentUserMessageWithTaggedFileContents(
-        _ text: String,
-        taggedFileAttachments: [AgentTaggedFileAttachment] = [],
-        store: WorkspaceFileContextStore,
-        lookupContext: WorkspaceLookupContext = .visibleWorkspace
-    ) async -> String {
-        await prepareTaggedFileContents(
-            text, taggedFileAttachments: taggedFileAttachments, context: .init(store: store, lookup: lookupContext)
-        ).warningText
-    }
-
     func buildHeadlessAgentMessage(
         session: AgentTabSession,
         initialMessageForRun: String,
@@ -525,11 +338,71 @@ final class AgentSessionProviderInputRuntime {
 
     func buildConversationHistory(for session: AgentTabSession) -> String {
         AgentTranscriptIO.buildConversationHistory(from: session.transcript, perfRecorder: perfRecorder) { request in
-            Self.renderProviderMessage(
+            AgentUserTurnPreparationPolicy.renderProviderMessage(
                 text: request.text,
                 attachments: request.attachments,
                 agent: session.selectedAgent
             )
         }
+    }
+}
+
+// MARK: - Provider handoff
+
+extension AgentSessionProviderInputRuntime {
+    /// Samples the live title and returned tool list. A missing catalog skips the cue.
+    static func tabNamingCue(
+        for session: AgentTabSession, dispatchID: AgentSessionLinkPromptDispatchID, links: AgentSessionLinkExecutionRuntime
+    ) -> String? {
+        guard links.commands.isAvailable(), !dispatchID.isWaitingContinuation,
+              !AgentSessionLinkExecutionRuntime.dispatchRequiresLaneBatch(session, dispatchID),
+              links.sessions[session.tabID] === session,
+              let endpoint = links.agentSessionLinkObserverEndpoint(tabID: session.tabID),
+              let title = links.scope?.executableHost?.workspaceActivation?.defaultExecutionSessionTitle(for: endpoint),
+              ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.setStatus),
+              let projection = links.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint],
+              let route = projection.routeToken, route.runID == session.runID, route.observerEndpoint == endpoint,
+              projection.returnedCatalog?[MCPWindowToolName.setStatus]?.count == 1,
+              links.hasCurrentRunCatalogRouteTokenInCurrentMCPServer(route, tabID: session.tabID)
+        else { return nil }
+        return AgentSessionLinkPromptComposer.tabNamingCue(forDefaultTitle: title)
+    }
+
+    /// Rebuilds a retry from its released claim and a fresh title sample.
+    static func codexRetryText(
+        _ text: String, claim: AgentSessionLinkOutboundPromptClaim?, session: AgentTabSession,
+        dispatchID: AgentSessionLinkPromptDispatchID, links: AgentSessionLinkExecutionRuntime?
+    ) -> String {
+        let namingCue = links.flatMap { tabNamingCue(for: session, dispatchID: dispatchID, links: $0) }
+        return AgentSessionLinkPromptComposer.decorated(text, tabNamingCue: namingCue, fragment: claim?.fragment)
+    }
+
+    /// A native compact command must not acquire extra instructions or lose its exact receipt.
+    /// Explicit skills such as /skill:compact are ordinary prompts.
+    static func claudePrompt(
+        _ text: String, released: AgentSessionLinkProviderInputRelease.ReleasedDispatchContext
+    ) -> String {
+        var input = released
+        if input.tabNamingCue != nil,
+           AgentUserTurnPreparationPolicy.extractSlashSkillTokens(from: text).first?.name.lowercased() == AgentProviderControlCommand.Kind.compact.rawValue
+        {
+            input.tabNamingCue = nil
+        }
+        return input.text(text)
+    }
+
+    /// A transport retry can outlive the tab title or tool offer even without an oversight claim.
+    /// Only the original released claim may be revalidated. Never acquire new optional inputs.
+    static func codexStartRetryText(
+        _ text: String, session: AgentTabSession, dispatchID: AgentSessionLinkPromptDispatchID,
+        links: AgentSessionLinkExecutionRuntime, claim: inout AgentSessionLinkOutboundPromptClaim?,
+        proof: AgentSessionLinkProviderInputRelease.Proof?, disclosedLocalInputs: Bool
+    ) throws -> String {
+        if let pending = claim, pending.requiresProviderInputProof || disclosedLocalInputs {
+            claim = try links.agentSessionLinkRetryPendingBaseline(
+                for: session, dispatchID: dispatchID, claim: pending, proof: proof
+            )
+        }
+        return codexRetryText(text, claim: claim, session: session, dispatchID: dispatchID, links: links)
     }
 }

@@ -317,12 +317,18 @@ package struct WorkspaceSearchCatalogEntry: Identifiable, Equatable, Hashable {
 }
 
 /// Opaque ARC lease keeping immutable catalog generations alive for snapshot readers.
-package final class WorkspaceSearchCatalogGenerationLease: @unchecked Sendable {
-    private let retainedObjects: [AnyObject]
+package final class WorkspaceSearchCatalogGenerationLease: Sendable {
+    private let retainedGenerations: [WorkspaceFileContextStore.RootCatalogShard]
 
-    package init(retaining retainedObjects: [AnyObject]) {
-        self.retainedObjects = retainedObjects
+    init(retaining retainedGenerations: [WorkspaceFileContextStore.RootCatalogShard]) {
+        self.retainedGenerations = retainedGenerations
     }
+
+    #if DEBUG
+        fileprivate var retainedIdentitiesForTesting: [ObjectIdentifier] {
+            retainedGenerations.map(ObjectIdentifier.init)
+        }
+    #endif
 }
 
 package enum WorkspaceSearchCatalogAccessRequirement: Equatable {
@@ -373,6 +379,12 @@ package struct WorkspaceSearchCatalogSnapshot: Equatable {
         self.generationLease = generationLease
     }
 
+    #if DEBUG
+        var leasedShardIdentitiesForTesting: [ObjectIdentifier] {
+            generationLease?.retainedIdentitiesForTesting ?? []
+        }
+    #endif
+
     func recordsOnlyProjection() -> WorkspaceSearchCatalogSnapshot {
         guard !rootPathIndexes.isEmpty else { return self }
         return WorkspaceSearchCatalogSnapshot(
@@ -393,18 +405,6 @@ package struct WorkspaceSearchCatalogSnapshot: Equatable {
             && lhs.files == rhs.files
             && lhs.entries == rhs.entries
             && lhs.diagnostics == rhs.diagnostics
-    }
-}
-
-struct WorkspaceDirectFolderChildrenSnapshot: Equatable {
-    package let generation: UInt64
-    package let root: WorkspaceRootRecord
-    package let folder: WorkspaceFolderRecord
-    let childFolders: [WorkspaceFolderRecord]
-    let childFiles: [WorkspaceFileRecord]
-
-    var isEmpty: Bool {
-        childFolders.isEmpty && childFiles.isEmpty
     }
 }
 
@@ -646,12 +646,6 @@ package enum WorkspaceExactExistingFileResolution: Equatable {
     case issue(PathResolutionIssue)
     case claimedMissing
     case noCandidate
-}
-
-struct ResolvedWorkspaceSelection: Equatable {
-    package let files: [WorkspaceFileRecord]
-    package let folders: [WorkspaceFolderRecord]
-    package let missingPaths: [String]
 }
 
 package struct ResolvedPromptFileEntry: Identifiable, Equatable {

@@ -10,7 +10,7 @@ import SystemPackage
 
 // MARK: - Entry Point
 
-bootstrapMCPCLIProcess()
+bootstrapMCPCLIProcess { UserDefaults.standard }
 
 // Ignore SIGPIPE to prevent crashes when stdout pipe breaks.
 // We detect broken pipes via write() errors instead.
@@ -19,8 +19,20 @@ signal(SIGPIPE, SIG_IGN)
 /// Parse CLI mode
 let mode = parseCLIMode()
 
+if case let .externalClientSend(validArguments) = mode {
+    await exit(AgentsMapDirectSendCLI.run(validArguments: validArguments, externalClient: true))
+}
+
+if case let .agentsMapSend(validArguments) = mode {
+    await exit(AgentsMapDirectSendCLI.run(validArguments: validArguments))
+}
+
 if case let .policyAdministration(arguments) = mode {
     await exit(RuntimePolicyAdministration.run(arguments: arguments))
+}
+
+if case let .exportChatGPTPlugin(arguments) = mode {
+    exit(ChatGPTPluginExport.run(arguments: arguments))
 }
 
 if DirectHeadlessChildBridge.isRequested() {
@@ -106,7 +118,7 @@ if case let .exec(options) = mode {
 
 if resolvedBackend == .headless {
     do {
-        try await DirectHeadlessMCPService(logger: log).run()
+        try await DirectHeadlessMCPService(logger: log, processDefaults: { UserDefaults.standard }).run()
         exit(MCPCLIExitCode.ok.rawValue)
     } catch {
         fputs("RepoPrompt MCP headless: \(error)\n", stderr)
@@ -126,8 +138,8 @@ case let .interactive(options):
     service = InteractiveMCPService(options: options, logger: log)
 case let .exec(options):
     service = ExecMCPService(options: options, logger: log)
-case .policyAdministration:
-    fatalError("Policy administration exits before service composition")
+case .policyAdministration, .exportChatGPTPlugin, .agentsMapSend, .externalClientSend:
+    fatalError("Dedicated commands exit before service composition")
 }
 
 /// Use a quiet logger for ServiceLifecycle to suppress internal debug output

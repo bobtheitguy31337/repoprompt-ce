@@ -5,6 +5,58 @@ import RepoPromptAIContracts
 /// Admission over the already-advertised catalogue, never a discovery or persistence entrypoint.
 /// Producers refresh this index while building ordinary picker/list_agents options. A cold or
 /// invalidated index fails closed; an oversight request must not warm it on the caller's behalf.
+package struct AgentModelCatalogSelection {
+    package let id: AgentModelSelectionID
+    package let agent: AgentProviderKind
+    package let option: AgentModelOption
+    package let reasoningEffortRaw: String?
+
+    package init(
+        id: AgentModelSelectionID,
+        agent: AgentProviderKind,
+        option: AgentModelOption,
+        reasoningEffortRaw: String?
+    ) {
+        self.id = id
+        self.agent = agent
+        self.option = option
+        self.reasoningEffortRaw = reasoningEffortRaw
+    }
+
+    /// Validate the complete encoded ID before decomposing it. Keep native effort encoded so
+    /// manually created sessions use the same next-turn baseline as MCP-created sessions.
+    package var storedModelRaw: String {
+        id.modelRaw
+    }
+}
+
+// swiftformat:disable:next redundantSendable
+package enum AgentModelCatalogAdmissionError: Error, Equatable, Sendable {
+    case invalidID, unavailable, catalogueUnavailable, unadvertised
+
+    package var diagnosticCode: String {
+        switch self {
+        case .invalidID: "model_id_invalid"
+        case .unavailable: "model_agent_unavailable"
+        case .catalogueUnavailable: "model_catalog_unavailable"
+        case .unadvertised: "model_not_advertised"
+        }
+    }
+
+    package var message: String {
+        switch self {
+        case .invalidID:
+            "model_id must be an exact compound ID from agent_manage.list_agents, not a role."
+        case .unavailable:
+            "The selected agent is unavailable in the destination window. Refresh agent_manage.list_agents there."
+        case .catalogueUnavailable:
+            "The in-memory model catalogue is unavailable. Refresh agent_manage.list_agents in the destination window, then retry; this operation does not discover models."
+        case .unadvertised:
+            "model_id is not in the current advertised catalogue. Refresh agent_manage.list_agents in the destination window and use an exact returned model_id."
+        }
+    }
+}
+
 package final class ModelCatalogRuntime<ACPRegistry: AnyObject, CodexRegistry: AnyObject, Availability>: @unchecked Sendable {
     /// Construction must be pure: factories run under their respective slot locks and must not
     /// invoke storage, invalidation, the backend registrar, or other runtime operations.
@@ -34,7 +86,8 @@ package final class ModelCatalogRuntime<ACPRegistry: AnyObject, CodexRegistry: A
     private let activation = NSCondition()
     private var activationState = 0 // 0: cold, 1: installing, 2: installed
     #if DEBUG
-        private let activationWaiterArrived = DispatchSemaphore(value: 0)
+        private let activationWaiterCondition = NSCondition()
+        private var activationWaiterArrivals = 0
     #endif
     private let acpSlotLock = NSLock()
     private var acpSlot: ACPRegistry?
@@ -85,7 +138,10 @@ package final class ModelCatalogRuntime<ACPRegistry: AnyObject, CodexRegistry: A
             #if DEBUG
                 if !reportedWaiter {
                     reportedWaiter = true
-                    activationWaiterArrived.signal()
+                    activationWaiterCondition.lock()
+                    activationWaiterArrivals += 1
+                    activationWaiterCondition.signal()
+                    activationWaiterCondition.unlock()
                 }
             #endif
             activation.wait()
@@ -111,7 +167,18 @@ package final class ModelCatalogRuntime<ACPRegistry: AnyObject, CodexRegistry: A
 
     #if DEBUG
         package func test_waitForActivationWaiter() -> Bool {
-            activationWaiterArrived.wait(timeout: .now() + 5) == .success
+            let deadline = Date().addingTimeInterval(5)
+            activationWaiterCondition.lock()
+            defer { activationWaiterCondition.unlock() }
+            while activationWaiterArrivals == 0 {
+                // A waiter can arrive between timeout and lock reacquisition.
+                // Consume that arrival exactly once through the common success path.
+                if !activationWaiterCondition.wait(until: deadline), activationWaiterArrivals == 0 {
+                    return false
+                }
+            }
+            activationWaiterArrivals -= 1
+            return true
         }
 
         package var test_initializedSlots: (acp: Bool, codex: Bool) {
@@ -191,43 +258,6 @@ package final class ModelCatalogRuntime<ACPRegistry: AnyObject, CodexRegistry: A
         }
     }
 
-    package struct Selection {
-        package let id: AgentModelSelectionID
-        package let agent: AgentProviderKind
-        package let option: AgentModelOption
-
-        /// Validate the complete encoded ID before decomposing it. Keep native effort encoded so
-        /// manually created sessions use the same next-turn baseline as MCP-created sessions.
-        package var storedModelRaw: String {
-            id.modelRaw
-        }
-
-        package let reasoningEffortRaw: String?
-    }
-
-    package enum AdmissionError: Error, Equatable {
-        case invalidID, unavailable, catalogueUnavailable, unadvertised
-
-        package var diagnosticCode: String {
-            switch self {
-            case .invalidID: "model_id_invalid"
-            case .unavailable: "model_agent_unavailable"
-            case .catalogueUnavailable: "model_catalog_unavailable"
-            case .unadvertised: "model_not_advertised"
-            }
-        }
-
-        package var message: String {
-            switch self {
-            case .invalidID:
-                "model_id must be an exact compound ID from agent_manage.list_agents, not a role."
-            case .unavailable:
-                "The selected agent is unavailable in the destination window. Refresh agent_manage.list_agents there."
-            case .catalogueUnavailable:
-                "The in-memory model catalogue is unavailable. Refresh agent_manage.list_agents in the destination window, then retry; this operation does not discover models."
-            case .unadvertised:
-                "model_id is not in the current advertised catalogue. Refresh agent_manage.list_agents in the destination window and use an exact returned model_id."
-            }
-        }
-    }
+    package typealias Selection = AgentModelCatalogSelection
+    package typealias AdmissionError = AgentModelCatalogAdmissionError
 }

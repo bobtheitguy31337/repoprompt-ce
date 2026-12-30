@@ -1,13 +1,12 @@
+import RepoPromptDesignSystem
 import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 import SwiftUI
 
 struct CopyPresetsSettingsView: View {
-    @ObservedObject var promptViewModel: PromptViewModel
-    @ObservedObject private var presetManager = CopyPresetManager.shared
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    let promptViewModel: PromptViewModel
+    private let presetManager = CopyPresetManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     /// When hosted inside the unified Workflow Presets surface, the inner
     /// per-type header is suppressed so the outer view can supply a single
@@ -296,11 +295,14 @@ struct CopyPresetsSettingsView: View {
                                 presetManager.togglePresetVisibility(preset)
                             }
                             Button("Duplicate") { duplicatingPreset = preset }
-                            if preset.isBuiltIn, presetManager.hasOverrides(preset.id) {
+                            // Always present for built-ins (disabled without overrides) so the
+                            // item count cannot change while the menu is open (REPOPROMPT-DK).
+                            if preset.isBuiltIn {
                                 Divider()
                                 Button("Reset Overrides") {
                                     presetManager.clearOverrides(for: preset.id)
                                 }
+                                .disabled(!presetManager.hasOverrides(preset.id))
                             }
                             if !preset.isBuiltIn {
                                 Divider()
@@ -507,12 +509,9 @@ private struct CopyPresetEditView: View {
         case builtInOverrides
     }
 
-    @ObservedObject var promptViewModel: PromptViewModel
-    @ObservedObject private var presetManager = CopyPresetManager.shared
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    let promptViewModel: PromptViewModel
+    private let presetManager = CopyPresetManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     let preset: CopyPreset?
     let editMode: EditMode
@@ -980,10 +979,7 @@ private struct StoredPromptChip: View {
     let onRemove: () -> Void
     let isReadOnly: Bool
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     @State private var isHovering = false
     @State private var showPopover = false
@@ -1070,10 +1066,7 @@ private struct StoredPromptChip: View {
 /// Simple preview popover for stored prompts
 private struct StoredPromptPreview: View {
     let prompt: PromptViewModel.StoredPrompt
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {

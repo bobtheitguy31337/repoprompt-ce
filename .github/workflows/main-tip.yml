@@ -733,7 +733,7 @@ jobs:
         run: |
           set -euo pipefail
           if ! command -v sentry-cli >/dev/null 2>&1; then
-            brew install getsentry/tools/sentry-cli
+            brew install --cask sentry-cli
           fi
 
       - name: Prepare Tip Sentry auth token file
@@ -750,6 +750,7 @@ jobs:
 
       - name: Sign application
         env:
+          TIP_ROLLOUT_OBSERVATION_TOKEN: ${{ github.token }}
           TIP_COMMIT: ${{ needs.setup.outputs.commit }}
           TIP_SHORT_SHA: ${{ needs.setup.outputs.short-sha }}
           TIP_BUILD_NUMBER: ${{ needs.setup.outputs.build-number }}

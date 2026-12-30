@@ -1,3 +1,4 @@
+import RepoPromptDesignSystem
 import RepoPromptVCS
 import SwiftUI
 
@@ -58,10 +59,6 @@ struct BranchSwitchBranchListPresentation: Equatable {
         sections.flatMap(\.branches)
     }
 
-    var branchCount: Int {
-        sections.reduce(0) { $0 + $1.branches.count }
-    }
-
     init(branches: [VCSBranch], sortOrder: VCSBranchSortOrder) {
         sections = Self.makeSections(branches: branches, sortOrder: sortOrder)
     }
@@ -107,10 +104,7 @@ struct GitContextBranchSwitchCapsule: View {
     @State private var loadGeneration = 0
     @State private var uiTask: Task<Void, Never>?
     @State private var switchTask: Task<Void, Never>?
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var capsuleLabelText: String {
         context.branchDisplayText ?? "unknown branch"

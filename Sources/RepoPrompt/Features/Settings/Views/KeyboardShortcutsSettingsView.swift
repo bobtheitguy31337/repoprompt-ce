@@ -1,4 +1,5 @@
 import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 
 //
 //  KeyboardShortcutsSettingsView.swift
@@ -86,7 +87,30 @@ enum KeyboardShortcutCatalog {
                     title: "Send original (during Re-prompt)",
                     detail: "Sends your original text instead of the rewrite.",
                     name: .repromptSendOriginal
+                ),
+                .init(
+                    id: "composer-queue-message",
+                    title: "Queue message while running",
+                    detail: "Send after the current turn finishes instead of interrupting.",
+                    name: .queueMessage
                 )
+            ]
+        ),
+        KeyboardShortcutCatalogSection(
+            id: "transcript-navigation",
+            title: "Transcript navigation",
+            blurb: "Navigate and fold content in the active Agent transcript without leaving the keyboard.",
+            bindings: [
+                .init(id: "transcript-scroll-top", title: "Scroll to top", detail: nil, name: .transcriptScrollToTop),
+                .init(id: "transcript-prev-response", title: "Previous agent response", detail: nil, name: .transcriptPreviousResponse),
+                .init(id: "transcript-next-response", title: "Next agent response", detail: nil, name: .transcriptNextResponse),
+                .init(
+                    id: "transcript-toggle-fold-tools",
+                    title: "Fold / expand all tool calls",
+                    detail: "Folds tool calls in the current session, or expands all folded tools, messages, and older history.",
+                    name: .transcriptToggleFoldAllTools
+                ),
+                .init(id: "transcript-scroll-bottom", title: "Scroll to bottom", detail: nil, name: .transcriptScrollToBottom)
             ]
         ),
         KeyboardShortcutCatalogSection(
@@ -189,7 +213,7 @@ struct KeyboardShortcutCatalogBinding: Identifiable {
 
 struct KeyboardShortcutsSettingsView: View {
     /// Canonical storage lives in GlobalSettingsStore.
-    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
+    private let globalSettings = GlobalSettingsStore.shared
 
     private var enableKeyboardShortcuts: Bool {
         globalSettings.enableKeyboardShortcuts()
@@ -265,7 +289,9 @@ struct ShortcutPreferenceRow: View {
                 Text(title)
                     .frame(minWidth: 220, alignment: .leading)
                 Spacer(minLength: 12)
-                KeyboardShortcuts.Recorder(for: shortcut)
+                KeyboardShortcuts.Recorder(for: shortcut) { _ in
+                    WindowStatesManager.shared.keyboardShortcutWasRecorded()
+                }
             }
             if let subtitle, !subtitle.isEmpty {
                 Text(subtitle)

@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 @MainActor
@@ -54,6 +55,7 @@ final class HeadlessAgentModeRunner {
         }
         let binding = session.currentRestorationBindingToken
         let ownership = session.beginRunAttempt(source: "headless")
+        startOutcome?.recordNewAttempt(ownership)
         session.recordRunProgress(ownership: ownership, kind: .stageTransition, stage: .preparingRuntime)
         session.runningStatusText = nil
         session.runningStatusSource = nil
@@ -325,13 +327,19 @@ final class HeadlessAgentModeRunner {
                 session.recordRunProgress(ownership: ownership, kind: .stageTransition, stage: .running)
             }
 
-            for try await result in stream {
-                guard !Task.isCancelled else { break }
-                guard session.isCurrentRunAttempt(ownership, expectedRunID: runID) else {
-                    return .superseded
+            let coalescedResults = AgentStreamEventCoalescer.throwingBatches(
+                of: stream,
+                merge: { @Sendable previous, next in AgentStreamEventCoalescer.mergeAIStreamResult(&previous, next) }
+            )
+            streamLoop: for try await batch in coalescedResults {
+                for result in batch {
+                    guard !Task.isCancelled else { break streamLoop }
+                    guard session.isCurrentRunAttempt(ownership, expectedRunID: runID) else {
+                        return .superseded
+                    }
+                    session.recordRunProgress(ownership: ownership, kind: .providerEvent, stage: .running)
+                    await hooks.transcript.handleHeadlessStreamResult(result, session, runID, runAttemptID)
                 }
-                session.recordRunProgress(ownership: ownership, kind: .providerEvent, stage: .running)
-                await hooks.transcript.handleHeadlessStreamResult(result, session, runID, runAttemptID)
             }
 
             guard session.runID == runID,
@@ -339,6 +347,7 @@ final class HeadlessAgentModeRunner {
             else {
                 return .superseded
             }
+            try Task.checkCancellation()
             return .completed(assistantText: nil)
         }
 

@@ -1,15 +1,228 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 import RepoPromptShared
+import RepoPromptTestSupport
+import RepoPromptVCS
 @testable import RepoPromptWorkspaceContext
 import XCTest
 
 @MainActor
 final class OraclePresetExecutionTests: XCTestCase {
+    func testCompleteDiffUsesCapturedAdmittedRootAcrossMultiRootWorkspaces() async throws {
+        let repositories = try ReviewGitRepositoryFixture()
+        defer { repositories.cleanup() }
+        let first = try repositories.makeRepository(named: "A", files: ["a.md": "base\n"])
+        let second = try repositories.makeRepository(named: "B", files: ["b.md": "base\n"])
+        try repositories.write("only-change-in-A\n", to: "a.md", at: first)
+        try repositories.write("only-change-in-B\n", to: "b.md", at: second)
+        let plain = repositories.sandbox.appendingPathComponent("plain")
+        try FileManager.default.createDirectory(at: plain, withIntermediateDirectories: true)
+        for leading in [first, plain] {
+            let store = WorkspaceFileContextStore()
+            let paths = [leading.path, second.path]
+            for path in paths {
+                _ = try await store.loadRoot(path: path)
+            }
+            let tabID = UUID(), workspaceID = UUID()
+            let git = await FrozenPromptGitReviewContext.make(
+                workspaceID: workspaceID, workspaceDirectoryPath: repositories.sandbox.path,
+                workspaceRootPaths: paths, tabID: tabID, sessionID: nil, bindings: [], base: "HEAD",
+                selectedRootPath: second.path, store: store
+            )
+            let source = OracleSendPackagingContext(sourceTabID: tabID, sourceWorkspaceID: workspaceID, sourceSelectionRevision: 0, sourceAgentSessionID: nil, sourceAgentRunID: nil, promptText: "", selection: StoredSelection(), lookupContext: .visibleWorkspace, reviewGitContext: git, provenance: .direct)
+            let preset = ChatPreset(name: "Complete", mode: .chat, gitInclusion: .complete)
+            let configuration = try OraclePromptPackaging.configuration(preset: preset, mode: .chat, workspace: WorkspaceModel(id: workspaceID, name: "Diff", repoPaths: paths), chatSelection: [])
+            let payload = try await OraclePromptPackaging.package(configuration, source: source, store: store, conversation: [.init(role: .user, content: "review")])
+            let diff = try XCTUnwrap(payload.gitDiff)
+            XCTAssertTrue(diff.contains("only-change-in-B"), diff)
+            XCTAssertFalse(diff.contains("only-change-in-A"), diff)
+        }
+    }
+
+    func testCompleteDiffReflectsAnEditWithTheSameStatusFingerprint() async throws {
+        let repositories = try ReviewGitRepositoryFixture()
+        defer { repositories.cleanup() }
+        let repo = try repositories.makeRepository(named: "repo", files: ["Feature.swift": "let value = 1\n"])
+        let file = repo.appendingPathComponent("Feature.swift")
+        let stamp = Date(timeIntervalSince1970: 1_700_000_000)
+        func edit(_ value: Int) throws {
+            try repositories.write("let value = \(value)\n", to: "Feature.swift", at: repo)
+            try FileManager.default.setAttributes([.modificationDate: stamp], ofItemAtPath: file.path)
+        }
+
+        let store = WorkspaceFileContextStore()
+        _ = try await store.loadRoot(path: repo.path)
+        let tabID = UUID()
+        let workspace = WorkspaceModel(name: "Complete Git diff", repoPaths: [repo.path])
+        let git = await FrozenPromptGitReviewContext.make(
+            workspaceID: workspace.id, workspaceDirectoryPath: repositories.sandbox.path,
+            workspaceRootPaths: workspace.repoPaths, tabID: tabID, sessionID: nil, bindings: [], base: "HEAD",
+            selectedRootPath: repo.path, store: store
+        )
+        let source = OracleSendPackagingContext(sourceTabID: tabID, sourceWorkspaceID: workspace.id, sourceSelectionRevision: 0, sourceAgentSessionID: nil, sourceAgentRunID: nil, promptText: "", selection: StoredSelection(), lookupContext: .visibleWorkspace, reviewGitContext: git, provenance: .direct)
+        let preset = ChatPreset(name: "Complete", mode: .chat, gitInclusion: .complete)
+        let configuration = try OraclePromptPackaging.configuration(preset: preset, mode: .chat, workspace: workspace, chatSelection: [])
+        func completeDiff() async throws -> String {
+            let payload = try await OraclePromptPackaging.package(configuration, source: source, store: store, conversation: [.init(role: .user, content: "review")])
+            return try XCTUnwrap(payload.gitDiff)
+        }
+
+        try edit(2)
+        let firstDiff = try await completeDiff()
+        XCTAssertTrue(firstDiff.contains("+let value = 2"), firstDiff)
+        try edit(3)
+        let resolved = await VCSService.shared.resolveRepo(from: repo)
+        let gitRoot = try XCTUnwrap(resolved?.rootURL)
+        let cached = try await GitDiffEngine.shared.diffText(target: .uncommitted(base: "HEAD"), scope: .all, selectedAbsolutePaths: [], repoURL: gitRoot)
+        XCTAssertEqual(cached.text, firstDiff, "The write must leave the ordinary cache's fingerprint unchanged")
+        let secondDiff = try await completeDiff()
+        XCTAssertTrue(secondDiff.contains("+let value = 3"), secondDiff)
+        XCTAssertFalse(secondDiff.contains("+let value = 2"), secondDiff)
+    }
+
+    func testIndependentProviderPayloadUsesChatSelectionAndExplicitPresetPrecedence() async throws {
+        let copy = PromptViewModel.defaultEngineerPrompt
+        let chat = PromptViewModel.defaultArchitectPrompt
+        let explicit = PromptViewModel.defaultReviewPrompt
+        let tab = ComposeTabState(selectedMetaPromptIDs: [copy.id])
+        var workspace = WorkspaceModel(name: "Chat instructions", repoPaths: [])
+        workspace.composeTabs = [tab]
+        workspace.chatPresetId = ChatPreset.BuiltIn.manual.id
+        let preferences = GlobalSettingsStore.shared
+        let previous = preferences.chatSettings(for: workspace.id)
+        var settings = previous
+        settings.manualSelectedPromptIDs = [chat.id]
+        preferences.updateChatSettings(settings, commit: false)
+        defer { preferences.updateChatSettings(previous, commit: false) }
+        let store = WorkspaceFileContextStore()
+        let source = OracleSendPackagingContext(sourceTabID: tab.id, sourceWorkspaceID: workspace.id, sourceSelectionRevision: 0, sourceAgentSessionID: nil, sourceAgentRunID: nil, promptText: "", selection: StoredSelection(), lookupContext: .visibleWorkspace, reviewGitContext: .automaticOnly(), provenance: .direct)
+        var preset = ChatPreset(name: "Fallback", mode: .chat)
+        func payload(_ ids: [UUID]?) async throws -> AIMessage {
+            let config = try OraclePromptPackaging.configuration(preset: preset, mode: .chat, workspace: workspace, chatSelection: ids)
+            return try await OraclePromptPackaging.package(config, source: source, store: store, conversation: [.init(role: .user, content: "hello")])
+        }
+        for selection in [nil, [chat.id]] as [[UUID]?] {
+            let message = try await payload(selection)
+            XCTAssertTrue(message.metaPromptsXML.contains(chat.content))
+            XCTAssertFalse(message.metaPromptsXML.contains(copy.content))
+        }
+        preset.storedPromptIds = [explicit.id]
+        let mapped = try await payload([chat.id])
+        XCTAssertTrue(mapped.metaPromptsXML.contains(explicit.content))
+        XCTAssertFalse(mapped.metaPromptsXML.contains(chat.content))
+        preset.useStoredPromptsAsSystem = true
+        let system = try await payload([chat.id])
+        XCTAssertTrue(system.systemPrompt.contains(explicit.content))
+        XCTAssertTrue(system.metaPrompts.isEmpty)
+    }
+
+    func testBuiltInChatPlanReviewShareModeInvariantSystemPromptForKVCaching() {
+        let defaults = [PromptViewModel.defaultArchitectPrompt, PromptViewModel.defaultReviewPrompt]
+        let sharedChatPrompt = PromptViewModel.chatPrompt(hasRoots: true)
+        let activeConfig = PromptContextResolved(
+            includeFiles: true,
+            includeUserPrompt: true,
+            includeMetaPrompts: true,
+            includeFileTree: true,
+            fileTreeMode: .auto,
+            codeMapUsage: .auto,
+            gitInclusion: .none,
+            storedPromptIds: nil
+        )
+        let chatConfig = OraclePromptConfiguration.capture(
+            chatPreset: ChatPreset.BuiltIn.chat,
+            mode: .chat,
+            activeConfig: activeConfig,
+            storedPrompts: defaults,
+            planningPrompt: PromptViewModel.defaultArchitectPrompt.content,
+            chatPrompt: sharedChatPrompt,
+            metaInstructionsForChat: []
+        )
+        let planConfig = OraclePromptConfiguration.capture(
+            chatPreset: ChatPreset.BuiltIn.plan,
+            mode: .plan,
+            activeConfig: activeConfig,
+            storedPrompts: defaults,
+            planningPrompt: PromptViewModel.defaultArchitectPrompt.content,
+            chatPrompt: sharedChatPrompt,
+            metaInstructionsForChat: []
+        )
+        let reviewConfig = OraclePromptConfiguration.capture(
+            chatPreset: ChatPreset.BuiltIn.review,
+            mode: .review,
+            activeConfig: activeConfig,
+            storedPrompts: defaults,
+            planningPrompt: PromptViewModel.defaultArchitectPrompt.content,
+            chatPrompt: sharedChatPrompt,
+            metaInstructionsForChat: []
+        )
+
+        XCTAssertEqual(chatConfig.systemPrompt, sharedChatPrompt)
+        XCTAssertEqual(planConfig.systemPrompt, sharedChatPrompt)
+        XCTAssertEqual(reviewConfig.systemPrompt, sharedChatPrompt)
+        XCTAssertTrue(planConfig.metaInstructions.contains { $0.content.contains(PromptViewModel.defaultArchitectPrompt.content) })
+        XCTAssertTrue(reviewConfig.metaInstructions.contains { $0.content.contains(PromptViewModel.defaultReviewPrompt.content) })
+    }
+
+    func testBuiltInOverridesPreserveSystemRoleAndRequiredModes() {
+        var saved = PromptViewModel.defaultReviewPrompt
+        saved.content = "private-review-criteria"
+        saved.isUserEdited = true
+        let config = PromptContextResolved(
+            includeFiles: true, includeUserPrompt: true, includeMetaPrompts: true,
+            includeFileTree: true, fileTreeMode: .auto, codeMapUsage: .auto,
+            gitInclusion: .none, storedPromptIds: nil
+        )
+        func capture(_ preset: ChatPreset, _ mode: OracleMode, plan: String = "private-plan") -> OraclePromptConfiguration {
+            OraclePromptConfiguration.capture(
+                chatPreset: preset, mode: mode, activeConfig: config, storedPrompts: [saved],
+                planningPrompt: plan, chatPrompt: "chat", metaInstructionsForChat: []
+            )
+        }
+        var chat = ChatPreset.BuiltIn.chat
+        chat.useStoredPromptsAsSystem = true
+        chat.storedPromptIds = [saved.id]
+        for override in [capture(chat, .chat), capture(ChatPreset.BuiltIn.review, .review)] {
+            XCTAssertTrue(override.systemPrompt.hasPrefix(saved.content))
+            XCTAssertTrue(override.metaInstructions.isEmpty)
+        }
+        let custom = capture(ChatPreset.BuiltIn.plan, .plan)
+        XCTAssertTrue(custom.systemPrompt.hasPrefix("private-plan"))
+        XCTAssertTrue(custom.metaInstructions.isEmpty)
+
+        let stock = capture(ChatPreset.BuiltIn.plan, .plan, plan: PromptViewModel.defaultArchitectPrompt.content)
+        let fallback = stock.systemPromptForSections(order: PromptAssemblyBuilder.defaultSectionOrder, disabled: [.metaPrompts])
+        XCTAssertTrue(fallback.hasPrefix(PromptViewModel.defaultArchitectPrompt.content))
+    }
+
+    func testOracleTurnPackagingOnlyStabilizesTheWorkspacePrefix() throws {
+        let history: [ConversationEntry] = [
+            .init(role: .user, content: "first"), .init(role: .assistant, content: "answer"),
+            .init(role: .user, content: "second")
+        ]
+        func package(_ messages: [ConversationEntry], directive: String) -> AIMessage {
+            PromptPackagingService.buildAIMessage(
+                systemPrompt: "shared", metaInstructions: [.init(title: "Mode", content: directive)],
+                fileTree: "Sources", fileContents: ["swift"], conversation: messages, temperature: nil,
+                promptSectionsOrder: PromptAssemblyBuilder.defaultSectionOrder, disabledPromptSections: []
+            )
+        }
+        let first = package([history[0]], directive: "plan")
+        let next = package(history, directive: "review")
+        let prefix = first.conversationTail().prefix
+        XCTAssertTrue(try XCTUnwrap(prefix.first).text.contains("Sources"))
+        XCTAssertEqual(prefix, next.conversationTail().prefix)
+        XCTAssertTrue(try XCTUnwrap(next.conversationTail().turn.first).text.contains("review"))
+        XCTAssertTrue(try XCTUnwrap(first.conversationMessages.first).content.contains("<user_instructions>"))
+        XCTAssertEqual(next.conversationMessages.first?.content, "first")
+        XCTAssertTrue(try XCTUnwrap(next.conversationMessages.last).content.contains("<user_instructions>"))
+    }
+
     func testBackgroundFlatSchemaSurvivesCanonicalCallerProjection() async throws {
         let canonical = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: MCPWindowToolName.askOracle))
         var schema = try XCTUnwrap(canonical.inputSchema.objectValue)
@@ -115,6 +328,58 @@ final class OraclePresetExecutionTests: XCTestCase {
         XCTAssertEqual(MCPDomainCanonicalToolDefinitions.definition(named: MCPWindowToolName.askOracle)?.inputSchema, canonical.inputSchema)
     }
 
+    #if DEBUG
+        private enum SchemaCatalogError: Error {
+            case routeChanged
+        }
+
+        func testSchemaCatalogRelistsOnceAndSurfacesASecondRefusal() async throws {
+            let first = Self.catalogRefusal(id: 17)
+            let ready = PersistentMCPTestRPCResponse(id: 18, rawJSON: #"{"jsonrpc":"2.0","id":18,"result":{"tools":[]}}"#)
+            for second in [ready, Self.catalogRefusal(id: 18)] {
+                var events: [String] = []
+                let response = try await first.relistingCatalogIfRequested(
+                    requireCurrentRoute: { events.append("check") },
+                    relist: {
+                        events.append("list")
+                        return second
+                    }
+                )
+                XCTAssertEqual(events, ["check", "list", "check"])
+                XCTAssertEqual(response.id, second.id)
+                XCTAssertEqual(response.rawJSON, second.rawJSON)
+            }
+        }
+
+        func testSchemaCatalogRejectsRouteChangesBeforeAndDuringRelist() async throws {
+            for changedAt in [1, 2] {
+                var checks = 0
+                var requests = 0
+                do {
+                    _ = try await Self.catalogRefusal(id: 17).relistingCatalogIfRequested(
+                        requireCurrentRoute: {
+                            checks += 1
+                            if checks == changedAt { throw SchemaCatalogError.routeChanged }
+                        },
+                        relist: {
+                            requests += 1
+                            return .init(id: 18, rawJSON: #"{"jsonrpc":"2.0","id":18,"result":{"tools":[]}}"#)
+                        }
+                    )
+                    XCTFail("Accepted a catalog after its route changed")
+                } catch SchemaCatalogError.routeChanged {
+                    XCTAssertEqual(checks, changedAt)
+                    XCTAssertEqual(requests, changedAt - 1)
+                }
+            }
+        }
+
+        private static func catalogRefusal(id: Int) -> PersistentMCPTestRPCResponse {
+            let detail = "Tool catalog not ready. Please retry."
+            return .init(id: id, rawJSON: #"{"jsonrpc":"2.0","id":\#(id),"error":{"code":-32603,"message":"Internal error: \#(detail)","data":{"detail":"\#(detail)"}}}"#)
+        }
+    #endif
+
     func testPublishedAppToolSchemasHaveNoRootCombinators() async throws {
         func assertFlatRoot(_ input: Value, name: String) throws {
             let schema = try XCTUnwrap(input.objectValue, name)
@@ -187,7 +452,17 @@ final class OraclePresetExecutionTests: XCTestCase {
                         for definition in catalog.definitions {
                             try assertFlatRoot(definition.inputSchema, name: "app catalog/\(definition.name)")
                         }
-                        let response = try await endpoint.client.request(method: "tools/list", params: [:])
+                        let route = await fixture.networkManager.authoritativeRunCatalogRouteToken(for: runID)
+                        let first = try await endpoint.client.request(method: "tools/list", params: [:])
+                        let response = try await first.relistingCatalogIfRequested(
+                            requireCurrentRoute: {
+                                guard let route, route.connectionID == endpoint.connectionID,
+                                      route.observerEndpoint.sessionID == sessionID,
+                                      await fixture.networkManager.authoritativeRunCatalogRouteToken(for: runID) == route
+                                else { throw SchemaCatalogError.routeChanged }
+                            },
+                            relist: { try await endpoint.client.request(method: "tools/list", params: [:]) }
+                        )
                         let object = try MCPExportWatchdogIntegrationTests.responseObject(from: response)
                         let result = try JSONDecoder().decode(ListTools.Result.self, from: JSONSerialization.data(withJSONObject: XCTUnwrap(object["result"])))
                         XCTAssertFalse(result.tools.isEmpty)
@@ -213,8 +488,9 @@ final class OraclePresetExecutionTests: XCTestCase {
     func testSchema1ReviewPresetOverridesConflictingAgentRosterAndUsesMappedPrompt() async throws {
         let composition = WindowStateCompositionFactory.make(
             windowID: -9321,
-            deferredInitialAgentSystemWorkspaceRefresh: true,
-            sharedMCPService: MCPService()
+            sharedMCPService: MCPService(),
+            loadStoredAPISettingsDataOnInit: false,
+            automaticProviderModelDiscoveryEnabled: false
         )
         await composition.workspaceManager.awaitInitialized()
         let root = FileManager.default.temporaryDirectory
@@ -227,16 +503,16 @@ final class OraclePresetExecutionTests: XCTestCase {
             try? FileManager.default.removeItem(at: root)
         }
 
-        var workspace = try XCTUnwrap(composition.workspaceManager.activeWorkspace)
+        var workspace = WorkspaceModel(name: "Oracle Preset Test", repoPaths: [], customStoragePath: root)
         let tab = ComposeTabState(id: UUID())
-        workspace.customStoragePath = root
         workspace.composeTabs = [tab]
         workspace.activeComposeTabID = tab.id
-        if let index = composition.workspaceManager.workspaces.firstIndex(where: { $0.id == workspace.id }) {
-            composition.workspaceManager.workspaces[index] = workspace
-        }
+        composition.workspaceManager.workspaces.append(workspace)
         composition.workspaceManager.activeWorkspace = workspace
         composition.promptManager.loadComposeTabsFromWorkspace(workspace)
+        await composition.oracleViewModel.loadSessionsFromWorkspace()
+        composition.oracleViewModel.sessions = []
+        composition.oracleViewModel.currentSessionID = nil
         composition.apiSettingsViewModel.openAIApiKey = "test-key"
         composition.apiSettingsViewModel.isOpenAIKeyValid = true
         composition.promptManager.preferredModel = AIModel.gpt54.rawValue
@@ -420,8 +696,9 @@ final class OraclePresetExecutionTests: XCTestCase {
     func testUnmarkedLegacySingleSessionUpgradesAndFreezesResolvedExecutionAuthority() async throws {
         let composition = WindowStateCompositionFactory.make(
             windowID: -9324,
-            deferredInitialAgentSystemWorkspaceRefresh: true,
-            sharedMCPService: MCPService()
+            sharedMCPService: MCPService(),
+            loadStoredAPISettingsDataOnInit: false,
+            automaticProviderModelDiscoveryEnabled: false
         )
         await composition.workspaceManager.awaitInitialized()
         let root = FileManager.default.temporaryDirectory
@@ -434,14 +711,11 @@ final class OraclePresetExecutionTests: XCTestCase {
             try? FileManager.default.removeItem(at: root)
         }
 
-        var workspace = try XCTUnwrap(composition.workspaceManager.activeWorkspace)
+        var workspace = WorkspaceModel(name: "Oracle Legacy Preset Test", repoPaths: [], customStoragePath: root)
         let tab = ComposeTabState(id: UUID())
-        workspace.customStoragePath = root
         workspace.composeTabs = [tab]
         workspace.activeComposeTabID = tab.id
-        if let index = composition.workspaceManager.workspaces.firstIndex(where: { $0.id == workspace.id }) {
-            composition.workspaceManager.workspaces[index] = workspace
-        }
+        composition.workspaceManager.workspaces.append(workspace)
         composition.workspaceManager.activeWorkspace = workspace
         composition.promptManager.loadComposeTabsFromWorkspace(workspace)
         composition.apiSettingsViewModel.openAIApiKey = "test-key"
@@ -570,8 +844,9 @@ final class OraclePresetExecutionTests: XCTestCase {
     func testTwoLanePresetPreservesRosterPromptAndContinuationAuthority() async throws {
         let composition = WindowStateCompositionFactory.make(
             windowID: -9322,
-            deferredInitialAgentSystemWorkspaceRefresh: true,
-            sharedMCPService: MCPService()
+            sharedMCPService: MCPService(),
+            loadStoredAPISettingsDataOnInit: false,
+            automaticProviderModelDiscoveryEnabled: false
         )
         await composition.workspaceManager.awaitInitialized()
         let root = FileManager.default.temporaryDirectory
@@ -584,14 +859,11 @@ final class OraclePresetExecutionTests: XCTestCase {
             try? FileManager.default.removeItem(at: root)
         }
 
-        var workspace = try XCTUnwrap(composition.workspaceManager.activeWorkspace)
+        var workspace = WorkspaceModel(name: "Oracle Two Lane Test", repoPaths: [], customStoragePath: root)
         let tab = ComposeTabState(id: UUID())
-        workspace.customStoragePath = root
         workspace.composeTabs = [tab]
         workspace.activeComposeTabID = tab.id
-        if let index = composition.workspaceManager.workspaces.firstIndex(where: { $0.id == workspace.id }) {
-            composition.workspaceManager.workspaces[index] = workspace
-        }
+        composition.workspaceManager.workspaces.append(workspace)
         composition.workspaceManager.activeWorkspace = workspace
         composition.promptManager.loadComposeTabsFromWorkspace(workspace)
         composition.apiSettingsViewModel.openAIApiKey = "test-key"
@@ -824,8 +1096,9 @@ final class OraclePresetExecutionTests: XCTestCase {
     func testFiveLanePresetExecutesMaximumOrderedRosterWithMappedPrompt() async throws {
         let composition = WindowStateCompositionFactory.make(
             windowID: -9323,
-            deferredInitialAgentSystemWorkspaceRefresh: true,
-            sharedMCPService: MCPService()
+            sharedMCPService: MCPService(),
+            loadStoredAPISettingsDataOnInit: false,
+            automaticProviderModelDiscoveryEnabled: false
         )
         await composition.workspaceManager.awaitInitialized()
         let root = FileManager.default.temporaryDirectory
@@ -838,14 +1111,11 @@ final class OraclePresetExecutionTests: XCTestCase {
             try? FileManager.default.removeItem(at: root)
         }
 
-        var workspace = try XCTUnwrap(composition.workspaceManager.activeWorkspace)
+        var workspace = WorkspaceModel(name: "Oracle Five Lane Test", repoPaths: [], customStoragePath: root)
         let tab = ComposeTabState(id: UUID())
-        workspace.customStoragePath = root
         workspace.composeTabs = [tab]
         workspace.activeComposeTabID = tab.id
-        if let index = composition.workspaceManager.workspaces.firstIndex(where: { $0.id == workspace.id }) {
-            composition.workspaceManager.workspaces[index] = workspace
-        }
+        composition.workspaceManager.workspaces.append(workspace)
         composition.workspaceManager.activeWorkspace = workspace
         composition.promptManager.loadComposeTabsFromWorkspace(workspace)
         composition.apiSettingsViewModel.openAIApiKey = "test-key"
@@ -945,8 +1215,9 @@ final class OraclePresetExecutionTests: XCTestCase {
     func testTerminalOnlyUsageSurvivesPreviouslySavedLiveProjection() async throws {
         let composition = WindowStateCompositionFactory.make(
             windowID: -9324,
-            deferredInitialAgentSystemWorkspaceRefresh: true,
-            sharedMCPService: MCPService()
+            sharedMCPService: MCPService(),
+            loadStoredAPISettingsDataOnInit: false,
+            automaticProviderModelDiscoveryEnabled: false
         )
         await composition.workspaceManager.awaitInitialized()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -957,16 +1228,17 @@ final class OraclePresetExecutionTests: XCTestCase {
             composition.oracleViewModel.sessions = []
             try? FileManager.default.removeItem(at: root)
         }
-        var workspace = try XCTUnwrap(composition.workspaceManager.activeWorkspace)
+        var workspace = WorkspaceModel(name: "Oracle Terminal Usage Test", repoPaths: [], customStoragePath: root)
         let tab = ComposeTabState(id: UUID())
-        workspace.customStoragePath = root
         workspace.composeTabs = [tab]
         workspace.activeComposeTabID = tab.id
-        if let index = composition.workspaceManager.workspaces.firstIndex(where: { $0.id == workspace.id }) {
-            composition.workspaceManager.workspaces[index] = workspace
-        }
+        composition.workspaceManager.workspaces.append(workspace)
         composition.workspaceManager.activeWorkspace = workspace
         composition.promptManager.loadComposeTabsFromWorkspace(workspace)
+        await composition.oracleViewModel.loadSessionsFromWorkspace()
+        composition.oracleViewModel.sessions = []
+        composition.oracleViewModel.currentSessionID = nil
+        composition.workspaceManager.setActiveChatSessionID(nil, forTabID: tab.id)
         composition.apiSettingsViewModel.openAIApiKey = "test-key"
         composition.apiSettingsViewModel.isOpenAIKeyValid = true
         composition.promptManager.preferredModel = AIModel.gpt54Mini.rawValue
@@ -980,7 +1252,7 @@ final class OraclePresetExecutionTests: XCTestCase {
             try await composition.oracleViewModel.tool_chatSendWithConfiguredRoster(
                 args: ["message": .string("usage"), "new_chat": .bool(true)],
                 promptVM: composition.promptManager,
-                tabContext: makeTabContext(workspaceID: workspace.id, tabID: tab.id),
+                tabContext: makeTabContext(workspaceID: workspace.id, tabID: tab.id, activationPolicy: .foregroundWhenActive),
                 capturedProfile: AgentModelsSettingsProfile(planningModelRaw: AIModel.gpt54Mini.rawValue)
             )
         }
@@ -1046,12 +1318,16 @@ final class OraclePresetExecutionTests: XCTestCase {
         return try XCTUnwrap(store.loadModelPresets().modelPresets.first)
     }
 
-    private func makeTabContext(workspaceID: UUID, tabID: UUID) -> OracleViewModel.OracleSendTabContext {
-        OracleViewModel.OracleSendTabContext(
+    private func makeTabContext(
+        workspaceID: UUID,
+        tabID: UUID,
+        activationPolicy: OracleSendActivationPolicy = .background
+    ) -> OracleSendTabContext {
+        OracleSendTabContext(
             tabID: tabID,
             workspaceID: workspaceID,
-            activationPolicy: .background,
-            packaging: OracleViewModel.OracleSendPackagingContext(
+            activationPolicy: activationPolicy,
+            packaging: OracleSendPackagingContext(
                 sourceTabID: tabID,
                 sourceWorkspaceID: workspaceID,
                 sourceSelectionRevision: 0,
@@ -1195,8 +1471,9 @@ final class OracleSelectedFileContentRequirementTests: XCTestCase {
     private func makeFixture(windowID: Int) async throws -> Fixture {
         let composition = WindowStateCompositionFactory.make(
             windowID: windowID,
-            deferredInitialAgentSystemWorkspaceRefresh: true,
-            sharedMCPService: MCPService()
+            sharedMCPService: MCPService(),
+            loadStoredAPISettingsDataOnInit: false,
+            automaticProviderModelDiscoveryEnabled: false
         )
         await composition.workspaceManager.awaitInitialized()
         let baseURL = FileManager.default.temporaryDirectory
@@ -1207,16 +1484,17 @@ final class OracleSelectedFileContentRequirementTests: XCTestCase {
         try FileManager.default.createDirectory(at: repoURL, withIntermediateDirectories: true)
         try Data("PRESENT_MARKER".utf8).write(to: repoURL.appendingPathComponent("present.md"))
 
-        var workspace = try XCTUnwrap(composition.workspaceManager.activeWorkspace)
+        var workspace = WorkspaceModel(name: "Selected File Content Test", repoPaths: [repoURL.path], customStoragePath: storageURL)
         let tab = ComposeTabState(id: UUID())
-        workspace.customStoragePath = storageURL
         workspace.composeTabs = [tab]
         workspace.activeComposeTabID = tab.id
-        if let index = composition.workspaceManager.workspaces.firstIndex(where: { $0.id == workspace.id }) {
-            composition.workspaceManager.workspaces[index] = workspace
-        }
+        composition.workspaceManager.workspaces.append(workspace)
         composition.workspaceManager.activeWorkspace = workspace
         composition.promptManager.loadComposeTabsFromWorkspace(workspace)
+        await composition.oracleViewModel.loadSessionsFromWorkspace()
+        composition.oracleViewModel.sessions = []
+        composition.oracleViewModel.currentSessionID = nil
+        composition.workspaceManager.setActiveChatSessionID(nil, forTabID: tab.id)
         composition.apiSettingsViewModel.openAIApiKey = "test-key"
         composition.apiSettingsViewModel.isOpenAIKeyValid = true
         composition.promptManager.preferredModel = AIModel.gpt54.rawValue
@@ -1280,11 +1558,11 @@ final class OracleSelectedFileContentRequirementTests: XCTestCase {
                 .review: ChatPreset.BuiltIn.review
             ]
         )
-        let tabContext = OracleViewModel.OracleSendTabContext(
+        let tabContext = OracleSendTabContext(
             tabID: fixture.tabID,
             workspaceID: fixture.workspaceID,
             activationPolicy: .background,
-            packaging: OracleViewModel.OracleSendPackagingContext(
+            packaging: OracleSendPackagingContext(
                 sourceTabID: fixture.tabID,
                 sourceWorkspaceID: fixture.workspaceID,
                 sourceSelectionRevision: 0,

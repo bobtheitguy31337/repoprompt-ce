@@ -1,5 +1,6 @@
 // ResizableTextField.swift
 import AppKit
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptWorkspaceContext
 import SwiftUI
@@ -85,6 +86,10 @@ final class AttachmentAwareTextView: NSTextView {
     var commandReturnHandler: (() -> Bool)?
     /// Which key press triggers `commandReturnHandler`; `nil` keeps the fixed Command-Return.
     var commandReturnMatcher: ((NSEvent) -> Bool)?
+    var queueReturnHandler: (() -> Bool)?
+    /// Which key press triggers `queueReturnHandler`.
+    var queueReturnMatcher: ((NSEvent) -> Bool)?
+    var hasActiveOverlayProvider: (() -> Bool)?
     var readOnlyReturnHandler: (() -> Void)?
     var beginUserEditingHandler: (() -> Void)?
     private(set) var currentKeyDownEvent: NSEvent?
@@ -99,6 +104,15 @@ final class AttachmentAwareTextView: NSTextView {
         super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
     }
 
+    private var consumedQueueReturnShortcutOnInitialKeyDown = false
+
+    override func keyUp(with event: NSEvent) {
+        if isQueueReturnTrigger(event) {
+            consumedQueueReturnShortcutOnInitialKeyDown = false
+        }
+        super.keyUp(with: event)
+    }
+
     override func keyDown(with event: NSEvent) {
         let previousEvent = currentKeyDownEvent
         currentKeyDownEvent = event
@@ -108,13 +122,32 @@ final class AttachmentAwareTextView: NSTextView {
         if commandReturnMatcher != nil, isEditable, !hasMarkedText(), let commandReturnHandler,
            isCommandReturnTrigger(event), event.isARepeat || commandReturnHandler()
         {
+            consumedQueueReturnShortcutOnInitialKeyDown = false
             return
+        }
+        let hasActiveOverlay = hasActiveOverlayProvider?() == true
+        if !hasActiveOverlay, isEditable, !hasMarkedText(), let queueReturnHandler,
+           isQueueReturnTrigger(event)
+        {
+            if event.isARepeat {
+                if consumedQueueReturnShortcutOnInitialKeyDown { return }
+            } else {
+                let consumed = queueReturnHandler()
+                consumedQueueReturnShortcutOnInitialKeyDown = consumed
+                if consumed { return }
+            }
+        } else if !event.isARepeat {
+            consumedQueueReturnShortcutOnInitialKeyDown = false
         }
         super.keyDown(with: event)
     }
 
     func isCommandReturnTrigger(_ event: NSEvent) -> Bool {
         commandReturnMatcher?(event) ?? Self.isCommandReturn(event)
+    }
+
+    func isQueueReturnTrigger(_ event: NSEvent) -> Bool {
+        queueReturnMatcher?(event) ?? false
     }
 
     /// Non-editable NSTextView does not reliably forward insertion commands to its delegate.
@@ -137,7 +170,22 @@ final class AttachmentAwareTextView: NSTextView {
         if isCommandReturnTrigger(event), window?.firstResponder === self, isEditable, !hasMarkedText(),
            let commandReturnHandler
         {
-            if event.isARepeat || commandReturnHandler() { return true }
+            if event.isARepeat || commandReturnHandler() {
+                consumedQueueReturnShortcutOnInitialKeyDown = false
+                return true
+            }
+        }
+        let hasActiveOverlay = hasActiveOverlayProvider?() == true
+        if !hasActiveOverlay, isQueueReturnTrigger(event), window?.firstResponder === self, isEditable, !hasMarkedText(),
+           let queueReturnHandler
+        {
+            if event.isARepeat {
+                if consumedQueueReturnShortcutOnInitialKeyDown { return true }
+            } else {
+                let consumed = queueReturnHandler()
+                consumedQueueReturnShortcutOnInitialKeyDown = consumed
+                if consumed { return true }
+            }
         }
         return super.performKeyEquivalent(with: event)
     }
@@ -241,6 +289,7 @@ struct ResizableTextFieldFeatures {
     var fileTagLookupContextIdentity: AnyHashable?
     var fileTagLookupContextProvider: (() async -> WorkspaceLookupContext)?
     var fileTagPickerConfiguration: FileMentionPickerConfiguration = .compact
+    var modelTagCandidatesProvider: (() -> [AgentModelTagCandidate])?
     var onFileTagCommitted: ((MentionSuggestion) -> Void)?
     var enableSlashSkillOverlay: Bool = false
     var slashSkillSuggestionsProvider: ((String) async -> [MentionSuggestion])?
@@ -254,6 +303,7 @@ struct ResizableTextFieldFeatures {
         fileTagLookupContextIdentity: AnyHashable? = nil,
         fileTagLookupContextProvider: (() async -> WorkspaceLookupContext)? = nil,
         fileMentionPickerConfiguration: FileMentionPickerConfiguration = .compact,
+        modelTagCandidatesProvider: (() -> [AgentModelTagCandidate])? = nil,
         onFileTagCommitted: ((MentionSuggestion) -> Void)?,
         slashSkillSuggestionsProvider: ((String) async -> [MentionSuggestion])?
     ) -> ResizableTextFieldFeatures {
@@ -265,6 +315,7 @@ struct ResizableTextFieldFeatures {
             fileTagLookupContextIdentity: fileTagLookupContextIdentity,
             fileTagLookupContextProvider: fileTagLookupContextProvider,
             fileTagPickerConfiguration: fileMentionPickerConfiguration,
+            modelTagCandidatesProvider: modelTagCandidatesProvider,
             onFileTagCommitted: onFileTagCommitted,
             enableSlashSkillOverlay: true,
             slashSkillSuggestionsProvider: slashSkillSuggestionsProvider
@@ -365,6 +416,8 @@ struct ResizableTextField: View {
     var onCommandReturn: (() -> Bool)?
     /// Optional configurable trigger for `onCommandReturn`; `nil` keeps Command-Return.
     var commandReturnMatcher: ((NSEvent) -> Bool)?
+    var onQueueReturn: (() -> Bool)?
+    var queueReturnMatcher: ((NSEvent) -> Bool)?
     var onReadOnlyReturn: (() -> Void)?
     /// Explicit, scoped handoff after a transient composer interaction finishes.
     var focusRestoreRequest: UUID?
@@ -414,10 +467,7 @@ struct ResizableTextField: View {
         presetIndex(forVisibleLineFragmentCount: lineFragmentCount, preset: .normal)
     }
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     @FocusState private var isFocused: Bool
     @State private var currentHeightPresetIndex: Int = 0
@@ -439,6 +489,8 @@ struct ResizableTextField: View {
             onEscape: onEscape,
             onCommandReturn: onCommandReturn,
             commandReturnMatcher: commandReturnMatcher,
+            onQueueReturn: onQueueReturn,
+            queueReturnMatcher: queueReturnMatcher,
             onReadOnlyReturn: onReadOnlyReturn,
             focusRestoreRequest: focusRestoreRequest,
             focusActivationRequest: focusActivationRequest,
@@ -489,6 +541,8 @@ struct CustomTextField: NSViewRepresentable {
     var onCommandReturn: (() -> Bool)?
     /// Optional configurable trigger for `onCommandReturn`; `nil` keeps Command-Return.
     var commandReturnMatcher: ((NSEvent) -> Bool)?
+    var onQueueReturn: (() -> Bool)?
+    var queueReturnMatcher: ((NSEvent) -> Bool)?
     var onReadOnlyReturn: (() -> Void)?
     /// Explicit, scoped handoff after a transient composer interaction finishes.
     var focusRestoreRequest: UUID?
@@ -501,10 +555,7 @@ struct CustomTextField: NSViewRepresentable {
     /// Callback for height changes
     var onHeightChange: (CGFloat) -> Void = { _ in }
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     static func shouldApplyTextSynchronization(
         isFirstResponder: Bool,
@@ -569,6 +620,11 @@ struct CustomTextField: NSViewRepresentable {
         }
         textView.commandReturnHandler = isReadOnly ? nil : onCommandReturn
         textView.commandReturnMatcher = commandReturnMatcher
+        textView.queueReturnHandler = isReadOnly ? nil : onQueueReturn
+        textView.queueReturnMatcher = queueReturnMatcher
+        textView.hasActiveOverlayProvider = { [weak coordinator = context.coordinator] in
+            coordinator?.hasActiveOverlay ?? false
+        }
         textView.readOnlyReturnHandler = onReadOnlyReturn
         textView.attachmentPasteHandler = isReadOnly ? nil : onAttachmentPaste
         textView.attachmentDropHandler = isReadOnly ? nil : onAttachmentDrop
@@ -582,7 +638,8 @@ struct CustomTextField: NSViewRepresentable {
             selectionCoordinator: features.fileTagSelectionCoordinator,
             lookupContextIdentity: features.fileTagLookupContextIdentity,
             lookupContextProvider: features.fileTagLookupContextProvider,
-            configuration: features.fileTagPickerConfiguration
+            configuration: features.fileTagPickerConfiguration,
+            modelCandidatesProvider: features.modelTagCandidatesProvider
         )
         context.coordinator.configureSlashSkillSupport(
             textView: textView,
@@ -613,6 +670,11 @@ struct CustomTextField: NSViewRepresentable {
         context.coordinator.beginExternalEditIfNeeded()
         textView.commandReturnHandler = isReadOnly ? nil : onCommandReturn
         textView.commandReturnMatcher = commandReturnMatcher
+        textView.queueReturnHandler = isReadOnly ? nil : onQueueReturn
+        textView.queueReturnMatcher = queueReturnMatcher
+        textView.hasActiveOverlayProvider = { [weak coordinator = context.coordinator] in
+            coordinator?.hasActiveOverlay ?? false
+        }
         textView.readOnlyReturnHandler = onReadOnlyReturn
         textView.attachmentPasteHandler = isReadOnly ? nil : onAttachmentPaste
         textView.attachmentDropHandler = isReadOnly ? nil : onAttachmentDrop
@@ -632,7 +694,8 @@ struct CustomTextField: NSViewRepresentable {
             selectionCoordinator: features.fileTagSelectionCoordinator,
             lookupContextIdentity: features.fileTagLookupContextIdentity,
             lookupContextProvider: features.fileTagLookupContextProvider,
-            configuration: features.fileTagPickerConfiguration
+            configuration: features.fileTagPickerConfiguration,
+            modelCandidatesProvider: features.modelTagCandidatesProvider
         )
         context.coordinator.configureSlashSkillSupport(
             textView: textView,
@@ -710,6 +773,9 @@ struct CustomTextField: NSViewRepresentable {
         textView.attachmentDragHoverHandler = nil
         textView.commandReturnHandler = nil
         textView.commandReturnMatcher = nil
+        textView.queueReturnHandler = nil
+        textView.queueReturnMatcher = nil
+        textView.hasActiveOverlayProvider = nil
         textView.readOnlyReturnHandler = nil
         textView.beginUserEditingHandler = nil
         coordinator.connectedNativeEditor?.detach(textView)
@@ -850,6 +916,11 @@ struct CustomTextField: NSViewRepresentable {
         private var yieldedExternalUpdateThroughTick: Int?
         private let fileTagHelper = FileTagMentionHelper()
         private let slashSkillHelper = SlashSkillMentionHelper()
+
+        var hasActiveOverlay: Bool {
+            fileTagHelper.hasActiveOverlay || slashSkillHelper.hasActiveOverlay
+        }
+
         // NEW: mark inactive after dismantle
         var isActive: Bool = true
 
@@ -1131,7 +1202,8 @@ struct CustomTextField: NSViewRepresentable {
             selectionCoordinator: WorkspaceSelectionCoordinator?,
             lookupContextIdentity: AnyHashable?,
             lookupContextProvider: (() async -> WorkspaceLookupContext)?,
-            configuration: FileMentionPickerConfiguration
+            configuration: FileMentionPickerConfiguration,
+            modelCandidatesProvider: (() -> [AgentModelTagCandidate])?
         ) {
             fileTagHelper.configure(
                 textView: textView,
@@ -1141,7 +1213,8 @@ struct CustomTextField: NSViewRepresentable {
                 selectionCoordinator: selectionCoordinator,
                 lookupContextIdentity: lookupContextIdentity,
                 lookupContextProvider: lookupContextProvider,
-                configuration: configuration
+                configuration: configuration,
+                modelCandidatesProvider: modelCandidatesProvider
             )
         }
 

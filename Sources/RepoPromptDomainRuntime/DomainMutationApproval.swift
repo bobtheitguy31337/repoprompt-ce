@@ -1,12 +1,12 @@
 import Foundation
 
-package enum DomainMutationApprovalRisk: String, Codable, CaseIterable, Sendable {
+package enum DomainMutationApprovalRisk: String, Codable, CaseIterable {
     case low
     case medium
     case high
 }
 
-package struct DomainMutationApprovalRequest: Hashable, Identifiable, Sendable {
+package struct DomainMutationApprovalRequest: Hashable, Identifiable {
     package let id: UUID
     package let principalSummary: String
     package let toolName: String
@@ -15,6 +15,7 @@ package struct DomainMutationApprovalRequest: Hashable, Identifiable, Sendable {
     package let summary: String
     package let windowID: Int?
     package let deadline: Date
+    package let allowsStandingApproval: Bool
 
     package init(
         id: UUID = UUID(),
@@ -24,7 +25,8 @@ package struct DomainMutationApprovalRequest: Hashable, Identifiable, Sendable {
         risk: DomainMutationApprovalRisk,
         summary: String,
         windowID: Int?,
-        deadline: Date
+        deadline: Date,
+        allowsStandingApproval: Bool = true
     ) {
         self.id = id
         self.principalSummary = principalSummary
@@ -34,10 +36,11 @@ package struct DomainMutationApprovalRequest: Hashable, Identifiable, Sendable {
         self.summary = summary
         self.windowID = windowID
         self.deadline = deadline
+        self.allowsStandingApproval = allowsStandingApproval
     }
 }
 
-package enum DomainMutationApprovalResult: Hashable, Sendable {
+package enum DomainMutationApprovalResult: Hashable {
     case approved(alwaysAllow: Bool)
     case denied
     case timeout
@@ -45,7 +48,7 @@ package enum DomainMutationApprovalResult: Hashable, Sendable {
     case presenterUnavailable
 }
 
-package struct DomainMutationApprovalPresenter: Sendable {
+package struct DomainMutationApprovalPresenter {
     package let present: @Sendable (DomainMutationApprovalRequest) async -> Bool
     package let dismiss: @Sendable (UUID) async -> Void
 
@@ -58,7 +61,7 @@ package struct DomainMutationApprovalPresenter: Sendable {
     }
 }
 
-package struct DomainMutationApprovalBrokerSnapshot: Sendable {
+package struct DomainMutationApprovalBrokerSnapshot {
     package let activeRequestID: UUID?
     package let queuedRequestIDs: [UUID]
     package let presenterGeneration: UInt64
@@ -96,15 +99,6 @@ package actor DomainMutationApprovalBroker {
         }
     }
 
-    package func unregisterPresenter() async {
-        presenter = nil
-        presenterGeneration &+= 1
-        let ids = queue.map(\.request.id) + [active?.request.id].compactMap { $0 }
-        for id in ids {
-            await finish(id: id, result: .presenterUnavailable)
-        }
-    }
-
     package func request(_ request: DomainMutationApprovalRequest) async -> DomainMutationApprovalResult {
         if isShuttingDown || Task.isCancelled {
             return .cancelled
@@ -128,10 +122,15 @@ package actor DomainMutationApprovalBroker {
         approved: Bool,
         alwaysAllow: Bool = false
     ) async {
-        guard active?.request.id == requestID else { return }
+        guard let request = active?.request, request.id == requestID else { return }
+        if !request.allowsStandingApproval, Date() >= request.deadline {
+            await finish(id: requestID, result: .timeout)
+            return
+        }
+        let validDecision = approved && (!alwaysAllow || request.allowsStandingApproval)
         await finish(
             id: requestID,
-            result: approved ? .approved(alwaysAllow: alwaysAllow) : .denied
+            result: validDecision ? .approved(alwaysAllow: alwaysAllow) : .denied
         )
     }
 
@@ -157,7 +156,7 @@ package actor DomainMutationApprovalBroker {
         isShuttingDown = true
         timeoutTask?.cancel()
         timeoutTask = nil
-        let ids = queue.map(\.request.id) + [active?.request.id].compactMap { $0 }
+        let ids = queue.map(\.request.id) + [active?.request.id].compactMap(\.self)
         for id in ids {
             await finish(id: id, result: .cancelled, activateNext: false)
         }
@@ -177,6 +176,10 @@ package actor DomainMutationApprovalBroker {
         guard !isShuttingDown, active == nil, !queue.isEmpty else { return }
         let pending = queue.removeFirst()
         active = pending
+        if !pending.request.allowsStandingApproval, Date() >= pending.request.deadline {
+            await finish(id: pending.request.id, result: .timeout)
+            return
+        }
         guard let presenter else {
             await finish(id: pending.request.id, result: .presenterUnavailable)
             return

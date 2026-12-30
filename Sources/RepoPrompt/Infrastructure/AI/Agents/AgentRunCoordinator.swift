@@ -1,6 +1,7 @@
 import Foundation
 import OSLog
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptInstrumentation
 
@@ -51,11 +52,6 @@ final class AgentRunCoordinator {
 
     private init() {}
 
-    /// Register routing state for a runID before any routing signals are expected.
-    func registerRouting(runID: UUID) async {
-        await MCPRoutingWaiter.register(runID: runID)
-    }
-
     /// Cleanup routing state for a runID (idempotent backstop).
     func cleanupRouting(runID: UUID) async {
         await MCPRoutingWaiter.cleanup(runID: runID)
@@ -77,7 +73,8 @@ final class AgentRunCoordinator {
         tabID: UUID? = nil,
         additionalTools: Set<String>? = nil,
         reason: String? = nil,
-        gateID: UUID? = nil
+        gateID: UUID? = nil,
+        makeLease: (MCPBootstrapLeaseSpec, any AgentModePerfRecording) -> MCPBootstrapLease = { MCPBootstrapLease(spec: $0, perfRecorder: $1) }
     ) async throws -> MCPBootstrapLease {
         guard let clientName = spec.agentKind.mcpClientNameHint else {
             throw NSError(domain: "AgentRunCoordinator", code: -1, userInfo: [
@@ -99,7 +96,7 @@ final class AgentRunCoordinator {
             requiresExpectedAgentPID: spec.agentKind.requiresExpectedPIDOwnedAgentModeMCPRouting
         )
 
-        let lease = MCPBootstrapLease(spec: leaseSpec, perfRecorder: perfRecorderBox.snapshot())
+        let lease = makeLease(leaseSpec, perfRecorderBox.snapshot())
         let acquired = await lease.acquire()
         guard acquired else {
             if await lease.lastAcquireWasTimeout {
@@ -123,11 +120,6 @@ final class AgentRunCoordinator {
             runType: runType,
             workspacePath: workspacePath
         )
-    }
-
-    /// Run the provider and return its streaming result as-is.
-    func runStream(provider: HeadlessAgentProvider, message: AgentMessage, runID: UUID?) async throws -> AsyncThrowingStream<AIStreamResult, Error> {
-        try await provider.streamAgentMessage(message, runID: runID)
     }
 
     /// Cleanup ownership:

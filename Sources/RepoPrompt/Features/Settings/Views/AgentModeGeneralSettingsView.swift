@@ -1,6 +1,7 @@
-import Combine
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
 import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 import RepoPromptShared
 import SwiftUI
 
@@ -65,8 +66,8 @@ enum CodexHookApprovalWorkspaceSetting: CaseIterable, Hashable {
 /// - CLI Providers:     /RepoPrompt/Views/Settings/CLIProvidersSettingsView.swift
 /// - Plan:              /docs/plans/settings-ui-agent-mode-progressive-disclosure-plan-2026-04-17.md
 struct AgentModeGeneralSettingsView: View {
-    @ObservedObject var promptVM: PromptViewModel
-    @ObservedObject var apiSettingsVM: APISettingsViewModel
+    let promptVM: PromptViewModel
+    let apiSettingsVM: APISettingsViewModel
     var workspaceID: UUID?
     var onNavigate: ((SettingsTab) -> Void)?
 
@@ -85,12 +86,8 @@ struct AgentModeGeneralSettingsView: View {
 
     // Observes GlobalSettingsStore so the workflow summary reflects cleanup-guidance
     // changes made on the Agent Workflows page or through the `app_settings` MCP tool.
-    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
-    @ObservedObject private var fontScale = FontScaleManager.shared
-
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    private let globalSettings = GlobalSettingsStore.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var currentSubagentPolicy: AgentSubagentPermissionPolicy {
         _ = subagentPolicyRevision
@@ -119,14 +116,31 @@ struct AgentModeGeneralSettingsView: View {
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
                     .foregroundStyle(.secondary)
 
-                SettingToggle(
-                    title: "Command Center (experimental)",
-                    description: "Enable the cross-workspace session browser for tip experimentation. Off by default; disabling it stops its observations without closing windows or stopping agents.",
-                    isOn: Binding(
-                        get: { globalSettings.experimentalCommandCenter() },
-                        set: { globalSettings.setExperimentalCommandCenter($0) }
+                Divider()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Wake settings").font(fontPreset.swiftUIFont(sizeAtNormal: 15, weight: .semibold))
+                    SettingToggle(
+                        title: "Pause all automatic wakes",
+                        description: "Stops Keep-alive and Auto-wake in every chat until you turn this off. Updates from overseen sessions are kept for later. Wake now and your own messages still work.",
+                        isOn: Binding(
+                            get: { globalSettings.automaticWakesPaused() },
+                            set: { globalSettings.setAutomaticWakesPaused($0) }
+                        )
                     )
-                )
+                    SettingToggle(
+                        title: "Allow agents to change their own wake settings",
+                        description: "Each agent can change only its own chat's Keep-alive; overseers can also change their Auto-wake settings. More frequent wakes can use more model turns and incur provider charges.",
+                        isOn: Binding(
+                            get: { globalSettings.allowsSelfWakeConfiguration() },
+                            set: {
+                                globalSettings.setAllowsSelfWakeConfiguration($0)
+                                ServerNetworkManager.catalogAdvertisementDidChange()
+                                Task { await ServerNetworkManager.shared.broadcastToolListChanged() }
+                            }
+                        )
+                    )
+                }
             }
             .padding(fontPreset.scaledClamped(20, max: 28))
             .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -722,7 +736,7 @@ struct AgentModeGeneralSettingsView: View {
         case .cursor: apiSettingsVM.isCursorConnected
         case .grokBuild: apiSettingsVM.isGrokBuildConnected
         // Devin owns its own auth, so the installed CLI is the connection.
-        case .devin: DevinRuntimeLocator.isInstalledSync()
+        case .devin: apiSettingsVM.isDevinRuntimeInstalled
         }
     }
 

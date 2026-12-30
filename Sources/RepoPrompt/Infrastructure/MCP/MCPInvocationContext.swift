@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 import RepoPromptShared
@@ -20,7 +21,11 @@ extension MCPInvocationContextBridge {
 struct MCPTabContextSnapshot {
     /// Independent route incarnation; not a transport route ID or fresh admission proof.
     var routeOwnerIdentity: ObjectIdentifier?
-    enum ModelWriterAtBinding {
+    /// Only the independently composed saved host sets this when issuing its run receipt.
+    var savedCarrierSessionID: UUID?
+    /// A canonical policy issued during an active attempt never follows another attempt.
+    var runAttemptIDAtBinding: UUID?
+    enum ModelWriterAtBinding: Equatable {
         case unrecorded
         case unavailable
         case captured(AgentSessionRuntimeStore.WriterIdentity)

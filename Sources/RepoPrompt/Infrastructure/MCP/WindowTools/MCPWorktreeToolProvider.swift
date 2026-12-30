@@ -1,8 +1,9 @@
 import Foundation
-import JSONSchema
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
+import RepoPromptFoundation
 import RepoPromptMCPServer
 import RepoPromptSettingsCore
 import RepoPromptVCS
@@ -20,7 +21,14 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         selection: MCPAppPhysicalCapabilityAdapters.Selection
     )
 
-    let dependencies: Dependencies
+    private let physical: Dependencies?
+    let canonicalCommand: (@MainActor (ToolInvocationContext) -> AgentSessionRuntimeStore.Command?)?
+
+    func physicalDependencies() throws -> Dependencies {
+        guard let physical else { throw MCPError.invalidRequest("This worktree request requires a physical presenter") }
+        return physical
+    }
+
     private let vcsService: VCSService
     private let resolver: GitRepoTargetResolver
     private let resolveSpawnParentSessionID: AgentSessionTargetOperationGuard.SpawnParentSessionResolver
@@ -44,12 +52,24 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         resolver: GitRepoTargetResolver = GitRepoTargetResolver()
     ) {
         self.runtime = runtime
-        dependencies = (execution: execution, context: context, selection: selection)
+        physical = (execution: execution, context: context, selection: selection)
+        canonicalCommand = nil
         self.resolveSpawnParentSessionID = resolveSpawnParentSessionID
         self.resolveObserverEndpoint = resolveObserverEndpoint
         self.hasManageGrant = hasManageGrant
         self.vcsService = vcsService
         self.resolver = resolver
+    }
+
+    init(runtime: MCPAppToolBinder, canonicalCommand: @escaping @MainActor (ToolInvocationContext) -> AgentSessionRuntimeStore.Command?) {
+        self.runtime = runtime
+        self.canonicalCommand = canonicalCommand
+        physical = nil
+        resolveSpawnParentSessionID = { _, _ in nil }
+        resolveObserverEndpoint = { _, _ in nil }
+        hasManageGrant = { await Self.sessionLinkManageGrant(observerEndpoint: $0, targetSessionID: $1) }
+        vcsService = .shared
+        resolver = GitRepoTargetResolver()
     }
 
     /// Live Manage-grant proof from the session-link authority, revalidated against both endpoints.
@@ -83,99 +103,11 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
     }
 
     func buildTools() -> [Tool] {
-        [manageWorktreeTool()]
-    }
-
-    private func manageWorktreeTool() -> Tool {
-        runtime.tool(
-            name: MCPWindowToolName.manageWorktree,
-            freshnessPolicy: .providerManaged,
-            description: """
-            \(MCPWorktreeCreationCopy.manageWorktreeSummary)
-
-            \(MCPWorktreeCreationCopy.manageWorktreeUsage)
-
-            **Management ops**: list | show | create | bind | select | unbind
-            **Merge ops**: preview | apply | status | continue | abort
-
-            **Selectors**:
-            - `repo_root`: Optional loaded root path/name, git-style specifier such as `@main`, or merge source-binding disambiguator.
-            - `worktree`: Worktree selector (`@current`, `@main`, `@branch:<name>`, name, branch, path, or `@id:<worktree_id>`).
-            - `worktree_id`: Durable worktree ID alternative to `worktree`.
-            - `target`: Merge preview target selector; defaults to `@main`.
-            - `target_worktree_id`: Durable merge target ID alternative to `target`.\(MCPDefaultRepositoryElectionCopy.manageWorktreeSection)
-
-            **Session binding and merge source**:
-            - `bind` and `select` persist a binding for one Agent session. Destination changes require an idle provider with no queued work or pending interactions; they restart/handoff the runtime, never reroute an active turn.
-            - A session may switch its own worktree from its running turn (`create` with `bind=true`, `bind`, `select`, or `unbind` targeting itself). The reply carries `pending_application`: the current turn keeps its existing location, the switch applies when the turn completes, and the session then continues automatically in the new location. End the turn after requesting it. Only one switch is allowed per turn: while it is pending, further self-targeted `bind`/`select`/`unbind`/`create bind=true` calls in the same turn are rejected and the pending switch is kept; request further changes in the continuation turn. Stop, failure, or queued input cancels it.
-            - If settlement is indeterminate, inspect the current binding and session transcript before retrying; recovery details may be recorded in the transcript rather than the tool error.
-            - Selecting the logical checkout itself (normally `@main`) removes only its binding and preserves secondary-root bindings; omit visual arguments for this unbind. Other folders already loaded with workspace ownership must be removed before session binding.
-            - Merge ops use the Agent session's bound source worktree; `repo_root` disambiguates when multiple bindings exist.
-            - `session_id` is optional only when MCP routing resolves an active Agent session; otherwise provide it explicitly.
-            - `create` can also bind with `bind=true`; `unbind` removes the selected root binding, or all bindings with `all=true`.
-            - App-managed creation automatically attempts APFS CoW cloning for a clean, same-tree tracked checkout. `clone_tracked_checkout=false` opts out when checkout speed matters more than disk space.
-            - `copy_worktree_include_untracked_files=true` also admits non-ignored untracked matches from `.worktreeinclude`. Ignored matches remain enabled by default.
-
-            **Merge safety**:
-            - `preview` is non-mutating and publishes bounded artifacts by default.
-            - `apply` requires `operation_id`; plain MCP callers must pass `confirm_preview=true`.
-            - Routed Agent Mode apply calls without confirmation request user approval before mutation.
-            - `continue` and `abort` require `confirm=true` outside routed UI flows.
-
-            **Visual identity**:
-            - `label`, `color`, `icon_name`, and `marker_style` are serialized with worktree identity on create/bind.
-            - `color` must be `#RRGGBB`; `marker_style` is `dot`, `ring`, or `capsule`.
-
-            **Output**:
-            - Management op JSON includes repository/worktree IDs, visual identity, bindings, previous_binding on replacement, and graph placeholders.
-            \(MCPWorktreeListPagination.outputDescriptionLine)
-            - Merge op JSON keeps merge details under the nested `merge` block.
-            - Formatted output is compact and stable for humans.
-            """,
-            annotations: .repoPromptLocalDestructive,
-            inputSchema: .object(
-                properties: [
-                    "op": .string(description: "Operation", enum: ["list", "show", "create", "bind", "select", "unbind", "preview", "apply", "status", "continue", "abort"]),
-                    "repo_root": .string(description: MCPDefaultRepositoryElectionCopy.manageWorktreeRepoRootProperty),
-                    "repo_key": .string(description: "Optional repository key alternative to repo_root."),
-                    "worktree": .string(description: "Worktree selector: @current, @main, @branch:<name>, branch/name/path, or @id:<worktree_id>."),
-                    "worktree_id": .string(description: "Durable worktree ID alternative to worktree. Mutually exclusive with worktree."),
-                    "session_id": .string(description: "Target Agent session for bind/select/unbind, or create with bind=true."),
-                    "include_status": .boolean(description: "Include a compact dirty summary for each returned worktree. Default false."),
-                    "persist_visuals": .boolean(description: "For list/show, persist fallback visual identities instead of returning deterministic fallbacks only."),
-                    "limit": .integer(description: MCPWorktreeListPagination.limitPropertyDescription),
-                    "offset": .integer(description: MCPWorktreeListPagination.offsetPropertyDescription),
-                    "branch": .string(description: "Create: branch name to create/check out."),
-                    "base_ref": .string(description: "Create: optional base ref/commit for the new worktree."),
-                    "path": .string(description: MCPWorktreeCreationCopy.manageWorktreePathProperty),
-                    "detach": .boolean(description: "Create: create a detached worktree."),
-                    "force": .boolean(description: "Create: pass --force to git worktree add."),
-                    "allow_external_path": .boolean(description: MCPWorktreeCreationCopy.allowExternalPathProperty),
-                    "clone_tracked_checkout": .boolean(description: "Create: attempt APFS CoW tracked checkout when safe. Default true for app-managed destinations; false opts out for faster Git checkout."),
-                    "copy_worktree_include_untracked_files": .boolean(description: "Create: also copy non-ignored untracked files selected by .worktreeinclude; default false."),
-                    "bind": .boolean(description: "Create: bind the created worktree to a target Agent session."),
-                    "label": .string(description: "Create/bind: visual label to persist for this worktree."),
-                    "color": .string(description: "Create/bind: visual color as #RRGGBB."),
-                    "icon_name": .string(description: "Create/bind: SF Symbol name for future UI display."),
-                    "marker_style": .string(description: "Create/bind: visual marker style", enum: ["dot", "ring", "capsule"]),
-                    "all": .boolean(description: "Unbind: remove all worktree bindings for the session."),
-                    "operation_id": .string(description: "Merge apply/status/continue/abort: operation ID returned by preview."),
-                    "target": .string(description: "Merge preview: target worktree selector. Defaults to @main."),
-                    "target_worktree_id": .string(description: "Merge preview: target worktree ID alternative to target."),
-                    "commit_message": .string(description: "Merge apply/continue: optional merge commit message."),
-                    "include_graph": .boolean(description: "Include bounded graph/visualization metadata. Merge ops default true; list/show default false."),
-                    "graph_limit": .integer(description: "Graph/visualization line cap. Default 24; clamped to 1...200."),
-                    "context_lines": .integer(description: "Merge preview: diff artifact context lines. Default 3; clamped to 0...20."),
-                    "detect_renames": .boolean(description: "Merge preview: detect renames in preview artifacts. Default false."),
-                    "publish_artifacts": .boolean(description: "Merge preview: publish preview artifacts. Default true."),
-                    "confirm_preview": .boolean(description: "Merge apply: plain MCP confirmation. Required true outside routed Agent Mode approval flows."),
-                    "confirm": .boolean(description: "Merge continue/abort: plain MCP confirmation. Required true outside routed UI flows.")
-                ],
-                required: ["op"]
-            )
-        ) { [self] invocation, args in
-            try await Value(executeManageWorktree(args: args, invocationContext: invocation.context))
-        }
+        [
+            runtime.canonicalTool(name: MCPWindowToolName.manageWorktree, freshnessPolicy: .providerManaged) { [self] invocation, args in
+                try await Value(executeManageWorktree(args: args, invocationContext: invocation.context))
+            }
+        ]
     }
 
     // MARK: - Execution
@@ -185,7 +117,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         case preview, apply, status, `continue`, abort
     }
 
-    private func executeManageWorktree(args: [String: Value], invocationContext: ToolInvocationContext) async throws -> ToolResultDTOs.ManageWorktreeReplyDTO {
+    func executeManageWorktree(args: [String: Value], invocationContext: ToolInvocationContext) async throws -> ToolResultDTOs.ManageWorktreeReplyDTO {
         guard let opRaw = trimmedString(args["op"])?.lowercased() else {
             throw MCPError.invalidParams("op is required. Valid ops: list, show, create, bind, select, unbind, preview, apply, status, continue, abort")
         }
@@ -208,12 +140,12 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         case .unbind:
             return try await executeUnbind(args: args, invocationContext: invocationContext)
         case .preview, .apply, .status, .continue, .abort:
-            return try await executeMerge(op: op, args: args)
+            return try await executeMerge(op: op, args: args, invocationContext: invocationContext)
         }
     }
 
     private func executeList(args: [String: Value], invocationContext: ToolInvocationContext) async throws -> ToolResultDTOs.ManageWorktreeReplyDTO {
-        let discovery = try await captureDiscovery(invocationContext: invocationContext)
+        let discovery = try await captureDiscovery(invocationContext: invocationContext, reading: true)
         let context = try await requireRepository(args: args, discovery: discovery)
         let allWorktrees = try await vcsService.listGitWorktrees(at: context.repo.rootURL)
         // Stale (git-prunable) worktrees have a gitdir pointing to a non-existent location and are
@@ -234,14 +166,25 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         )
         let pagedWorktrees = Array(worktrees[page.range])
         if persistVisuals {
+            try await discovery.validate?()
             if !pagedWorktrees.isEmpty {
                 let logicalRoot = try await logicalRoot(for: context)
                 try await admitLogicalMutationRoots([logicalRoot.standardizedFullPath])
             }
             try await MCPDomainMutationCommitContext.willCommit()
         }
-        let dtos = try await pagedWorktrees.asyncMap { worktree in
-            try await worktreeDTO(worktree, includeStatus: includeStatus, persistVisuals: persistVisuals)
+        let visuals = try pagedWorktrees.map { worktree in
+            try persistOrResolveVisualIdentity(for: worktree, args: [:], persist: persistVisuals)
+        }
+        let statuses: [ToolResultDTOs.ManageWorktreeReplyDTO.StatusDTO?]? = if includeStatus {
+            await Self.fetchDirtyStatuses(for: pagedWorktrees.map(\.path)) { [vcsService] path in
+                try await vcsService.getWorkingStatus(at: URL(fileURLWithPath: path))
+            }
+        } else {
+            nil
+        }
+        let dtos = pagedWorktrees.indices.map { index in
+            worktreeDTO(pagedWorktrees[index], visualIdentity: visuals[index], status: statuses?[index])
         }
         var warnings: [String] = []
         if worktrees.isEmpty {
@@ -256,7 +199,10 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
             warnings.append("Showing worktrees \(page.range.lowerBound + 1)-\(page.range.upperBound) of \(page.totalCount); continue with offset=\(nextOffset).")
         }
         let warning: String? = warnings.isEmpty ? nil : warnings.joined(separator: "\n")
-        return await ToolResultDTOs.ManageWorktreeReplyDTO(
+        let graph = try await Self.graphForReply(persistedVisuals: persistVisuals, validate: discovery.validate) {
+            await graphDTOIfRequested(args: args, repoURL: context.repo.rootURL)
+        }
+        return ToolResultDTOs.ManageWorktreeReplyDTO(
             op: "list",
             repository: repositoryDTO(
                 from: worktrees.first?.repository ?? allWorktrees.first?.repository,
@@ -266,13 +212,13 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
             totalCount: page.totalCount,
             truncated: page.hasMore ? true : nil,
             nextOffset: page.nextOffset,
-            graph: graphDTOIfRequested(args: args, repoURL: context.repo.rootURL),
+            graph: graph,
             warning: warning
         )
     }
 
     private func executeShow(args: [String: Value], invocationContext: ToolInvocationContext) async throws -> ToolResultDTOs.ManageWorktreeReplyDTO {
-        let discovery = try await captureDiscovery(invocationContext: invocationContext)
+        let discovery = try await captureDiscovery(invocationContext: invocationContext, reading: true)
         // Without a repository argument an identifying worktree selects its own repository; an omitted
         // worktree means `@current` of the elected default.
         let (worktree, context) = try await resolveWorktree(
@@ -281,7 +227,9 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
             repository: resolveExplicitRepository(args: args, discovery: discovery),
             requireExplicit: false
         )
-        if parseBool(args["persist_visuals"]) == true {
+        let persistVisuals = parseBool(args["persist_visuals"]) ?? false
+        if persistVisuals {
+            try await discovery.validate?()
             let logicalRoot = try await logicalRoot(for: worktree, context: context)
             try await admitLogicalMutationRoots([logicalRoot.standardizedFullPath])
             try await MCPDomainMutationCommitContext.willCommit()
@@ -289,14 +237,17 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         let dto = try await worktreeDTO(
             worktree,
             includeStatus: parseBool(args["include_status"]) ?? false,
-            persistVisuals: parseBool(args["persist_visuals"]) ?? false
+            persistVisuals: persistVisuals
         )
-        return await ToolResultDTOs.ManageWorktreeReplyDTO(
+        let graph = try await Self.graphForReply(persistedVisuals: persistVisuals, validate: discovery.validate) {
+            await graphDTOIfRequested(args: args, repoURL: context.repo.rootURL)
+        }
+        return ToolResultDTOs.ManageWorktreeReplyDTO(
             op: "show",
             repository: repositoryDTO(from: worktree.repository, fallback: context.repo),
             worktree: dto,
             worktrees: [dto],
-            graph: graphDTOIfRequested(args: args, repoURL: context.repo.rootURL)
+            graph: graph
         )
     }
 
@@ -328,9 +279,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
 
         let logicalRoot = try await logicalRoot(for: context)
         let logicalRootPath = logicalRoot.standardizedFullPath
-        var mutationRootMappings = try await context.lookupContext.domainMutationPhysicalRootMappings(
-            store: (dependencies.context.requirePromptVM()).workspaceFileContextStore
-        )
+        var mutationRootMappings = discovery.mutationRootMappings
         mutationRootMappings.append(
             .init(
                 canonicalRoot: logicalRootPath,
@@ -373,6 +322,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
                 request: plan.createRequest,
                 at: context.repo.rootURL,
                 beforeCommit: { [self] in
+                    try await discovery.validate?()
                     if let bindingRequest {
                         try await commitBindingMutation(bindingRequest)
                     } else {
@@ -380,7 +330,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
                     }
                 }
             )
-        } catch let error as GitService.GitError where error.worktreeCreateFailure != nil {
+        } catch let error as GitError where error.worktreeCreateFailure != nil {
             // Keep the logical root legible beside the checkout Git ran in; every other failure passes through.
             let checkout = context.repo.rootURL.standardizedFileURL.path
             guard GitRepoRootAuthorization.canonicalPath(logicalRootPath) != GitRepoRootAuthorization.canonicalPath(checkout) else {
@@ -454,7 +404,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
                     owner.appendItem(.system(warning, sequenceIndex: owner.nextSequenceIndex))
                     owner.isDirty = true
                     bindingRequest.admission.command.writer.scope.persistence.scheduleSave(for: owner)
-                    bindingRequest.agentModeVM.syncTranscriptUIState()
+                    bindingRequest.agentModeVM?.syncTranscriptUIState()
                 }
                 if currentBindings != nil, applied == nil {
                     AgentSessionLinkRuntimeBridge.shared.worktreeOwnership.markReleased([
@@ -794,9 +744,8 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
     ) async throws -> AgentSelfWorktreeRelocation? {
         try request.admission.requireCurrent()
         if let origin = selfRunOrigin(for: request.sessionID),
-           let scheduled = try await request.agentModeVM.scheduleSelfWorktreeRelocation(
-               desiredBindings,
-               forSessionID: request.sessionID, admission: request.admission,
+           let scheduled = try await request.admission.command.writer.scope.worktrees.scheduleSelfWorktreeRelocation(
+               desiredBindings, admission: request.admission,
                originRunID: origin.runID,
                originRunAttemptID: origin.runAttemptID,
                beforeRecord: beforeCommit
@@ -831,7 +780,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
     private func requireNoPendingSelfRelocation(_ request: BindingRequest) throws {
         try request.admission.requireCurrent()
         guard let origin = selfRunOrigin(for: request.sessionID) else { return }
-        try request.agentModeVM.requireNoPendingSelfWorktreeRelocation(
+        try AgentSessionWorktreeRuntime.requireNoPendingSelfWorktreeRelocation(
             in: request.admission.session, originRunAttemptID: origin.runAttemptID
         )
     }
@@ -918,7 +867,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         let authority: AgentSessionTargetOperationGuard.WorktreeBindingAuthority
         let admission: AgentSessionWorktreeRuntime.Admission
         /// Call-scoped presentation/continuation adapter, never the writer-selection authority.
-        let agentModeVM: AgentModeViewModel
+        let agentModeVM: AgentModeViewModel?
     }
 
     private func resolveBindingRequest(args: [String: Value], invocationContext: ToolInvocationContext) async throws -> BindingRequest {
@@ -933,6 +882,12 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
             explicitSessionID = nil
         }
 
+        if let canonicalCommand {
+            return try await resolveHostBindingRequest(
+                explicitSessionID: explicitSessionID, invocationContext: invocationContext, canonicalCommand: canonicalCommand
+            )
+        }
+        let dependencies = try physicalDependencies()
         let resolved: MCPResolvedTabContextSnapshot? = if explicitSessionID == nil {
             try dependencies.context.resolveTabContextSnapshot(
                 metadata,
@@ -1009,6 +964,70 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         return BindingRequest(sessionID: sessionID, invocation: invocation, authority: authority, admission: admission, agentModeVM: agentModeVM)
     }
 
+    private func resolveHostBindingRequest(
+        explicitSessionID: UUID?, invocationContext: ToolInvocationContext,
+        canonicalCommand: @escaping @MainActor (ToolInvocationContext) -> AgentSessionRuntimeStore.Command?
+    ) async throws -> BindingRequest {
+        guard let origin = canonicalCommand(invocationContext) else { throw MCPFileToolAuthorityFailure.unavailable }
+        let originID = origin.identity.sessionID
+        let targetID = explicitSessionID ?? originID
+        // As for a physical route, direct bind/select operates within the originating scope.
+        // Cross-scope operations use session_admin and its separate scoped admission.
+        let target: AgentSessionRuntimeStore.Command? = if targetID == originID {
+            origin
+        } else if case let .unique(writer) = origin.writer.scope.resolveWriter(sessionID: targetID, expectedWorkspaceID: origin.identity.workspaceID),
+                  writer.scope === origin.writer.scope
+        {
+            try? writer.admitCommand().get()
+        } else { nil }
+        let endpoint = origin.writer.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: origin.writer.session.tabID)
+        let authority = try await AgentSessionTargetOperationGuard.requireWorktreeBindingAuthority(
+            targetSessionID: targetID, caller: .agentSession(originID), resolveObserverEndpoint: { endpoint },
+            resolveTargetProvenance: { id in
+                guard let target else { return .unknown(targetSessionID: id) }
+                return AgentSessionTargetOperationGuard.provenance(for: id, loadedParentSessionID: target.writer.session.parentSessionID)
+            }, hasManageGrant: hasManageGrant
+        )
+        func requireOrigin() throws {
+            guard !Task.isCancelled, canonicalCommand(invocationContext)?.identity == origin.identity else {
+                throw MCPFileToolAuthorityFailure.superseded
+            }
+        }
+        try requireOrigin()
+        try await authority.revalidate()
+        try requireOrigin()
+        guard let target else { throw MCPError.invalidParams("The requested agent session is not currently available.") }
+        let admission: AgentSessionWorktreeRuntime.Admission
+        do {
+            admission = try await ExecutionAdmission(target).resolve()
+        } catch {
+            try await authority.revalidate()
+            try requireOrigin()
+            throw error
+        }
+        let current: @MainActor () throws -> Void = {
+            try requireOrigin()
+            try admission.requireCurrent()
+        }
+        try await authority.revalidate()
+        try current()
+        let metadata = invocationContext.metadata
+        let invocation: AgentModeViewModel.WorktreeBindingMutationInvocationIdentity? = if let connectionID = metadata.connectionID,
+                                                                                           let runID = origin.writer.session.runID, MCPClientIdentity.matches(metadata.clientName, AgentProviderKind.codexMCPClientID)
+        {
+            .init(connectionID: connectionID, sessionID: originID, runID: runID, provider: .codexExec)
+        } else { nil }
+        return BindingRequest(sessionID: targetID, invocation: invocation, authority: .init(
+            revalidate: {
+                try await authority.revalidate()
+                try current()
+            }, commit: { body in
+                try current()
+                try authority.commit(body)
+            }
+        ), admission: admission, agentModeVM: nil)
+    }
+
     // MARK: - Repository and worktree resolution
 
     /// One capture per operation: discovery roots, the lookup they came from, and the election authority.
@@ -1018,6 +1037,8 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         let allRepos: [GitRepoDescriptor]
         let visibleRoots: [WorkspaceRootRef]
         let lookupContext: WorkspaceLookupContext
+        let mutationRootMappings: [DomainMutationPhysicalRootMapping]
+        var validate: (@MainActor () async throws -> Void)?
     }
 
     /// A real selected repository and the logical root its binding mutations are attributed to.
@@ -1037,27 +1058,61 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         }
     }
 
-    private func captureDiscovery(invocationContext: ToolInvocationContext) async throws -> DiscoveryContext {
+    private func captureDiscovery(invocationContext: ToolInvocationContext, reading: Bool = false) async throws -> DiscoveryContext {
+        if let canonicalCommand {
+            guard let command = canonicalCommand(invocationContext) else { throw MCPFileToolAuthorityFailure.unavailable }
+            let admission = try await ExecutionAdmission(command).resolve()
+            let source = AgentWorkspaceLookupContextSource(activeAgentSessionID: command.identity.sessionID, worktreeBindings: admission.bindings)
+            let lookup = try await admission.resources.lookup(for: source)
+            let repos = await discoverGitRepos(in: lookup.roots)
+            let validate: @MainActor () async throws -> Void = {
+                try await admission.resources.validatePlacement?()
+                guard canonicalCommand(invocationContext)?.identity == command.identity, !Task.isCancelled else {
+                    throw MCPFileToolAuthorityFailure.superseded
+                }
+                try admission.requireCurrent()
+            }
+            try await validate()
+            return DiscoveryContext(metadata: invocationContext.metadata, election: .init(
+                workspaceID: command.identity.workspaceID, declaredRepoPaths: admission.resources.declaredRepoPaths,
+                bindingSource: source, lookupContext: lookup.context, lookupRoots: lookup.roots
+            ), allRepos: repos, visibleRoots: lookup.roots, lookupContext: lookup.context, mutationRootMappings: lookup.mappings, validate: validate)
+        }
+        let dependencies = try physicalDependencies()
         guard let workspaceManager = dependencies.context.workspaceManager,
               let activeWorkspace = workspaceManager.activeWorkspace
         else {
             throw MCPError.invalidParams("No active workspace in this window. Load a workspace before using manage_worktree.")
         }
         let metadata = invocationContext.metadata
+        let ticket = workspaceManager.workspaceSearchReadinessState.ticket
         let lookupContext = await dependencies.selection.resolveFileToolLookupContext(metadata)
         // Captured after the lookup, whose resolution may hydrate the session's bindings; election refuses
         // when the two disagree.
         let routed = try? dependencies.context.resolveTabContextSnapshot(metadata, MCPWindowToolName.manageWorktree)
         // PRIMARY comes from the routed workspace; only an unrouted call uses the window's active one,
         // exactly as its lookup does.
-        let workspace: WorkspaceModel? = if let workspaceID = routed?.snapshot.workspaceID {
+        let workspace: WorkspaceModel? = if let workspaceID = routed?.snapshot.workspaceID, workspaceID != activeWorkspace.id {
             workspaceManager.workspaces.first { $0.id == workspaceID }
         } else {
             activeWorkspace
         }
-        let visibleRoots = try await (dependencies.context.requirePromptVM()).workspaceFileContextStore.rootRefs(scope: lookupContext.rootScope)
+        let store = try dependencies.context.requirePromptVM().workspaceFileContextStore
+        let visibleRoots = await store.rootRefs(scope: lookupContext.rootScope)
         let allRepos = await discoverGitRepos(in: visibleRoots)
-        return DiscoveryContext(
+        let validate: (@MainActor () async throws -> Void)?
+        if reading {
+            guard let workspace else { throw MCPFileToolAuthorityFailure.superseded }
+            let read = MCPWindowRepositoryRoute(
+                metadata: metadata, routed: routed, activeWorkspaceID: activeWorkspace.id,
+                ticket: ticket, repoPaths: workspace.repoPaths
+            )
+            validate = { try dependencies.context.requireCurrentRepositoryRoute(read) }
+            try await validate?()
+        } else {
+            validate = nil
+        }
+        return await DiscoveryContext(
             metadata: metadata,
             election: .init(
                 workspaceID: workspace?.id,
@@ -1071,7 +1126,8 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
             ),
             allRepos: allRepos,
             visibleRoots: visibleRoots,
-            lookupContext: lookupContext
+            lookupContext: lookupContext, mutationRootMappings: lookupContext.domainMutationPhysicalRootMappings(store: store),
+            validate: validate
         )
     }
 
@@ -1209,6 +1265,11 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         do {
             let selection = try await WorkspaceDefaultGitRepositoryElection(vcsService: vcsService).elect(in: discovery.election)
             // Fail a superseded attempt rather than retarget it.
+            if let validate = discovery.validate {
+                try await validate()
+                return selection
+            }
+            let dependencies = try physicalDependencies()
             let currentWorkspace = discovery.election.workspaceID.flatMap { id in
                 dependencies.context.workspaceManager?.workspaces.first { $0.id == id }
             }
@@ -1361,8 +1422,19 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         visualIdentity: WorktreeVisualIdentity,
         includeStatus: Bool
     ) async throws -> ToolResultDTOs.ManageWorktreeReplyDTO.WorktreeDTO {
-        let status = includeStatus ? try? await dirtyStatusDTO(for: worktree) : nil
-        return ToolResultDTOs.ManageWorktreeReplyDTO.WorktreeDTO(
+        let working = includeStatus && !Task.isCancelled
+            ? try? await vcsService.getWorkingStatus(at: URL(fileURLWithPath: worktree.path))
+            : nil
+        let status = working.map(Self.dirtyStatusDTO)
+        return worktreeDTO(worktree, visualIdentity: visualIdentity, status: status)
+    }
+
+    private nonisolated func worktreeDTO(
+        _ worktree: GitWorktreeDescriptor,
+        visualIdentity: WorktreeVisualIdentity,
+        status: ToolResultDTOs.ManageWorktreeReplyDTO.StatusDTO?
+    ) -> ToolResultDTOs.ManageWorktreeReplyDTO.WorktreeDTO {
+        ToolResultDTOs.ManageWorktreeReplyDTO.WorktreeDTO(
             worktreeID: worktree.worktreeID,
             specifier: "@id:\(worktree.worktreeID)",
             path: worktree.path,
@@ -1382,9 +1454,43 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         )
     }
 
-    private func dirtyStatusDTO(for worktree: GitWorktreeDescriptor) async throws -> ToolResultDTOs.ManageWorktreeReplyDTO.StatusDTO {
-        let status = try await vcsService.getWorkingStatus(at: URL(fileURLWithPath: worktree.path))
-        return ToolResultDTOs.ManageWorktreeReplyDTO.StatusDTO(
+    /// All paths share a repository. Respect its process budget and preserve a slot for
+    /// every failed probe so that statuses cannot shift onto a different worktree.
+    nonisolated static func fetchDirtyStatuses(
+        for paths: [String],
+        read: @escaping @Sendable (String) async throws -> VCSWorkingStatus
+    ) async -> [ToolResultDTOs.ManageWorktreeReplyDTO.StatusDTO?] {
+        await BoundedOrderedConcurrentMap.map(
+            paths,
+            maxConcurrent: GitProcessAdmissionController.defaultPerRepositoryLimit
+        ) { path in
+            guard !Task.isCancelled, let status = try? await read(path) else { return nil }
+            return dirtyStatusDTO(status)
+        }
+    }
+
+    /// Read-only list and show results must still belong to the caller after graph I/O.
+    /// A committed visual update must keep its acknowledgement even after cancellation.
+    static func graphForReply(
+        persistedVisuals: Bool,
+        validate: (@MainActor () async throws -> Void)?,
+        load: @MainActor () async -> ToolResultDTOs.ManageWorktreeReplyDTO.GraphDTO?
+    ) async throws -> ToolResultDTOs.ManageWorktreeReplyDTO.GraphDTO? {
+        if persistedVisuals {
+            return Task.isCancelled ? nil : await load()
+        }
+        try Task.checkCancellation()
+        try await validate?()
+        let graph = await load()
+        try await validate?()
+        try Task.checkCancellation()
+        return graph
+    }
+
+    private nonisolated static func dirtyStatusDTO(
+        _ status: VCSWorkingStatus
+    ) -> ToolResultDTOs.ManageWorktreeReplyDTO.StatusDTO {
+        ToolResultDTOs.ManageWorktreeReplyDTO.StatusDTO(
             staged: status.staged.count,
             modified: status.modified.count,
             untracked: status.untracked.count,
@@ -1428,7 +1534,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         )
     }
 
-    private func visualDTO(_ identity: WorktreeVisualIdentity) -> ToolResultDTOs.ManageWorktreeReplyDTO.VisualIdentityDTO {
+    private nonisolated func visualDTO(_ identity: WorktreeVisualIdentity) -> ToolResultDTOs.ManageWorktreeReplyDTO.VisualIdentityDTO {
         ToolResultDTOs.ManageWorktreeReplyDTO.VisualIdentityDTO(
             label: identity.label,
             colorHex: identity.colorHex,
@@ -1617,15 +1723,5 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
 
     private func standardizedPath(_ path: String) -> String {
         (path as NSString).standardizingPath
-    }
-}
-
-private extension Sequence {
-    func asyncMap<T>(_ transform: (Element) async throws -> T) async throws -> [T] {
-        var values: [T] = []
-        for element in self {
-            try await values.append(transform(element))
-        }
-        return values
     }
 }

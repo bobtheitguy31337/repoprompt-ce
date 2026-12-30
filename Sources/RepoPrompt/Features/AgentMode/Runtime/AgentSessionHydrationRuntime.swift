@@ -1,15 +1,10 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 
-struct AgentPersistentBindingTransitionToken: Equatable {
-    let tabID: UUID
-    let sessionIdentity: ObjectIdentifier
-    let binding: AgentPersistentSessionBindingIdentity?
-    let transitionGeneration: UInt64
-    let sourceItemsRevision: Int
-
+extension AgentPersistentBindingTransitionToken {
     @MainActor
     func matches(_ session: AgentTabSession) -> Bool {
         session.tabID == tabID && ObjectIdentifier(session) == sessionIdentity
@@ -17,6 +12,11 @@ struct AgentPersistentBindingTransitionToken: Equatable {
             && session.bindingTransitionGeneration == transitionGeneration
             && session.sourceItemsRevision == sourceItemsRevision
     }
+}
+
+struct AgentPersistedHydrationCommitToken: Equatable {
+    let transition: AgentPersistentBindingTransitionToken
+    let requestedSessionID: UUID
 }
 
 /// Reads and commits persisted payloads for an exact runtime incarnation. Optional display
@@ -65,7 +65,7 @@ enum AgentSessionHydrationRuntime {
         case missing
         case failed(Error)
         case cancelled(Error?)
-        // Candidates only: the presenter must still own its exact presentation attempt.
+        // Candidates only: the caller checks its exact load operation before settling.
         case sourceSuperseded
         case localProjection(Error?)
         case obsolete
@@ -85,6 +85,11 @@ enum AgentSessionHydrationRuntime {
         else { return .obsolete }
         do {
             let payload = try await dataService.preparePersistedHydration(request)
+            if let entries = payload?.persistedSession.pendingComposerQueueRecovery,
+               entries.count == 1, entries.first?.workflowID != nil, attempt.ownsBinding, !Task.isCancelled
+            {
+                await AgentWorkflowStore.shared.waitForRefresh()
+            }
             guard attempt.ownsBinding else { return .obsolete }
             // Revision drift is interpreted before cancellation/nil. A cancelled drift keeps
             // the local projection without manufacturing a terminal restoration proof.
@@ -102,8 +107,8 @@ enum AgentSessionHydrationRuntime {
     }
 
     /// Commits only the original writer's terminal proof, before its compatibility latch.
-    /// Source supersession additionally requires the caller's current presentation-attempt
-    /// check; it alone may settle despite revision drift. This is not a retry or payload apply.
+    /// Source supersession also requires the caller's exact load operation. When presented,
+    /// the corresponding presentation attempt must still be current.
     @discardableResult
     static func settleTerminal(_ attempt: Attempt, reason: AgentSessionRestorationReadiness.Failure) -> Bool {
         let canSettle = reason == .sourceRevisionSuperseded
@@ -129,7 +134,14 @@ enum AgentSessionHydrationRuntime {
             session.recordRestorationAuthoritative(.persistedPayloadApplied)
             guard session.qualifiedRestorationReadiness.isAuthoritative else { return false }
             session.hasLoadedPersistedState = true
-            attempt.writer.scope.installedInteractions?.adoptReadyApprovalPayload(for: session)
+            let scope = attempt.writer.scope
+            scope.installedInteractions?.adoptReadyApprovalPayload(for: session)
+            if attempt.ownsBinding, session.oversight.periodicIdleWakeEnabled,
+               let runtime = scope.linkExecution,
+               let endpoint = runtime.agentSessionLinkObserverEndpoint(tabID: session.tabID)
+            {
+                runtime.agentSessionLinkReconcilePeriodicWake(for: endpoint)
+            }
             return true
         }
     }
@@ -209,6 +221,7 @@ enum AgentSessionHydrationRuntime {
         session.oversight.routineWakeIntervalEnabled = persisted.routineWakeIntervalEnabled
         session.oversight.routineWakeIntervalSeconds = AgentSessionLinkRoutineWakeInterval.normalized(persisted.routineWakeIntervalSeconds)
         session.oversight.periodicIdleWakeEnabled = persisted.periodicIdleWakeEnabled
+        session.oversight.periodicIdleWakeAllowsStandalone = persisted.periodicIdleWakeAllowsStandalone == true
         session.oversight.periodicIdleWakeIntervalSeconds = AgentSessionLinkPeriodicWakeInterval.normalized(persisted.periodicIdleWakeIntervalSeconds)
     }
 
@@ -219,6 +232,9 @@ enum AgentSessionHydrationRuntime {
         session.codexConversationID = persisted.codexConversationID
         session.codexRolloutPath = persisted.codexRolloutPath
         session.codexInstructionMode = persisted.codexInstructionMode
+        session.codexContextWindowSelectionRaw = persisted.codexContextWindowSelection
+        session.codexWindowResumeThreadID = session.matchingCodexWindowResumeThreadID(persisted.codexWindowResumeThreadID)
+        session.subscriptionAccountBinding = persisted.subscriptionAccountBinding
         session.providerCleanupHandle = persisted.resolvedProviderCleanupHandle
         session.codexModel = persisted.codexModel
         session.codexReasoningEffort = persisted.codexReasoningEffort
@@ -253,10 +269,33 @@ enum AgentSessionHydrationRuntime {
         session.setItemsSilently(payload.canonicalLiveItems, reason: .persistedSessionHydration)
         // Replacement may sanitize raw tool payloads. There is no suspension or competing
         // writer between it and this application of the matching prepared transcript.
-        AgentSessionTranscriptRuntime.apply(payload.builtPresentation, to: session)
+        // The prepared presentation was built from the restored fields and the import policy,
+        // not from the session's pre-hydration fields. A later mutation invalidates this proof.
+        let preparedSyncState: AgentDerivedTranscriptSyncState? = if payload.canReusePreparedTranscript {
+            .init(
+                sourceItemsRevision: session.sourceItemsRevision,
+                nextSequenceIndex: payload.transcript.nextSequenceIndex,
+                runState: payload.normalizedRunState,
+                selectedAgent: payload.normalizedSelection.agent,
+                hidePendingQuestionToolCall: payload.preparedWithPendingQuestionUI,
+                projectionProtection: payload.builtPresentation.projectionProtection
+            )
+        } else {
+            nil
+        }
+        AgentSessionTranscriptRuntime.apply(
+            payload.builtPresentation,
+            preparedHydrationSyncState: preparedSyncState,
+            to: session
+        )
+        if !payload.canReusePreparedTranscript {
+            session.derivedTranscriptSyncState = nil
+            session.displayProjectionSyncState = nil
+        }
         session.hasSentFirstMessage = payload.transcript.turns.contains { $0.request != nil }
         session.parentSessionID = persisted.parentSessionID
         session.createdByOverseerSessionID = persisted.createdByOverseerSessionID
+        session.ownedSubagentOf = persisted.ownedSubagentOf
         // The index wins when placement changed while the payload was being read.
         session.organizationalParentID = indexedPlacement?.organizationalParentID ?? persisted.organizationalParentID
         session.delegationScopeID = indexedPlacement?.delegationScopeID ?? persisted.delegationScopeID
@@ -314,12 +353,12 @@ enum AgentSessionHydrationRuntime {
             executionLocationFailure: persisted.pendingHandoffExecutionLocationFailure,
             providerSwitchDelivery: persisted.pendingHandoffProviderSwitchDelivery
         )
+        restoreCodexMetadata(from: persisted, to: session)
         session.selfCompactState = persisted.selfCompactState ?? .init()
         session.selfCompactPersistenceWarning = persisted.selfCompactPersistenceWarning
         session.contextWindowCapacity = persisted.contextWindowCapacity
         session.claudeWakeCompactionSpentConversation = persisted.claudeWakeCompactionSpentConversation
         session.claudeAutoCompactWindowTokens = nil
-        restoreCodexMetadata(from: persisted, to: session)
         switch session.selectedAgent {
         case .claudeCode, .claudeCodeGLM, .kimiCode, .customClaudeCompatible:
             session.contextCompactedAt = session.providerTokenUsageByTurn.last(where: { $0.contextCompacted })?.timestamp
@@ -347,6 +386,32 @@ enum AgentSessionHydrationRuntime {
         )
         if payload.needsReloadMigrationSave { session.isDirty = true }
         session.selectedClaudeEffortRaw = session.selectedAgent.usesClaudeTooling ? persisted.agentReasoningEffort : nil
+        guard attempt.ownsBinding else { return nil }
+        // A saved queue is editable recovery only. Reopening a session never schedules a send.
+        if var entries = payload.persistedSession.pendingComposerQueueRecovery, !entries.isEmpty,
+           session.pendingInstructions.isEmpty, session.composerState.recoveredQueue.isEmpty
+        {
+            let missing = payload.unavailableQueuedFiles
+            if !missing.isEmpty {
+                for index in entries.indices {
+                    entries[index].removeUnavailableFiles(missing)
+                }
+                entries.removeAll { $0.text.isEmpty && $0.attachments.isEmpty && $0.tags.isEmpty && $0.workflowID == nil }
+                session.attachmentNotice = (UUID(), "Could not restore \(missing.count) queued file(s). Reattach them before sending.")
+                session.isDirty = true
+            }
+            let workflow = entries.count == 1 && session.selectedWorkflow == nil ? entries.first?.workflowID.flatMap { id in
+                AgentWorkflowStore.shared.allWorkflows.first { $0.id == id }
+            } : nil
+            guard attempt.writer.scope.drafts.restoreRejectedSubmission(
+                session: session, draftText: entries.map { $0.reviewText(selecting: workflow?.id) }
+                    .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.joined(separator: "\n"),
+                attachments: entries.flatMap(\.attachments), taggedFiles: entries.flatMap(\.tags), workflow: workflow,
+                workflowMutationGeneration: session.userWorkflowSelectionMutationGeneration,
+                message: "Recovered queued messages for review"
+            ), attempt.ownsBinding else { return nil }
+            session.composerState.recoveredQueue = entries
+        }
         // No suspension separates currency verification and the full field application.
         // The caller retains this proof while completing synchronous provider repairs.
         return AppliedPayload(attempt: attempt)

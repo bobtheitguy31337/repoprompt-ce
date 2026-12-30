@@ -1,13 +1,10 @@
-import Combine
+import CoreFoundation
 import CoreServices
+import Cuchardet
 import Dispatch
 import Foundation
+import os
 import RepoPromptDomainRuntime
-#if DEBUG || EDIT_FLOW_PERF
-    import os
-#endif
-import CoreFoundation
-import Cuchardet
 import UniversalCharsetDetection
 #if os(macOS) || os(iOS) || os(tvOS) || os(watchOS)
     import Darwin
@@ -21,6 +18,28 @@ package enum FileSystemUncancellableMutation: Equatable {
     case move
     case delete
     case trash
+}
+
+/// RAII token for a `FileSystemService` change observer. Cancels automatically on `deinit`.
+package final class FileSystemChangeSubscription: Sendable {
+    private let onCancel: OSAllocatedUnfairLock<(@Sendable () -> Void)?>
+
+    fileprivate init(onCancel: @escaping @Sendable () -> Void) {
+        self.onCancel = OSAllocatedUnfairLock(initialState: onCancel)
+    }
+
+    package func cancel() {
+        let cancel = onCancel.withLock { handler -> (@Sendable () -> Void)? in
+            let current = handler
+            handler = nil
+            return current
+        }
+        cancel?()
+    }
+
+    deinit {
+        cancel()
+    }
 }
 
 /// Callback-owned invalidation that cannot be erased by a later actor stop/restart.
@@ -65,14 +84,6 @@ package final class FileSystemServiceFSEventRecoveryGate: @unchecked Sendable {
         lock.lock()
         handler = nil
         lock.unlock()
-    }
-
-    package func takeHandler() -> (@Sendable () -> Void)? {
-        lock.lock()
-        let handler = handler
-        self.handler = nil
-        lock.unlock()
-        return handler
     }
 
     package func acquirePublicationPermit() -> FileSystemServiceFSEventRecoveryPublicationPermit? {
@@ -157,11 +168,6 @@ package final class FileSystemServiceFSEventRecoverySignal: @unchecked Sendable 
 
     package func clear() {
         gate.clearHandler()
-    }
-
-    package func signalOnce() {
-        let handler = gate.takeHandler()
-        handler?()
     }
 }
 
@@ -322,6 +328,27 @@ package actor FileSystemService {
         #endif
     }
 
+    /// Subscriptions can be installed synchronously. Only the service actor publishes.
+    package nonisolated func subscribeToChanges(
+        _ handler: @escaping @Sendable (FileSystemDeltaPublication) -> Void
+    ) -> FileSystemChangeSubscription {
+        let id = UUID()
+        changeObservers.withLock { $0[id] = handler }
+        return FileSystemChangeSubscription { [weak self] in
+            _ = self?.changeObservers.withLock { $0.removeValue(forKey: id) }
+        }
+    }
+
+    private func notifyChangeObservers(_ publication: FileSystemDeltaPublication) {
+        // A callback can cancel another token or subscribe a new observer. Snapshot membership,
+        // then check each registration before invoking it outside the lock in this task's context.
+        let ids = changeObservers.withLock { Array($0.keys) }
+        for id in ids {
+            let handler = changeObservers.withLock { $0[id] }
+            handler?(publication)
+        }
+    }
+
     @discardableResult
     package func publishFileSystemDeltas(
         _ deltas: [FileSystemDelta],
@@ -373,14 +400,14 @@ package actor FileSystemService {
                 )
             )
             guard let publicationCorrelation else {
-                changePublisher.send(publication)
+                notifyChangeObservers(publication)
                 return servicePublicationSequence
             }
             EditFlowPerf.currentFileSystemPublicationCorrelationTaskLocal.withValue(publicationCorrelation) {
-                changePublisher.send(publication)
+                notifyChangeObservers(publication)
             }
         #else
-            changePublisher.send(publication)
+            notifyChangeObservers(publication)
         #endif
         return servicePublicationSequence
     }
@@ -452,7 +479,7 @@ package actor FileSystemService {
         package var createFileFallbackPOSIXFailureAfterOpenForTesting: (@Sendable (String) -> Int32)?
 
         /// Test-only replacement for the real Finder Trash operation.
-        package var moveItemToTrashIOForTesting: (@Sendable (URL) throws -> Void)?
+        package var moveItemToTrashIOForTesting: (@Sendable (URL) throws -> URL?)?
 
         package enum WatcherActivationFailurePoint {
             case streamCreation
@@ -505,7 +532,9 @@ package actor FileSystemService {
     package var nextFSEventStreamStartEventID: FSEventStreamEventId
 
     /// Publishes ordered delta envelopes whenever changes or watcher progress occur.
-    package var changePublisher = PassthroughSubject<FileSystemDeltaPublication, Never>()
+    private nonisolated let changeObservers = OSAllocatedUnfairLock(
+        initialState: [UUID: @Sendable (FileSystemDeltaPublication) -> Void]()
+    )
     package var nextServicePublicationSequence: UInt64 = 0
     package var lastServicePublicationSequence: UInt64 = 0
     package var lastPublishedWatcherAcceptedWatermark = FileSystemWatcherIngressMailbox.Watermark.zero
@@ -729,12 +758,6 @@ package actor FileSystemService {
             mutationIOWillExecuteHandler = handler
         }
 
-        package func setMutationWaiterWillRegisterHandlerForTesting(
-            _ handler: (@Sendable (FileSystemUncancellableMutation) async -> Void)?
-        ) {
-            mutationWaiterWillRegisterHandler = handler
-        }
-
         package func setCreateFileDataPreparationForTesting(
             _ preparation: (@Sendable (String) async throws -> Data)?
         ) {
@@ -757,42 +780,16 @@ package actor FileSystemService {
             createFileFallbackPOSIXFailureAfterOpenForTesting = handler
         }
 
-        package func setMoveItemToTrashIOForTesting(_ operation: (@Sendable (URL) throws -> Void)?) {
+        package func setMoveItemToTrashIOForTesting(_ operation: (@Sendable (URL) throws -> URL?)?) {
             moveItemToTrashIOForTesting = operation
-        }
-
-        package func setWorkspaceRootNamespaceEnumerationWillFinishHandlerForTesting(
-            _ handler: (@Sendable () async -> Void)?
-        ) {
-            workspaceRootNamespaceEnumerationWillFinishHandler = handler
-        }
-
-        package func setPendingIgnoreRulesRebuildCountForTesting(_ count: Int) {
-            pendingIgnoreRulesRebuildCount = count
         }
 
         package func pendingMutationWaiterCountForTesting() -> Int {
             mutationWaiters.count
         }
 
-        package func pendingInFlightMutationCountForTesting() -> Int {
-            inFlightMutations.count
-        }
-
-        package func pendingMutationDrainWaiterCountForTesting() -> Int {
-            mutationDrainWaiters.count
-        }
-
         package func mutationMonitorCompletionCountForTesting() -> Int {
             completedMutationMonitorCountForTesting
-        }
-
-        package func pendingMutationCompletionCountForTesting() -> Int {
-            mutationCompletionMailbox.count
-        }
-
-        package func pendingDeferredEditPublicationCountForTesting() -> Int {
-            deferredEditPublicationsByMutationID.count
         }
 
         /// Test-only initializer that allows injecting initial state

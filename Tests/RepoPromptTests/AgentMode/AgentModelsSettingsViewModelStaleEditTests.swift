@@ -1,4 +1,6 @@
 import Combine
+import Observation
+import os
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -62,6 +64,33 @@ final class AgentModelsSettingsViewModelStaleEditTests: XCTestCase {
             .global,
             "Rejection must resync the view model to the store."
         )
+    }
+
+    func testDeferredProfileRefreshKeepsAcceptedWorkspaceAcrossSwitch() async throws {
+        let fixture = try makeFixture()
+        let source = UUID()
+        fixture.store.setWorkspaceAgentModelsProfile(workspaceID: source, profile: AgentModelsSettingsProfile())
+        fixture.store.setWorkspaceAgentModelsInheritanceMode(workspaceID: source, mode: .useWorkspaceOverrides)
+        let center = NotificationCenter()
+        let viewModel = makeViewModel(fixture: fixture, workspaceID: source, notificationCenter: center)
+        let delivered = expectation(description: "Profile edit delivered after workspace switch")
+        var event: Notification?
+        let subscription = center.publisher(for: .recommendationsShouldRefresh)
+            .filter { $0.userInfo?["reason"] as? String == "agent_models.oracle_model" }
+            .sink {
+                event = $0
+                delivered.fulfill()
+            }
+        defer { withExtendedLifetime((viewModel, subscription)) {} }
+
+        viewModel.setOracleModel(raw: AIModel.gpt54.rawValue)
+        viewModel.updateWorkspaceContext(workspaceID: UUID(), workspaceName: "Destination")
+
+        await fulfillment(of: [delivered], timeout: 3)
+        let info = try XCTUnwrap(event?.userInfo)
+        XCTAssertEqual(info[AgentModelsSettingsNotification.scopeKey] as? String, AgentModelsSettingsNotification.Scope.workspace.rawValue)
+        XCTAssertEqual(info[AgentModelsSettingsNotification.workspaceIDKey] as? UUID, source)
+        XCTAssertEqual(info[AgentModelsSettingsNotification.sourceWorkspaceIDKey] as? UUID, source)
     }
 
     /// An index bounds-checked against the cached roster must never reach a shorter live roster.
@@ -289,25 +318,29 @@ final class AgentModelsSettingsViewModelStaleEditTests: XCTestCase {
             external.oracleReconciliationGuidance = dirty ? "second external rule" : "first external rule"
             fixture.store.setGlobalAgentModelsProfile(external, contextBuilderWriteIntent: .preserveExistingOwnership)
             let refreshed = expectation(description: "Profile notification delivered")
-            let observation = viewModel.$profileSnapshot.dropFirst().sink { _ in refreshed.fulfill() }
+            withObservationTracking {
+                _ = viewModel.profileSnapshot
+            } onChange: {
+                refreshed.fulfill()
+            }
             center.post(name: .agentModelsSettingsDidChange, object: nil)
             await fulfillment(of: [refreshed], timeout: 2)
-            observation.cancel()
             XCTAssertEqual(viewModel.oracleReconciliationGuidanceDraft, dirty ? "unsaved text" : "first external rule")
             XCTAssertEqual(viewModel.oracleGuidanceHasConflict, dirty)
             XCTAssertEqual(viewModel.isOracleGuidanceDraftDirty, dirty)
         }
     }
 
-    func testAcceptedGuidanceSaveCanRemainPendingInExistingPersistenceWarning() throws {
-        var failWrites = false
-        let fixture = try makeFixture(shouldFailSave: { failWrites })
+    func testAcceptedGuidanceSaveCanRemainPendingInExistingPersistenceWarning() async throws {
+        let failWrites = OSAllocatedUnfairLock(initialState: false)
+        let fixture = try makeFixture(shouldFailSave: { failWrites.withLock { $0 } })
         let viewModel = makeViewModel(fixture: fixture, workspaceID: nil)
         viewModel.oracleReconciliationGuidanceDraft = "pending save"
-        failWrites = true
-        XCTAssertTrue(viewModel.saveOracleReconciliationGuidanceDraft(), "Accepted in memory, not a durability receipt.")
-        XCTAssertEqual(fixture.store.persistenceBlockReason, .saveFailed)
+        failWrites.withLock { $0 = true }
+        XCTAssertTrue(viewModel.saveOracleReconciliationGuidanceDraft(), "The live edit should be accepted immediately.")
         XCTAssertEqual(fixture.store.globalAgentModelsProfile().oracleReconciliationGuidance, "pending save")
+        await fixture.store.settleDeferredProfileSavesForTermination()
+        XCTAssertEqual(fixture.store.persistenceBlockReason, .saveFailed)
         XCTAssertEqual(viewModel.oracleReconciliationGuidanceDraft, "pending save")
         XCTAssertFalse(viewModel.oracleGuidanceHasConflict)
     }
@@ -328,7 +361,7 @@ final class AgentModelsSettingsViewModelStaleEditTests: XCTestCase {
         )
     }
 
-    private func makeFixture(shouldFailSave: @escaping () -> Bool = { false }) throws -> (store: GlobalSettingsStore, apiSettings: APISettingsViewModel) {
+    private func makeFixture(shouldFailSave: @escaping @Sendable () -> Bool = { false }) throws -> (store: GlobalSettingsStore, apiSettings: APISettingsViewModel) {
         let temp = FileManager.default.temporaryDirectory
             .appendingPathComponent("AgentModelsSettingsViewModelStaleEditTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
@@ -343,18 +376,98 @@ final class AgentModelsSettingsViewModelStaleEditTests: XCTestCase {
             defaults: defaults,
             fileStore: GlobalSettingsFileStore(
                 fileURL: temp.appendingPathComponent("Settings/globalSettings.json"),
-                atomicWriter: { data, url in
+                atomicWriter: { @Sendable data, url in
                     if shouldFailSave() { throw CocoaError(.fileWriteUnknown) }
                     try data.write(to: url, options: .atomic)
                 }
             )
         )
+        addTeardownBlock { await store.settleDeferredProfileSavesForTermination() }
         let keyManager = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
         let apiSettings = APISettingsViewModel(
             aiQueriesService: AIQueriesService(keyManager: keyManager),
             keyManager: keyManager,
-            loadStoredDataOnInit: false
+            loadStoredDataOnInit: false,
+            antigravityRuntimeInstalledProvider: { false },
+            antigravityCLIInstalledProvider: { false },
+            devinRuntimeInstalledProvider: { false }
         )
         return (store, apiSettings)
+    }
+
+    func testReloadOfMatchingExternalEditClearsObservedDraftFlags() throws {
+        let fixture = try makeFixture()
+        let workspaceID = UUID()
+        let viewModel = makeViewModel(fixture: fixture, workspaceID: workspaceID)
+        viewModel.oracleReconciliationGuidanceDraft = "same Oracle text"
+        viewModel.repromptGuidanceDraft = "same re-prompt text"
+
+        var external = fixture.store.globalAgentModelsProfile()
+        external.oracleReconciliationGuidance = viewModel.oracleReconciliationGuidanceDraft
+        external.agentRepromptGuidance = viewModel.repromptGuidanceDraft
+        fixture.store.setGlobalAgentModelsProfile(external, contextBuilderWriteIntent: .preserveExistingOwnership)
+        viewModel.updateWorkspaceContext(workspaceID: workspaceID, workspaceName: "Renamed")
+        XCTAssertEqual(viewModel.profileSnapshot, external)
+
+        /// Track each control independently when only the draft baseline changes.
+        func observe(_ flag: KeyPath<AgentModelsSettingsViewModel, Bool>) -> OSAllocatedUnfairLock<Bool> {
+            let changed = OSAllocatedUnfairLock(initialState: false)
+            withObservationTracking {
+                XCTAssertTrue(viewModel[keyPath: flag])
+            } onChange: {
+                changed.withLock { $0 = true }
+            }
+            return changed
+        }
+
+        let oracleConflict = observe(\.oracleGuidanceHasConflict)
+        let oracleDirty = observe(\.isOracleGuidanceDraftDirty)
+        let repromptConflict = observe(\.repromptDraftHasConflict)
+        let repromptDirty = observe(\.isRepromptDraftDirty)
+        viewModel.reloadOracleReconciliationGuidanceDraft()
+        XCTAssertTrue(oracleConflict.withLock { $0 })
+        XCTAssertTrue(oracleDirty.withLock { $0 })
+        XCTAssertFalse(viewModel.oracleGuidanceHasConflict)
+        XCTAssertFalse(viewModel.isOracleGuidanceDraftDirty)
+        XCTAssertTrue(viewModel.repromptDraftHasConflict)
+
+        viewModel.reloadRepromptDraft()
+        XCTAssertTrue(repromptConflict.withLock { $0 })
+        XCTAssertTrue(repromptDirty.withLock { $0 })
+        XCTAssertFalse(viewModel.repromptDraftHasConflict)
+        XCTAssertFalse(viewModel.isRepromptDraftDirty)
+        XCTAssertEqual(fixture.store.globalAgentModelsProfile(), external)
+    }
+
+    func testDraftEditsDoNotInvalidateProfileSnapshotObservers() throws {
+        let fixture = try makeFixture()
+        let viewModel = makeViewModel(fixture: fixture, workspaceID: nil)
+
+        let profileChanged = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = viewModel.profileSnapshot
+        } onChange: {
+            profileChanged.withLock { $0 += 1 }
+        }
+
+        viewModel.repromptGuidanceDraft = "new draft guidance"
+        viewModel.repromptModelDraft = "claude-sonnet-4-5"
+        viewModel.oracleReconciliationGuidanceDraft = "oracle draft"
+        XCTAssertEqual(
+            profileChanged.withLock { $0 },
+            0,
+            "Editing reprompt or oracle draft fields must not invalidate profileSnapshot observers"
+        )
+
+        let dirtyChanged = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            XCTAssertTrue(viewModel.isOracleGuidanceDraftDirty)
+        } onChange: {
+            dirtyChanged.withLock { $0 = true }
+        }
+        XCTAssertTrue(viewModel.saveOracleReconciliationGuidanceDraft())
+        XCTAssertEqual(profileChanged.withLock { $0 }, 1)
+        XCTAssertTrue(dirtyChanged.withLock { $0 })
+        XCTAssertFalse(viewModel.isOracleGuidanceDraftDirty)
     }
 }

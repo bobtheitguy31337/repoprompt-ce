@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 
@@ -17,6 +18,7 @@ extension AgentSessionLinkExecutionRuntime {
     struct ManagedInputEnvironment {
         let workspaceID: UUID?
         let resourcesAreCurrent: @MainActor () -> Bool
+        let externalInputFence: AgentProviderLaunchInput.DispatchFence?
         let settings: GlobalSettingsStore
         let tools: MCPToolExecutionRuntime
         let validateResources: @MainActor (AgentSessionRuntimeStore.Command?) async -> Bool
@@ -25,17 +27,34 @@ extension AgentSessionLinkExecutionRuntime {
         init(
             workspaceID: UUID?, resourcesAreCurrent: @escaping @MainActor () -> Bool,
             settings: GlobalSettingsStore, tools: MCPToolExecutionRuntime,
+            externalInputFence: AgentProviderLaunchInput.DispatchFence? = nil,
             validateResources: (@MainActor (AgentSessionRuntimeStore.Command?) async -> Bool)? = nil,
             captureProviderLaunchInput: @escaping @MainActor (AgentSessionRuntimeStore.Command) async throws -> AgentProviderLaunchInput? = { _ in nil }
         ) {
             self.workspaceID = workspaceID
             self.resourcesAreCurrent = resourcesAreCurrent
+            self.externalInputFence = externalInputFence
             self.settings = settings
             self.tools = tools
             // Legacy resources are synchronously borrowed. Canonical host composition supplies
             // the real asynchronous lease check, followed by its synchronous activation fence.
             self.validateResources = validateResources ?? { _ in resourcesAreCurrent() }
             self.captureProviderLaunchInput = captureProviderLaunchInput
+        }
+
+        @MainActor
+        func requiring(_ routeIsCurrent: @escaping AgentDispatchCondition) -> Self {
+            Self(
+                workspaceID: workspaceID,
+                resourcesAreCurrent: { resourcesAreCurrent() && routeIsCurrent() },
+                settings: settings, tools: tools,
+                externalInputFence: AgentProviderLaunchInput.DispatchFence(routeIsCurrent),
+                validateResources: { command in
+                    guard routeIsCurrent(), await validateResources(command) else { return false }
+                    return routeIsCurrent()
+                },
+                captureProviderLaunchInput: captureProviderLaunchInput
+            )
         }
     }
 
@@ -55,7 +74,7 @@ extension AgentSessionLinkExecutionRuntime {
         let pendingPromptExists = session.pendingApplyEditsReview != nil
             || scope?.mcp.mcpPendingInteraction(for: session).map { $0.kind != .instruction } == true
         return AgentSessionLinkSteerAdmission.evaluate(
-            readiness: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+            readiness: AgentSessionLinkDeliveryReadiness.snapshot(
                 session: session,
                 endpointMatchesGrant: liveness.targetEndpointIsLive,
                 isClosing: liveness.targetWindowIsClosing
@@ -194,7 +213,8 @@ extension AgentSessionLinkExecutionRuntime {
             candidate: candidate,
             providerText: envelope,
             attribution: managedRequest.attribution,
-            sink: sink
+            sink: sink,
+            liveness: liveness
         )
         let acceptedAt = Date()
         guard submitNoncomposerSteer(

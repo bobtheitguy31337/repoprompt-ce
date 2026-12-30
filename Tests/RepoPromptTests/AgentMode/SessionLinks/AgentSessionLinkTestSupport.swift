@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import XCTest
@@ -142,6 +143,27 @@ final class TestReleaseFence: @unchecked Sendable {
         condition.lock()
         defer { condition.unlock() }
         return entered
+    }
+}
+
+/// Single-write fixtures have neither a permission store nor a transport retry.
+/// Production controllers must implement both steps of prepared dispatch.
+extension CodexSessionControlling {
+    func prepareUserTurnPermissions() async {}
+
+    func startUserTurnWithPreparedPermissions(
+        text: String,
+        attachments: [AgentFileAttachment],
+        model: String?,
+        reasoningEffort: String?,
+        serviceTier: String?,
+        isolation _: isolated (any Actor)?,
+        retryText _: () throws -> String?
+    ) async throws -> CodexTurnStartReceipt {
+        try await startUserTurn(
+            text: text, attachments: attachments, model: model,
+            reasoningEffort: reasoningEffort, serviceTier: serviceTier
+        )
     }
 }
 
@@ -313,16 +335,19 @@ final class LifecycleNoopCodexController: CodexSessionControllerTurnDispatchTest
     private let recorder: LifecycleRecorder
     private let resumeGate: TestReleaseFence?
     private let snapshotLatestTurnStatus: CodexNativeSessionController.TurnStatus?
+    private let shutdownDelay: Duration?
     private(set) var hasActiveThread = false
 
     init(
         recorder: LifecycleRecorder,
         resumeGate: TestReleaseFence? = nil,
-        snapshotLatestTurnStatus: CodexNativeSessionController.TurnStatus? = nil
+        snapshotLatestTurnStatus: CodexNativeSessionController.TurnStatus? = nil,
+        shutdownDelay: Duration? = nil
     ) {
         self.recorder = recorder
         self.resumeGate = resumeGate
         self.snapshotLatestTurnStatus = snapshotLatestTurnStatus
+        self.shutdownDelay = shutdownDelay
     }
 
     var events: AsyncStream<CodexNativeSessionController.Event> {
@@ -444,6 +469,10 @@ final class LifecycleNoopCodexController: CodexSessionControllerTurnDispatchTest
     }
 
     func shutdown() async {
+        if let shutdownDelay {
+            recorder.record("codex:shutdown-start")
+            try? await Task.sleep(for: shutdownDelay)
+        }
         recorder.record("codex:shutdown")
     }
 

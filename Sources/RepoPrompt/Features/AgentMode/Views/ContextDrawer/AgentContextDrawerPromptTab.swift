@@ -1,3 +1,4 @@
+import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import RepoPromptSettingsCore
 import RepoPromptVCS
@@ -5,13 +6,13 @@ import RepoPromptWorkspaceContext
 import SwiftUI
 
 struct AgentContextDrawerPromptTab: View, AgentContextDrawerModelRefreshing {
-    @ObservedObject var promptManager: PromptViewModel
-    @ObservedObject var modelCoordinator: AgentSelectedFilesModelCoordinator
+    @Bindable var promptManager: PromptViewModel
+    let modelCoordinator: AgentSelectedFilesModelCoordinator
     let exportContext: AgentContextExportViewContext
     let renderSnapshot: AgentContextExportRenderSnapshot
     let isSwitchBlankingSelectedFiles: Bool
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
     @State private var copyStatus: CopyStatus = .idle
     @State private var fullContextCopyGeneration: UInt = 0
     @State private var showCopyError = false
@@ -63,10 +64,6 @@ struct AgentContextDrawerPromptTab: View, AgentContextDrawerModelRefreshing {
         PresetPresentation(id: BuiltInCopyPresets.manual.id, label: "Manual", icon: "slider.horizontal.3")
     ]
 
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
-
     var body: some View {
         let state = makeRenderState()
 
@@ -83,13 +80,14 @@ struct AgentContextDrawerPromptTab: View, AgentContextDrawerModelRefreshing {
             .padding(.vertical, 16)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .onAppear {
-            refreshIfNeeded()
-        }
+        .onAppear { refreshIfNeeded() }
         .onDisappear {
             if !isSwitchBlankingSelectedFiles {
                 modelCoordinator.cancelLoading(keepLoadedModel: true)
             }
+        }
+        .onChange(of: showCodeMapButtons, initial: true) { _, shown in
+            if !shown { showCodeMapPopover = false }
         }
         .onReceive(exportContext.selectionChangesPublisher) { change in
             guard !isSwitchBlankingSelectedFiles else { return }
@@ -133,6 +131,10 @@ struct AgentContextDrawerPromptTab: View, AgentContextDrawerModelRefreshing {
                 }
             )
         }
+    }
+
+    private var showCodeMapButtons: Bool {
+        OptionalToolbarButton.codeMaps.isVisible(in: GlobalSettingsStore.shared.shownOptionalToolbarButtons)
     }
 
     var isContextModelRefreshBlanked: Bool {
@@ -211,7 +213,9 @@ struct AgentContextDrawerPromptTab: View, AgentContextDrawerModelRefreshing {
                 copyPresetButton(state)
                 promptsButton(state)
                 fileTreeButton(state)
-                codeMapButton(state)
+                if showCodeMapButtons {
+                    codeMapButton(state)
+                }
                 gitButton(state)
                 copyButtonGridCell(state)
             }
@@ -591,7 +595,7 @@ struct AgentContextDrawerPromptTab: View, AgentContextDrawerModelRefreshing {
         case .some(.codeReview):
             "Review handoff with selected git diff context."
         case .some(.manual):
-            "Use the current manual File Tree, Code Map, Git, and Prompt controls."
+            "Use the current manual File Tree, Code Map, Git, and Prompt settings."
         case .some(.diffFollowUp):
             "Git-focused follow-up context."
         case nil:
@@ -659,17 +663,6 @@ struct AgentContextDrawerPromptTab: View, AgentContextDrawerModelRefreshing {
             "Selected"
         case .complete:
             "All"
-        }
-    }
-
-    private func gitCaption(_ inclusion: GitInclusion) -> String {
-        switch inclusion {
-        case .none:
-            "Do not include git diff context"
-        case .selected:
-            "Include selected git diff context"
-        case .complete:
-            "Include the complete git diff"
         }
     }
 
@@ -834,7 +827,7 @@ struct AgentContextDrawerPromptTab: View, AgentContextDrawerModelRefreshing {
 }
 
 private struct AgentContextDrawerGitPopover: View {
-    @ObservedObject var gitViewModel: GitViewModel
+    @Bindable var gitViewModel: GitViewModel
     let currentInclusion: GitInclusion
     let fontPreset: FontScalePreset
     let onInclusionChange: (GitInclusion) -> Void
@@ -1131,7 +1124,7 @@ private struct AgentContextDrawerGitPopover: View {
 }
 
 private struct GitSearchField: View {
-    @ObservedObject var gitViewModel: GitViewModel
+    @Bindable var gitViewModel: GitViewModel
     let fontPreset: FontScalePreset
 
     var body: some View {
@@ -1161,7 +1154,7 @@ private struct GitSearchField: View {
 }
 
 private struct AgentContextDrawerGitFileRow: View {
-    @ObservedObject var gitViewModel: GitViewModel
+    let gitViewModel: GitViewModel
     let file: VCSUncommittedFile
     let fontPreset: FontScalePreset
 

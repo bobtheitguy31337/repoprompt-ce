@@ -17,7 +17,7 @@ import Logging
 import RepoPromptShared
 
 #if DEBUG
-    private var bootstrapSocketServerDebugLoggingEnabled = ProcessInfo.processInfo.environment["REPOPROMPT_MCP_DEBUG"] == "1"
+    private let bootstrapSocketServerDebugLoggingEnabled = ProcessInfo.processInfo.environment["REPOPROMPT_MCP_DEBUG"] == "1"
     private func bootstrapSocketServerLog(_ message: @autoclosure () -> String) {
         guard bootstrapSocketServerDebugLoggingEnabled else { return }
         print("[BootstrapSocketServer] \(message())")
@@ -34,7 +34,7 @@ import RepoPromptShared
 /// Lock-protected ownership wrapper for accepted sockets that are still in the
 /// bootstrap handshake. Blocking handshake reads run outside actor isolation,
 /// while stop() must be able to invalidate and close these sockets immediately.
-private final class BootstrapHandshakeSocket: @unchecked Sendable {
+final class BootstrapHandshakeSocket: @unchecked Sendable {
     private enum Ownership: Equatable {
         case serverOwnedOpen
         case serverOwnedClosing
@@ -49,7 +49,7 @@ private final class BootstrapHandshakeSocket: @unchecked Sendable {
     private var activeIOLeases = 0
     private var shutdownInProgress = false
     #if DEBUG
-        private let debugBeforeInitiatingShutdown: (() -> Void)?
+        private let debugBeforeInitiatingShutdown: (@Sendable () -> Void)?
     #endif
 
     init(fd: Int32) {
@@ -60,7 +60,7 @@ private final class BootstrapHandshakeSocket: @unchecked Sendable {
     }
 
     #if DEBUG
-        init(fd: Int32, debugBeforeInitiatingShutdown: @escaping () -> Void) {
+        init(fd: Int32, debugBeforeInitiatingShutdown: @escaping @Sendable () -> Void) {
             self.fd = fd
             self.debugBeforeInitiatingShutdown = debugBeforeInitiatingShutdown
         }
@@ -163,13 +163,15 @@ private final class BootstrapHandshakeSocket: @unchecked Sendable {
 /// `claimedPID` is handshake metadata used only for compatibility admission heuristics and diagnostics.
 /// `observedKernelPID` is obtained from LOCAL_PEERPID and is the only PID eligible for principal verification.
 package struct BootstrapClientProcessIdentity: Equatable, Sendable {
-    package init(claimedPID: Int, observedKernelPID: Int?) {
+    package init(claimedPID: Int, observedKernelPID: Int?, runBindingTicket: String? = nil) {
         self.claimedPID = claimedPID
         self.observedKernelPID = observedKernelPID
+        self.runBindingTicket = MCPBootstrapProtocol.sanitizedRunBindingTicket(runBindingTicket)
     }
 
     package let claimedPID: Int
     package let observedKernelPID: Int?
+    package let runBindingTicket: String?
 
     package var admissionPID: Int {
         observedKernelPID ?? claimedPID
@@ -425,106 +427,6 @@ package actor BootstrapSocketServer {
     package func isListening() -> Bool {
         isRunning && listenFD >= 0
     }
-
-    #if DEBUG
-        package struct DebugHandshakeIOLeaseShutdownRaceResult {
-            package let remainedOpenUntilInitiatingShutdown: Bool
-            package let closedAfterShutdownFinished: Bool
-            package let peerObservedEOF: Bool
-        }
-
-        package enum DebugHandshakeIOLeaseShutdownRaceError: Error {
-            case socketPairCreationFailed(errno: Int32)
-            case timedOut(phase: String)
-        }
-
-        package func debugListenerHasCloseOnExec() -> Bool? {
-            guard isRunning, listenFD >= 0 else { return nil }
-            let flags = fcntl(listenFD, F_GETFD)
-            guard flags >= 0 else { return false }
-            return (flags & FD_CLOEXEC) != 0
-        }
-
-        nonisolated static func debugExerciseHandshakeIOLeaseReleaseRacingShutdown() throws -> DebugHandshakeIOLeaseShutdownRaceResult {
-            var descriptors = [Int32](repeating: -1, count: 2)
-            guard Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors) == 0 else {
-                throw DebugHandshakeIOLeaseShutdownRaceError.socketPairCreationFailed(errno: errno)
-            }
-            let workerGroup = DispatchGroup()
-            let leaseStarted = DispatchSemaphore(value: 0)
-            let releaseLease = DispatchSemaphore(value: 0)
-            let leaseFinished = DispatchSemaphore(value: 0)
-            let initiatingShutdown = DispatchSemaphore(value: 0)
-            let continueShutdown = DispatchSemaphore(value: 0)
-            let shutdownFinished = DispatchSemaphore(value: 0)
-            defer {
-                releaseLease.signal()
-                continueShutdown.signal()
-                if workerGroup.wait(timeout: .now() + 2) == .success {
-                    if fcntl(descriptors[0], F_GETFD) >= 0 {
-                        Darwin.close(descriptors[0])
-                    }
-                    if fcntl(descriptors[1], F_GETFD) >= 0 {
-                        Darwin.close(descriptors[1])
-                    }
-                }
-            }
-
-            let handshakeSocket = BootstrapHandshakeSocket(
-                fd: descriptors[0],
-                debugBeforeInitiatingShutdown: {
-                    initiatingShutdown.signal()
-                    continueShutdown.wait()
-                }
-            )
-            workerGroup.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
-                defer { workerGroup.leave() }
-                _ = handshakeSocket.withServerOwnedIOLease { _ in
-                    leaseStarted.signal()
-                    releaseLease.wait()
-                }
-                leaseFinished.signal()
-            }
-            try debugWait(leaseStarted, phase: "lease start")
-
-            workerGroup.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
-                defer { workerGroup.leave() }
-                handshakeSocket.shutdownAndCloseIfServerOwned()
-                shutdownFinished.signal()
-            }
-            try debugWait(initiatingShutdown, phase: "shutdown initiation")
-
-            releaseLease.signal()
-            try debugWait(leaseFinished, phase: "lease release")
-            let remainedOpenUntilInitiatingShutdown = fcntl(descriptors[0], F_GETFD) >= 0
-
-            continueShutdown.signal()
-            try debugWait(shutdownFinished, phase: "shutdown finish")
-            errno = 0
-            let closedAfterShutdownFinished = fcntl(descriptors[0], F_GETFD) == -1 && errno == EBADF
-            let peerObservedEOF = debugPeerObservedEOF(on: descriptors[1])
-            return .init(
-                remainedOpenUntilInitiatingShutdown: remainedOpenUntilInitiatingShutdown,
-                closedAfterShutdownFinished: closedAfterShutdownFinished,
-                peerObservedEOF: peerObservedEOF
-            )
-        }
-
-        private nonisolated static func debugWait(_ semaphore: DispatchSemaphore, phase: String) throws {
-            guard semaphore.wait(timeout: .now() + 2) == .success else {
-                throw DebugHandshakeIOLeaseShutdownRaceError.timedOut(phase: phase)
-            }
-        }
-
-        private nonisolated static func debugPeerObservedEOF(on fd: Int32) -> Bool {
-            var descriptor = pollfd(fd: fd, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0)
-            guard Darwin.poll(&descriptor, 1, 2000) > 0 else { return false }
-            var byte: UInt8 = 0
-            return Darwin.recv(fd, &byte, 1, Int32(MSG_PEEK | MSG_DONTWAIT)) == 0
-        }
-    #endif
 
     /// Stops the bootstrap socket server.
     package func stop() {
@@ -834,9 +736,25 @@ package actor BootstrapSocketServer {
 
         guard isActiveHandshake(handshakeSocket, generation: generation) else { return }
 
+        // Validate protocol version (accepts both legacy v2 and run-binding ticket v3).
+        guard MCPBootstrapProtocol.supports(request.protocolVersion) else {
+            logger.warning("BootstrapSocketServer: protocol version mismatch (got \(request.protocolVersion), supported \(MCPBootstrapProtocol.supportedVersions))")
+            _ = await sendResponseAsync(.rejected(reason: "Protocol version mismatch", errorCode: "protocol_version_mismatch"), to: handshakeSocket)
+            return
+        }
+
+        guard request.hasValidRunBinding else {
+            _ = await sendResponseAsync(
+                .rejected(reason: "Invalid run binding", errorCode: "invalid_run_binding_ticket"),
+                to: handshakeSocket
+            )
+            return
+        }
+
         let processIdentity = BootstrapClientProcessIdentity(
             claimedPID: request.clientPid,
-            observedKernelPID: peerPIDResolver(clientFD)
+            observedKernelPID: peerPIDResolver(clientFD),
+            runBindingTicket: request.runBindingTicket
         )
         if let observedKernelPID = processIdentity.observedKernelPID,
            observedKernelPID != processIdentity.claimedPID
@@ -847,13 +765,6 @@ package actor BootstrapSocketServer {
         }
 
         bootstrapSocketServerLog("BootstrapSocketServer: handshake from '\(request.clientName ?? "unknown")' session=\(request.sessionToken.prefix(8))...")
-
-        // Validate protocol version
-        guard request.protocolVersion == MCPBootstrapProtocol.currentVersion else {
-            logger.warning("BootstrapSocketServer: protocol version mismatch (got \(request.protocolVersion), expected \(MCPBootstrapProtocol.currentVersion))")
-            _ = await sendResponseAsync(.rejected(reason: "Protocol version mismatch", errorCode: "protocol_version_mismatch"), to: handshakeSocket)
-            return
-        }
 
         // Invoke callback to let the app connection host decide
         guard let handler = onNewConnection else {
@@ -906,7 +817,12 @@ package actor BootstrapSocketServer {
 
             // CRITICAL: Send accepted response BEFORE starting MCP server
             // This ensures CLI receives "accepted" before we start reading MCP messages
-            let writeOk = await sendResponseAsync(.accepted(), to: handshakeSocket)
+            let agentsMapVersion = request.clientName == AgentsMapDirectSend.clientName ? 1 : nil
+            let externalVersion = request.clientName == ExternalClientSend.clientName ? 1 : nil
+            let writeOk = await sendResponseAsync(
+                .accepted(agentsMapDirectSendVersion: agentsMapVersion, externalClientSendVersion: externalVersion),
+                to: handshakeSocket
+            )
             guard writeOk, isActiveHandshake(handshakeSocket, generation: generation) else {
                 logger.error("BootstrapSocketServer: failed or aborted accepted response for fd \(clientFD)")
                 await abortAcceptedAdmissionIfNeeded(admission)
@@ -956,8 +872,10 @@ package actor BootstrapSocketServer {
     ) async -> MCPBootstrapRequest? {
         #if DEBUG
             let observer = debugHandshakeReadObserver
-            let beforePoll: (@Sendable () -> Void)? = debugBeforeHandshakePoll.map { hook in
-                { hook(handshakeID) }
+            let beforePoll: (@Sendable () -> Void)? = if let hook = debugBeforeHandshakePoll {
+                { @Sendable in hook(handshakeID) }
+            } else {
+                nil
             }
         #else
             let beforePoll: (@Sendable () -> Void)? = nil

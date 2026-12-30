@@ -87,6 +87,26 @@ final class WorkspaceContextRootLifetimeToken: @unchecked Sendable {
         valid = false
         lock.unlock()
     }
+
+    static func performIfAllCurrent(
+        _ tokens: [WorkspaceContextRootLifetimeToken],
+        operation: () -> Void
+    ) -> Bool {
+        var lockedCount = 0
+        defer {
+            while lockedCount > 0 {
+                lockedCount -= 1
+                tokens[lockedCount].lock.unlock()
+            }
+        }
+        for token in tokens {
+            token.lock.lock()
+            lockedCount += 1
+            guard token.valid else { return false }
+        }
+        operation()
+        return true
+    }
 }
 
 package enum WorkspaceRootSeedDeltaCompatibilitySource: String, CaseIterable, Hashable {
@@ -211,15 +231,6 @@ package struct WorkspaceRootSeedCompatibilityKey: Hashable {
                 ? .sameExcludedFromDeltaCompatibility
                 : .differentExcludedFromDeltaCompatibility
         )
-    }
-
-    /// Delta reuse deliberately excludes the committed tree object from compatibility.
-    /// The planner proves that difference with a bounded tree-to-tree delta; every policy,
-    /// prefix, repository, and matcher field must still match exactly.
-    func isDeltaCompatible(with other: Self) -> Bool {
-        Self.deltaCompatibilityFieldEvaluations(base: other, target: self).allSatisfy {
-            $0.decision == .match
-        }
     }
 
     private static func deltaCompatibilityFieldEvaluations(

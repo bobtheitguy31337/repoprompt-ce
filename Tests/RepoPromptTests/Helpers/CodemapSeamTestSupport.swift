@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 @testable import RepoPromptApp
 import RepoPromptPersistence
+import RepoPromptVCS
 @testable import RepoPromptWorkspaceContext
 
 final class CodemapRuntimeTracker: @unchecked Sendable {
@@ -69,7 +70,7 @@ final class CodemapStoreFixture: @unchecked Sendable {
         enginePolicy: WorkspaceCodemapBindingEnginePolicy = .default,
         engineHooks: WorkspaceCodemapBindingEngineHooks = .none,
         catalogTransform: @escaping @Sendable (WorkspaceCodemapBindingCatalogClient) -> WorkspaceCodemapBindingCatalogClient = { $0 },
-        manifestStoreHooks: CodeMapRootManifestStoreHooks = .none,
+        manifestStoreHooks: any CodeMapRootManifestStoreHooks = DefaultCodeMapRootManifestStoreHooks(),
         globalCodeMapsDisabled: @escaping @Sendable () async -> Bool = { false },
         graphPullPause: WorkspaceCodemapGraphPullPause = .production,
         overlay: WorkspaceCodemapLiveOverlay = WorkspaceCodemapLiveOverlay(),

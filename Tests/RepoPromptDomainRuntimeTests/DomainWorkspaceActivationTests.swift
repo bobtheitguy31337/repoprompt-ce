@@ -377,6 +377,261 @@ final class DomainWorkspaceActivationTests: XCTestCase {
         }
     #endif
 
+    func testSavingWorkspaceColorPreservesExecutionRevisionUntilRootsChange() async throws {
+        let fixture = try ActivationFixture()
+        defer { fixture.remove() }
+        let authority = fixture.authority()
+        let original = try fixture.document(name: "Workspace", repoPaths: [fixture.root.path])
+        let created = await authority.execute(.init(
+            operationID: UUID(), origin: .appPresentation(windowID: 1), command: .createWorkspace(original)
+        ))
+        XCTAssertEqual(created.disposition, .applied)
+        let baseline = try XCTUnwrap(created.workspace)
+
+        let colored = try fixture.document(name: "Workspace", repoPaths: [fixture.root.path], color: "blue")
+        let appliedColor = await authority.execute(.init(
+            operationID: UUID(), expectedWorkspaceRevision: baseline.revisions.workingRevision,
+            conflictRecoveryPolicy: .failClosed, origin: .appPresentation(windowID: 1),
+            command: .replaceWorkingDocument(colored)
+        ))
+        XCTAssertEqual(appliedColor.disposition, .applied)
+        let savedColor = await authority.execute(.init(
+            operationID: UUID(), expectedWorkspaceRevision: appliedColor.after?.workingRevision,
+            conflictRecoveryPolicy: .failClosed, origin: .appPresentation(windowID: 1),
+            command: .saveWorkspaceDocument(workspaceID: fixture.workspaceID)
+        ))
+        XCTAssertEqual(savedColor.disposition, .applied)
+        let saved = try XCTUnwrap(savedColor.workspace)
+        XCTAssertNil(saved.revisions.dirtyRevision)
+        XCTAssertGreaterThan(saved.revisions.workingRevision, baseline.revisions.workingRevision)
+        XCTAssertEqual(try Data(contentsOf: original.fileURL), colored.documentBytes)
+        XCTAssertNotEqual(saved.document.contentDigest, baseline.document.contentDigest)
+        XCTAssertEqual(saved.document.executionContentDigest, baseline.document.executionContentDigest)
+        XCTAssertEqual(saved.executionRevision, baseline.executionRevision)
+
+        let withoutRoots = try fixture.document(name: "Workspace", color: "blue")
+        let removedRoots = await authority.execute(.init(
+            operationID: UUID(), expectedWorkspaceRevision: saved.revisions.workingRevision,
+            conflictRecoveryPolicy: .failClosed, origin: .appPresentation(windowID: 1),
+            command: .replaceWorkingDocument(withoutRoots)
+        ))
+        XCTAssertEqual(removedRoots.disposition, .applied)
+        let edited = try XCTUnwrap(removedRoots.workspace)
+        XCTAssertNotEqual(edited.document.executionContentDigest, saved.document.executionContentDigest)
+        XCTAssertGreaterThan(edited.executionRevision, saved.executionRevision)
+    }
+
+    func testActiveAndStashedTabColorsDoNotChangeExecutionContent() throws {
+        let url = URL(fileURLWithPath: "/tmp/session-colors.json")
+        let workspaceID = UUID()
+        let tabID = UUID()
+        let stashID = UUID()
+        let archivedID = UUID()
+        func document(active: String? = nil, stashed: String? = nil, prompt: String = "Saved") throws -> DomainWorkspaceDocument {
+            var tab: [String: Any] = ["id": tabID.uuidString, "promptText": "Active"]
+            var archived: [String: Any] = ["id": archivedID.uuidString, "promptText": prompt]
+            if let active { tab["color"] = active }
+            if let stashed { archived["color"] = stashed }
+            let object: [String: Any] = [
+                "id": workspaceID.uuidString, "name": "Colors", "repoPaths": [],
+                "composeTabs": [tab], "stashedTabs": [["id": stashID.uuidString, "tab": archived]]
+            ]
+            let bytes = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+            return try DomainWorkspaceDocument.decode(documentBytes: bytes, fileURL: url)
+        }
+
+        let baseline = try document()
+        for colored in try [document(active: "blue"), document(stashed: "future-id")] {
+            XCTAssertNotEqual(colored.contentDigest, baseline.contentDigest)
+            XCTAssertEqual(colored.executionContentDigest, baseline.executionContentDigest)
+        }
+        XCTAssertNotEqual(try document(stashed: "teal", prompt: "Changed").executionContentDigest, baseline.executionContentDigest)
+    }
+
+    func testContextScopedExecutionLineageSurvivesUnrelatedTabEditsAndFailsClosedOnOwnTabABA() async throws {
+        let fixture = try ActivationFixture()
+        defer { fixture.remove() }
+        let authority = fixture.authority()
+        let tabA = UUID()
+        let tabB = UUID()
+        let tabC = UUID()
+        let sessionA = UUID()
+        let sessionC = UUID()
+        let fileURL = fixture.root.appendingPathComponent("Workspaces/\(fixture.workspaceID.uuidString)/workspace.json")
+
+        func makeDocument(
+            repoPaths: [String] = [fixture.root.path],
+            tabs: [[String: Any]]
+        ) throws -> DomainWorkspaceDocument {
+            let object: [String: Any] = [
+                "id": fixture.workspaceID.uuidString,
+                "name": "ScopedLineage",
+                "schemaVersion": 1,
+                "repoPaths": repoPaths,
+                "isSystemWorkspace": false,
+                "composeTabs": tabs,
+                "activeComposeTabID": tabA.uuidString
+            ]
+            return try DomainWorkspaceDocument.decode(
+                documentBytes: JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
+                fileURL: fileURL
+            )
+        }
+
+        func tabPayload(
+            id: UUID,
+            prompt: String,
+            sessionID: UUID? = nil,
+            isPinned: Bool = false
+        ) -> [String: Any] {
+            var tab: [String: Any] = [
+                "id": id.uuidString,
+                "name": "Tab",
+                "promptText": prompt,
+                "isPinned": isPinned
+            ]
+            if let sessionID {
+                tab["activeAgentSessionID"] = sessionID.uuidString
+            }
+            return tab
+        }
+
+        func apply(
+            _ doc: DomainWorkspaceDocument,
+            expectedWorkingRevision: UInt64
+        ) async throws -> DomainWorkspaceSnapshot {
+            let outcome = await authority.execute(.init(
+                operationID: UUID(),
+                expectedWorkspaceRevision: expectedWorkingRevision,
+                conflictRecoveryPolicy: .failClosed,
+                origin: .appPresentation(windowID: 1),
+                command: .replaceWorkingDocument(doc)
+            ))
+            XCTAssertEqual(outcome.disposition, .applied)
+            return try XCTUnwrap(outcome.workspace)
+        }
+
+        let initialDoc = try makeDocument(tabs: [
+            tabPayload(id: tabA, prompt: "prompt-A", sessionID: sessionA),
+            tabPayload(id: tabB, prompt: "prompt-B")
+        ])
+        let created = await authority.execute(.init(
+            operationID: UUID(),
+            origin: .appPresentation(windowID: 1),
+            command: .createWorkspace(initialDoc)
+        ))
+        XCTAssertEqual(created.disposition, .applied)
+        let baseline = try XCTUnwrap(created.workspace)
+
+        let originalA = await authority.executionFence(matching: baseline, contextID: tabA)
+        let originalB = await authority.executionFence(matching: baseline, contextID: tabB)
+        let originalExact = await authority.executionFence(matching: baseline, contextID: nil)
+        let fenceA = try XCTUnwrap(originalA)
+        let fenceB = try XCTUnwrap(originalB)
+        let exact = try XCTUnwrap(originalExact)
+        XCTAssertTrue(fenceA.isCurrent && fenceB.isCurrent && exact.isCurrent)
+
+        // 1. Add tab C bound to another agent session and edit tab B's prompt.
+        // Workspace-wide executionRevision advances, but placement and tab A's lineage survive.
+        let afterOtherTabEdit = try await apply(
+            makeDocument(tabs: [
+                tabPayload(id: tabA, prompt: "prompt-A", sessionID: sessionA),
+                tabPayload(id: tabB, prompt: "prompt-B-edited"),
+                tabPayload(id: tabC, prompt: "prompt-C", sessionID: sessionC)
+            ]),
+            expectedWorkingRevision: baseline.revisions.workingRevision
+        )
+        XCTAssertGreaterThan(afterOtherTabEdit.executionRevision, baseline.executionRevision)
+        XCTAssertEqual(afterOtherTabEdit.workspacePlacementRevision, baseline.workspacePlacementRevision)
+        XCTAssertTrue(afterOtherTabEdit.isInSameWorkspacePlacementLineage(as: baseline))
+        XCTAssertTrue(afterOtherTabEdit.isInSameContextExecutionLineage(as: baseline, contextID: tabA))
+        XCTAssertFalse(afterOtherTabEdit.isInSameContextExecutionLineage(as: baseline, contextID: tabB))
+
+        XCTAssertTrue(fenceA.isCurrent)
+        XCTAssertFalse(fenceB.isCurrent)
+        XCTAssertFalse(exact.isCurrent)
+
+        // 2. Simultaneously pin tab A (presentation-only) AND remove tab C (execution-relevant).
+        // Tab A's context-scoped execution lineage still survives.
+        let afterMixedPinAndRemove = try await apply(
+            makeDocument(tabs: [
+                tabPayload(id: tabA, prompt: "prompt-A", sessionID: sessionA, isPinned: true),
+                tabPayload(id: tabB, prompt: "prompt-B-edited")
+            ]),
+            expectedWorkingRevision: afterOtherTabEdit.revisions.workingRevision
+        )
+        XCTAssertTrue(afterMixedPinAndRemove.isInSameContextExecutionLineage(as: baseline, contextID: tabA))
+
+        XCTAssertTrue(fenceA.isCurrent)
+
+        // 3. Edit tab A's prompt then revert back to original bytes (A -> B -> A').
+        // Tab A's per-context executionRevision advances permanently (ABA-proof).
+        let afterTabAEdit = try await apply(
+            makeDocument(tabs: [
+                tabPayload(id: tabA, prompt: "prompt-A-changed", sessionID: sessionA, isPinned: true),
+                tabPayload(id: tabB, prompt: "prompt-B-edited")
+            ]),
+            expectedWorkingRevision: afterMixedPinAndRemove.revisions.workingRevision
+        )
+        XCTAssertFalse(afterTabAEdit.isInSameContextExecutionLineage(as: baseline, contextID: tabA))
+        let afterTabARevert = try await apply(
+            makeDocument(tabs: [
+                tabPayload(id: tabA, prompt: "prompt-A", sessionID: sessionA),
+                tabPayload(id: tabB, prompt: "prompt-B-edited")
+            ]),
+            expectedWorkingRevision: afterTabAEdit.revisions.workingRevision
+        )
+        XCTAssertFalse(fenceA.isCurrent)
+        let stale = await authority.executionFence(matching: baseline, contextID: tabA)
+        let fresh = await authority.executionFence(matching: afterTabARevert, contextID: tabA)
+        XCTAssertNil(stale)
+        XCTAssertTrue(try XCTUnwrap(fresh).isCurrent)
+        XCTAssertFalse(
+            afterTabARevert.isInSameContextExecutionLineage(as: baseline, contextID: tabA),
+            "Reverting an execution-relevant edit to tab A must not restore its old lineage"
+        )
+
+        // 4. Delete tab A and re-insert a tab with the exact same UUID and bytes.
+        let beforeDelete = afterTabARevert
+        let afterDelete = try await apply(
+            makeDocument(tabs: [
+                tabPayload(id: tabB, prompt: "prompt-B-edited")
+            ]),
+            expectedWorkingRevision: beforeDelete.revisions.workingRevision
+        )
+        let afterReinsert = try await apply(
+            makeDocument(tabs: [
+                tabPayload(id: tabA, prompt: "prompt-A", sessionID: sessionA),
+                tabPayload(id: tabB, prompt: "prompt-B-edited")
+            ]),
+            expectedWorkingRevision: afterDelete.revisions.workingRevision
+        )
+        XCTAssertFalse(
+            afterReinsert.isInSameContextExecutionLineage(as: beforeDelete, contextID: tabA),
+            "Deleting and recreating tab A with identical bytes must fail closed"
+        )
+
+        // 5. Workspace placement change then revert (repoPaths A -> [] -> A) permanently advances placement lineage.
+        let beforeRootChange = afterReinsert
+        let withoutRoots = try await apply(
+            makeDocument(repoPaths: [], tabs: [
+                tabPayload(id: tabA, prompt: "prompt-A", sessionID: sessionA),
+                tabPayload(id: tabB, prompt: "prompt-B-edited")
+            ]),
+            expectedWorkingRevision: beforeRootChange.revisions.workingRevision
+        )
+        let restoredRoots = try await apply(
+            makeDocument(repoPaths: [fixture.root.path], tabs: [
+                tabPayload(id: tabA, prompt: "prompt-A", sessionID: sessionA),
+                tabPayload(id: tabB, prompt: "prompt-B-edited")
+            ]),
+            expectedWorkingRevision: withoutRoots.revisions.workingRevision
+        )
+        XCTAssertGreaterThan(restoredRoots.workspacePlacementRevision, beforeRootChange.workspacePlacementRevision)
+        XCTAssertFalse(restoredRoots.isInSameWorkspacePlacementLineage(as: beforeRootChange))
+        XCTAssertFalse(restoredRoots.isInSameContextExecutionLineage(as: beforeRootChange, contextID: tabA))
+    }
+
     func testMetadataDecodeUsesDeterministicLegacyRecencyAndPreservesDocumentBytes() throws {
         let workspaceID = UUID()
         let fileURL = URL(fileURLWithPath: "/tmp/legacy-workspace.json")
@@ -443,7 +698,8 @@ private struct ActivationFixture {
         retiredInto: UUID? = nil,
         repoPaths: [String] = [],
         workspaceID: UUID? = nil,
-        fileURL: URL? = nil
+        fileURL: URL? = nil,
+        color: String? = nil
     ) throws -> DomainWorkspaceDocument {
         let workspaceID = workspaceID ?? self.workspaceID
         var object: [String: Any] = [
@@ -453,6 +709,7 @@ private struct ActivationFixture {
             "activeComposeTabID": contextID.uuidString
         ]
         if let retiredInto { object["consolidatedIntoWorkspaceID"] = retiredInto.uuidString }
+        if let color { object["color"] = color }
         return try DomainWorkspaceDocument.decode(
             documentBytes: JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
             fileURL: fileURL ?? root.appendingPathComponent("Workspaces/\(workspaceID.uuidString)/workspace.json")

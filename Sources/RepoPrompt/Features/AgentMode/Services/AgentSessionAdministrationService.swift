@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// One administration call, already parsed from its surface (MCP `session_admin`, `agent_run`, the
@@ -174,10 +175,6 @@ final class AgentSessionAdministrationCore: AgentSessionAdministrationService {
             precondition(!operation.isScopeLifecycle && operation.requiredScopeCapability != nil)
             handlersByOperation[operation] = handler
         }
-    }
-
-    func hasHandler(for operation: DomainAgentSessionTargetOperation) -> Bool {
-        handlersByOperation[operation] != nil
     }
 
     /// The decision is owned by the runtime's `OverseerAuthorizationEngine`; the core executes it.

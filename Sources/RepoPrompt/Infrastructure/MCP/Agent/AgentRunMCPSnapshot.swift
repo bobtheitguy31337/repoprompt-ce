@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 typealias AgentRunMCPSnapshot = DomainAgentRunSnapshot
@@ -129,17 +130,6 @@ extension DomainAgentRunSnapshot.Status {
         case .expired:
             "Run Expired"
         }
-    }
-
-    var prettifiedLabel: String {
-        rawValue
-            .replacingOccurrences(of: "_", with: " ")
-            .split(separator: " ")
-            .map { word in
-                guard let first = word.first else { return "" }
-                return String(first).uppercased() + word.dropFirst().lowercased()
-            }
-            .joined(separator: " ")
     }
 }
 

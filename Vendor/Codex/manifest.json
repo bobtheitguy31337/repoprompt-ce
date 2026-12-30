@@ -1,18 +1,18 @@
 {
   "schemaVersion": 2,
-  "version": "0.170.0",
-  "tag": "rust-v0.170.0",
-  "releaseURL": "https://github.com/openai/codex/releases/tag/rust-v0.170.0",
+  "version": "0.177.3",
+  "tag": "rust-v0.177.3",
+  "releaseURL": "https://github.com/openai/codex/releases/tag/rust-v0.177.3",
   "checksums": {
     "asset": "codex-package_SHA256SUMS",
-    "url": "https://github.com/openai/codex/releases/download/rust-v0.170.0/codex-package_SHA256SUMS",
-    "sha256": "fb566294d5de64ddb2063ba1a3ed7819c22ff6ab193bbd36025d27e944b82b5f"
+    "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-package_SHA256SUMS",
+    "sha256": "49c98fc76ff03350b86e5880cb689f707999b46af54fcc0ca312ec6d4cb9b9db"
   },
   "packages": {
     "aarch64-apple-darwin": {
       "archive": "codex-package-aarch64-apple-darwin.tar.gz",
-      "url": "https://github.com/openai/codex/releases/download/rust-v0.170.0/codex-package-aarch64-apple-darwin.tar.gz",
-      "sha256": "975524bf13aedd1b122d8d0e00c09ee67091b8f688c0b374943dbb3cf22c7893",
+      "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-package-aarch64-apple-darwin.tar.gz",
+      "sha256": "5cd7fc4752b7f9043fcbbf006ebe3bc733c7171ee5cdbf116fd43df1949b9736",
       "architecture": "arm64",
       "tree": [
         {
@@ -22,28 +22,28 @@
         {
           "path": "bin/codex",
           "kind": "file",
-          "sha256": "9248cfeebec9b4cc3034d5114caab10fbf426cbfa79dba410c5fa1b72762abd6",
+          "sha256": "cc8389183181e651fcab5c92413918be51dfaf8fda5b03fb610dd52546fff377",
           "executable": true,
-          "normalizedSha256": "395b920d5206c132676073f7155d9fe65eece212b215f1ddbb776073db21dbab"
+          "normalizedSha256": "af8ac843f504430ae05e99a82437a6aba55754d79d93d0746240b646ec4940bd"
         },
         {
           "path": "bin/codex-code-mode-host",
           "kind": "file",
-          "sha256": "7007fd77fcc428d80542dc272013a187691f5aab3014b0c7a4f11fad3b47c40e",
+          "sha256": "c651f3373cc7249e8b21f04fdc5a22bc76681c00fbb4d7a2e8847e66cb35ed2c",
           "executable": true,
-          "normalizedSha256": "4f7437f2e93ef9e0e6831ff2b56d8890562afe65a22fd5b874b3fffb37404e94"
+          "normalizedSha256": "c17022791f6a485e40818717a6e0fa65b418438effa899b2335bc6dac1f64335"
         },
         {
           "path": "bin/codex-exec-server",
           "kind": "file",
-          "sha256": "0ee7589c2e14f9bc36de13da37785c741093b33fe7cc147ac6ff7bdf59589e3e",
+          "sha256": "8408245da8232731c2a9f3d2a8961a8a40c41cde105574b8bf06b0803ee05b17",
           "executable": true,
-          "normalizedSha256": "6395ce74df1e389f659c35cf157cdbd81aa60183b57de96b632ae651c56eaeec"
+          "normalizedSha256": "e53bc5fbfdb7230f5c94bfb66e8764c7ba7b7821bf2bdcb5c64b966e754c32fc"
         },
         {
           "path": "codex-package.json",
           "kind": "file",
-          "sha256": "d00c7765fb8cf180d81aaf1e701d19e18140211f48fef16abacfe66d2f03b112",
+          "sha256": "3e660f2e7f0f4fa0b7b378327080245b84a949eaa9ea7885b26ec5560a71f0f4",
           "executable": false
         },
         {
@@ -53,9 +53,9 @@
         {
           "path": "codex-path/rg",
           "kind": "file",
-          "sha256": "5899d42cf98592ec0f95a2cb24b243fab870c25de5e77c9861591fde766d4bf7",
+          "sha256": "789fbd9d32e2921dcfb8f49d3f8c2dbb8a4045aa5eae26da3cc311d553233c25",
           "executable": true,
-          "normalizedSha256": "0bb5ee787d769df26f96e176b74139c3da0c4fb0ded311e96c5970a9ce7b0330"
+          "normalizedSha256": "23a8939df19a0bb16d10be0d13b3f11677ba1282b2989eb01a6ee7c281cf3e79"
         },
         {
           "path": "codex-resources",
@@ -78,9 +78,9 @@
         {
           "path": "codex-resources/voice/bin/codex-voice-host",
           "kind": "file",
-          "sha256": "1e92897643edd62685d2396eaa1f6952a83fdedbc50d4adcf5610dd14d366a7a",
+          "sha256": "34bba5d1dbc461f46f0d4576bbbe51b7acf348bc2eb948828d8edd1867fa1464",
           "executable": true,
-          "normalizedSha256": "33a1e06936d441371b1f3d66b384b49103c8eccc4ca1fa2ba8a36b54799efa11"
+          "normalizedSha256": "e979cafaa4c90fc2a9d14aa7411b8316bff374674a38e0456dd4df929d6ff4de"
         },
         {
           "path": "codex-resources/voice/lib",
@@ -89,126 +89,126 @@
         {
           "path": "codex-resources/voice/lib/libffi.8.dylib",
           "kind": "file",
-          "sha256": "ec6adf7d60902541cb24daf68e3ee20f55a5a133a40de738d8cc7329e9f96159",
+          "sha256": "1cc16a7a7bf96f56647552831d6d71acde3fb79e9356507e7f4bcb02e58c15da",
           "executable": true,
-          "normalizedSha256": "aa2bc0a5b205afdb8aa3f0dc7164a9507bfb51007026e277df704a350bab3fbd"
+          "normalizedSha256": "d112144467fe34b553809d5a6596cf6a2d9d13d1be330c6e7305cf8fb0ac5447"
         },
         {
           "path": "codex-resources/voice/lib/libgio-2.0.0.dylib",
           "kind": "file",
-          "sha256": "e95b1ba8859460cda2581bffbb4fb39e882590b35b4a13a01183396fa7f259b8",
+          "sha256": "0dd5ae9050d70c20338b561d6c159789ba038e66c578370064f896d58cab6a81",
           "executable": true,
-          "normalizedSha256": "3f0183efd2ef1bf88e3ef80a1e54e6e4f4cd3c7f52119302afd845a8312fbe66"
+          "normalizedSha256": "ac87716f4c80f5f677b1d944057ba08f189cac2d4bec4a923a155f640e3970b7"
         },
         {
           "path": "codex-resources/voice/lib/libglib-2.0.0.dylib",
           "kind": "file",
-          "sha256": "9420e5dfd4232b892affebe2cc2b8aded3b7dab491c8d41d7e0c43ab7734975e",
+          "sha256": "3feb2c155264d7702c4fbfe2e44e6531274d3e33bf971dacc315bdc0c7ea59b6",
           "executable": true,
-          "normalizedSha256": "01060b8d0379da27a23eb348ced7e87fbcc7de78a2fa9d0cdc80c77d2f420958"
+          "normalizedSha256": "3d25f5cce2faf9a83c10a7a06beee9344ca2977f92ec5c674101c86ba6983e0d"
         },
         {
           "path": "codex-resources/voice/lib/libgmodule-2.0.0.dylib",
           "kind": "file",
-          "sha256": "c0a65895c9342883596ca80880f3e924e6e83367f3f5de32468605613c783e94",
+          "sha256": "d543c4cafeadae22b69deba0a981e2004db3605b3e4f372a08fe77442adb0447",
           "executable": true,
-          "normalizedSha256": "809a8052714e735f7c317340951b5eebc8a8f9595b46b79e721d1ecd20a411c8"
+          "normalizedSha256": "fbd3b79a6ca375aa8e0287aa500aa3b70dc018a24ff3b0733f67a5072052c271"
         },
         {
           "path": "codex-resources/voice/lib/libgobject-2.0.0.dylib",
           "kind": "file",
-          "sha256": "19e41f9df26c170a5cb061f3896840cdbd06e6820456b4c35262aa3740913153",
+          "sha256": "e85ed95f9539eb293f901eaf93ec829267f0be5dc84446c02340364632d73f79",
           "executable": true,
-          "normalizedSha256": "b34fcc69bb53ec44efa76676d7bc00f8fcbd98d989c6feae9e02700c097b1bdc"
+          "normalizedSha256": "5a37e01ea9b097fcf4f15669761cfc67db30cbfea28d9fad1f298fc500968eec"
         },
         {
           "path": "codex-resources/voice/lib/libgstapp-1.0.0.dylib",
           "kind": "file",
-          "sha256": "b176ed643f1fa3f7e6b8921c0d88f713b5590e7c721c1e56260bf4fc9b81d929",
+          "sha256": "926a7f27cc9d65dfac5c24745c261d0f237c35e7d89400902da985e7a93c93a7",
           "executable": true,
-          "normalizedSha256": "bc9605bb0c18002fdd6972b6a8354363e7f857afb7194a093a93e8c17bd822a0"
+          "normalizedSha256": "e4ccb9dac39c843d7db4336de4148be8be6c63dfa0a826b087fd53a3b51b351b"
         },
         {
           "path": "codex-resources/voice/lib/libgstaudio-1.0.0.dylib",
           "kind": "file",
-          "sha256": "103d05c61ca58dca112c1f8873a6923c7b33133b8d3b6c069ef63ff8a2f836cf",
+          "sha256": "958c7540a96cea31ae2dd98dd7c110b192692153297b53f26ecb7e988745d362",
           "executable": true,
-          "normalizedSha256": "06a139bd32f888c6b0d81baae2d6d6cb4ab27de0f965b666b1e779e6c124e9f8"
+          "normalizedSha256": "3bca28858956e484f56bc52fbed03b81b525414980e2f563cf19b6328e1ccee7"
         },
         {
           "path": "codex-resources/voice/lib/libgstbase-1.0.0.dylib",
           "kind": "file",
-          "sha256": "2fc0ccd7a296bcbd7f903525ea5df76901715b2eeaa806fab73bc2c070d34895",
+          "sha256": "9cc3206bbd29593f4952320a5a86db37e4e5b63ff2816a71daa165179017a809",
           "executable": true,
-          "normalizedSha256": "a2aee8552d779e3332618cc2baf13e6a4089e7c9ae2bb7660ed0ba917fe5d2e1"
+          "normalizedSha256": "36eaebaccdf5977ffbadc657d20f07031b4addc8c8eaf032494f013a20ada266"
         },
         {
           "path": "codex-resources/voice/lib/libgstnet-1.0.0.dylib",
           "kind": "file",
-          "sha256": "2ed3db80908ad6725023fc3e3b4c3c3b51d7f19417069d034bd8f9fc6146cd51",
+          "sha256": "3943f25b43565bc6ab4e2ffedaefff3b6222f684d8d4c3b1b3fabfb0c50854c5",
           "executable": true,
-          "normalizedSha256": "cf16b59de95edffc3b49886274ab36dca8290a1b62546291d814b22df2f29c5c"
+          "normalizedSha256": "d4ae5df440f5fe45d65ba15ed1434385fc1a8bdb09967f3a2ef621066a7983a8"
         },
         {
           "path": "codex-resources/voice/lib/libgstpbutils-1.0.0.dylib",
           "kind": "file",
-          "sha256": "59f558886e79a7c10a15142e2259c0067032734b7c903e744956aae3aea68c40",
+          "sha256": "870717b6b703590c2aa15275be0f87ff5099ebb49301cb0298f3f85a153655ee",
           "executable": true,
-          "normalizedSha256": "8220f35965e190d4dacf9884e48bc8a13744db3c506668095b8e7a21d5b334d0"
+          "normalizedSha256": "c6a97ec6adc24afa430536debb22bfa5de99f3de002a6a473b94c946dbf47599"
         },
         {
           "path": "codex-resources/voice/lib/libgstreamer-1.0.0.dylib",
           "kind": "file",
-          "sha256": "da9501c3ead92a5e62290c8a2297ce93ee8dd178154921b29a43a6249c4ee8f8",
+          "sha256": "a136748bbe1ad158e2f46be15dd7f24d7323246ffe6decfe202a6824dce0fed2",
           "executable": true,
-          "normalizedSha256": "850ba9bded05e288139e9860cd0c7e00baf7576657b46542a71e1e94534607a5"
+          "normalizedSha256": "ed0b0b13a5a4ce5d022963ed83991cb47e0ce89bbe54277e6b632f4ba6b37977"
         },
         {
           "path": "codex-resources/voice/lib/libgstrtp-1.0.0.dylib",
           "kind": "file",
-          "sha256": "d40fd4c774a0599ff4eae65bfc11fe36ecbb72a48052ad43379cb4f7a732d892",
+          "sha256": "2ab80f422cd57cd55b0fe7eddffc5835ad89803b0a61008008507a7d0ee92b26",
           "executable": true,
-          "normalizedSha256": "ea368837725f856ad7445acde436fb7398167714de2a573f6a1f85d879a273c7"
+          "normalizedSha256": "d236d099d18feaea4b731a25e8f26afe18110aa862a9bd20297079342b21e9e8"
         },
         {
           "path": "codex-resources/voice/lib/libgsttag-1.0.0.dylib",
           "kind": "file",
-          "sha256": "a6b3b169f55bdc269bb97e26983f5cdc304c92f662090ad72285c6dcd8b49b4d",
+          "sha256": "5fd6899c985436a2e16a41ff59375171764a0e9df32a0b101cd6b1a2749d3087",
           "executable": true,
-          "normalizedSha256": "1d9e86d5784d363fd22bee7304b4eee45359890fdea6267de09b13e453f29c90"
+          "normalizedSha256": "2d56831f76dcafb4b630439e06be49c275aaefc3a2c73aae6e296da6b96284dc"
         },
         {
           "path": "codex-resources/voice/lib/libgstvideo-1.0.0.dylib",
           "kind": "file",
-          "sha256": "97b0a2fd137a6ab95509db3ed8c8e4dcea4fe50bd9823cc10ea718bcb33bd5e6",
+          "sha256": "3689bce9ef51fd097f91e8b13ef0fd9e6e70b8c651310206979ad8e91a1cb604",
           "executable": true,
-          "normalizedSha256": "f88c9f7b9ef93d3b86f6eeb94ae1b750e37ae916044888cad09dcc9730c3d09d"
+          "normalizedSha256": "d7d04720a8c511ec78bdf2619f320dc327c4b759838106c93e834047c28659fc"
         },
         {
           "path": "codex-resources/voice/lib/libintl.8.dylib",
           "kind": "file",
-          "sha256": "de140304187806b77b02eafe73a3b99338e5ae2c2ed3083b8708844a0fde936a",
+          "sha256": "f8832f74032d077228d411e17bb5a6e127c488373ab0764062b0b8d3c91f5e08",
           "executable": true,
-          "normalizedSha256": "36d3e1408f5943a3a4ded3d6a1a649b2d5eabf6d3100c6975b36f5ab3df1e5fb"
+          "normalizedSha256": "fac2a2a13007b786bdd35220350a5d44f5a60c72ac4b64ab17f252b462015902"
         },
         {
           "path": "codex-resources/voice/lib/libopus.0.dylib",
           "kind": "file",
-          "sha256": "78326c2ed211d64e504b31433c0a4d8bf7de622ad473d399e83537197fc985ec",
+          "sha256": "555b21122d5837f36fd2cee36de5211f42374aca52b168cd8b0562e5109e4549",
           "executable": true,
-          "normalizedSha256": "dfd620197121695591ca67ad0f2e1bfd6f7ae676b3a00da116377ab192b0ada6"
+          "normalizedSha256": "f6d7ded908d54561ed1603a03729eb99e4896376dd71f64c7572ab6131cfa6e4"
         },
         {
           "path": "codex-resources/voice/lib/libpcre2-8.0.dylib",
           "kind": "file",
-          "sha256": "c28c65e150f85a6b542bfe046891b0cf44f4b5fb58adfefe6cb2990493c467d6",
+          "sha256": "916eccc9209048f8cb09b08fe20bb724fa738e6530cad9565df66552fe779def",
           "executable": true,
           "normalizedSha256": "4d49ba3c67ad149caac324e49f3b9b2a1156b716f5f702a1c070bb4fb9731253"
         },
         {
           "path": "codex-resources/voice/lib/libz.1.dylib",
           "kind": "file",
-          "sha256": "6b9724989aeae0b4fd033b7bedc18b3d74b66ebd6f5774fbbdc917aabae45a0e",
+          "sha256": "7186e209414524f54781f6f353ad458c83eebe7a78e34cfe4259fcc5c148262e",
           "executable": true,
           "normalizedSha256": "6fd51a00c9f0783b8e7cbe4023b9490d0d0f736812b0f3263b0ce8bd18e0147f"
         },
@@ -261,7 +261,7 @@
         {
           "path": "codex-resources/voice/manifest.json",
           "kind": "file",
-          "sha256": "9ca1b2f235683e5eedc91354707eccd7be7a102f9793115051d2dd81f2bf772b",
+          "sha256": "0f26cadb58c5642313523f74c256c65b1c151faa9163cea55ce40473f025656e",
           "executable": false
         },
         {
@@ -271,56 +271,56 @@
         {
           "path": "codex-resources/voice/plugins/libgstapp.dylib",
           "kind": "file",
-          "sha256": "1bcf81666eb3a972f8b63894aa43ecde587a880978662d2798f4a4db07d23e7b",
+          "sha256": "4c1bda40d68d5063cc7796f59901f51a12a158033cbf138b7b1ee23e7f36d228",
           "executable": true,
-          "normalizedSha256": "97dc76556298ceea3eb214c6637c5256d9882b7e863d1de043ad842f7c512fc5"
+          "normalizedSha256": "1209edfe4ca45773d5dfbdd913cc2c32e0e943e3e5858ed11688308b6429b9a2"
         },
         {
           "path": "codex-resources/voice/plugins/libgstaudioconvert.dylib",
           "kind": "file",
-          "sha256": "495e9ea0d2124ba103f446c328d326da5b193256dc8e46b024271e31cf6f26fd",
+          "sha256": "3a162838fee5c2db9817cfef4744ba0035ee9dc4377f39be38d3472f056c8af6",
           "executable": true,
-          "normalizedSha256": "ea1c01ebcad8bae23a9f5e9637e3668f7fbf0a7a2609d12277d1294edc6db0b7"
+          "normalizedSha256": "b1344dba780e692697bab9fb6f3c10cc990f1fe4948aafb67274328439170f79"
         },
         {
           "path": "codex-resources/voice/plugins/libgstaudioresample.dylib",
           "kind": "file",
-          "sha256": "ec47dd7ae391bc62ea2b2d3023b6e20a3b5f7b82e5b4e72e2cda048f4144b1ad",
+          "sha256": "5e0af884da86696466670f264dfb925dca05165d34807c27fbaf1fa8ec1075b5",
           "executable": true,
-          "normalizedSha256": "f1698e46125dcbe0d7e43cf7cc3490a9a76960c17448d46c1dc7a6b22c3e223e"
+          "normalizedSha256": "18c6617370b7556e53aae6113a19e61c059fe87db057cc5121d1f04940f4667e"
         },
         {
           "path": "codex-resources/voice/plugins/libgstcoreelements.dylib",
           "kind": "file",
-          "sha256": "71d001f535fc8470cbb364178c20f96440a4bc8bf2c13767f26f2da175e35903",
+          "sha256": "05b4a4106f6c37bd3f41d0b657ae3abc96cc0d9942d97ce37337582575ea70ec",
           "executable": true,
-          "normalizedSha256": "55258edbfaa9950eda85d34d79856a87c5d62f0c0ca277525e3863f88a747de2"
+          "normalizedSha256": "d134bb0dae615caa88362b3fdc9375e93efd73dec6c039d70e53f552f87490fd"
         },
         {
           "path": "codex-resources/voice/plugins/libgstopus.dylib",
           "kind": "file",
-          "sha256": "146973a9bcb2029c732fa3310cd3d82226b60742bb4074d52c40a647698af82d",
+          "sha256": "16bd7d13860f3cc4d9edca42a28929edafc37a389c1af257553d1c1c616b59bb",
           "executable": true,
-          "normalizedSha256": "5a60b6a37edbbb05b7a71f9a3be80cb028604623acc6a8e08505457fca78f884"
+          "normalizedSha256": "264fb8eaf0170930f37f69be21c7dbc405d0a4436586b4a42ecd2bc7d8639d36"
         },
         {
           "path": "codex-resources/voice/plugins/libgstrtp.dylib",
           "kind": "file",
-          "sha256": "0e3331af87129b7f6d09dd80470ceb395c5a951a5496377eaadd2e7bf4c81608",
+          "sha256": "81b59653213d15040f6cc4bc8c13de11c28851fdffd4b98a3f9dc08e5f96ef63",
           "executable": true,
-          "normalizedSha256": "acab9ffacf3ee3c2fba40e54dad984c8a9828f484553424a9dcbca8ac8008bbe"
+          "normalizedSha256": "397b66651efc05089e3303d0c8edb427ce264e3dff0b3fb26b05d444b188e2b6"
         },
         {
           "path": "codex-resources/voice/plugins/libgstrtpmanager.dylib",
           "kind": "file",
-          "sha256": "c32b9a4d0f6b50da35b96ca541bfe2230aab308ff22c00d0890081367d9f7130",
+          "sha256": "fd762209990a5a3b84e93af9010ec777a67680fa4616e3664c81c1bd27975e97",
           "executable": true,
-          "normalizedSha256": "1c4dd12d801da0479b2d718dd817544ea60150ae29d515e0093a2383da327339"
+          "normalizedSha256": "e7e73656ec74d45f4fb7374084f0b5077c8ff48b776caec5e16b8ea31d77e7e2"
         },
         {
           "path": "codex-resources/voice/runtime.json",
           "kind": "file",
-          "sha256": "b8e2d00c7f67a9e3691e98e6b44f7651b0705f28f6b42dd385d947e0a4ad40ba",
+          "sha256": "a181b2759a34aa75f055ac5792b015f9cce9ed7dc80bc3c1823f55068c2e00a3",
           "executable": true
         },
         {
@@ -333,8 +333,8 @@
     },
     "x86_64-apple-darwin": {
       "archive": "codex-package-x86_64-apple-darwin.tar.gz",
-      "url": "https://github.com/openai/codex/releases/download/rust-v0.170.0/codex-package-x86_64-apple-darwin.tar.gz",
-      "sha256": "2e971524460a570b913dbdc9b49e5e9c14556e44e7f62f00b95b4a8f1e2cdf25",
+      "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-package-x86_64-apple-darwin.tar.gz",
+      "sha256": "40db519595fe38ed193029cbb00d49234d612f4a661cb53e6678db6d4e93a389",
       "architecture": "x86_64",
       "tree": [
         {
@@ -344,28 +344,28 @@
         {
           "path": "bin/codex",
           "kind": "file",
-          "sha256": "7803e86b50e10c2c7d992c11aa6640e854ac57746274944a801528cbbfcf23dc",
+          "sha256": "c55dde71aca623ba749c57dd0ef70415d7d0f64a952ba4c247b42ccde6306a97",
           "executable": true,
-          "normalizedSha256": "32089ac05ab2b2225935df91a2b7d601a822029770fa12e371ce422507b3aad6"
+          "normalizedSha256": "c255f86761db6ab9acc23ef0cb7874004785b359177a6c6b259c45233cfd92dd"
         },
         {
           "path": "bin/codex-code-mode-host",
           "kind": "file",
-          "sha256": "1711f3ed1f02f4d92782e8686d47d8f7f1692239e0f6a645f1bc07a1580f81a4",
+          "sha256": "6e546f8bbed0c14414b9e54ea19216cbc6ab5b8778ce8ff521e340685db4d9eb",
           "executable": true,
-          "normalizedSha256": "107321e65d68fca41178b4663f5664072467e99aecbb2b96dfbd2922122ba00c"
+          "normalizedSha256": "ffe0c210184415e3e853c6863596278281507226aa5e473a79266a1031dad525"
         },
         {
           "path": "bin/codex-exec-server",
           "kind": "file",
-          "sha256": "9ce0c16ac5a483f11715f2f74ac626c0dc0bf1b1f0f6ea47447c76c32fe89ff3",
+          "sha256": "587b0a4f2bacb68df8e6aa93a24278c5d1155b7581cd9b929358c0f862513521",
           "executable": true,
-          "normalizedSha256": "a43c5189ed09ed925721b1ac417abbb8bca8411523d435e95fde96425832f66c"
+          "normalizedSha256": "369c67e80f6162464805643e12453e50263c22c3074d17d83a8623ce1f3f4eeb"
         },
         {
           "path": "codex-package.json",
           "kind": "file",
-          "sha256": "79e6fd6e1e46df0ab072cd01e75f1004e8819c71e30a528c74ec3698b53971b5",
+          "sha256": "dd90bb70edebe25c8e53dcbbffe5551a0ba8da93bd2224b6a7da1476c7c6151c",
           "executable": false
         },
         {
@@ -375,9 +375,9 @@
         {
           "path": "codex-path/rg",
           "kind": "file",
-          "sha256": "dc002794861a7b1980807dd381e2a86edee52a01d79d0cf0276912900d7bac28",
+          "sha256": "3d6c062f751a9d8b9e6d328dfd17d06529840fa28a51d78b2b1662e5dfd9671e",
           "executable": true,
-          "normalizedSha256": "817d5e12aaa1d12716865d4fa2d7fb5847000d722a9c601e6ea0bd7ea9003c1a"
+          "normalizedSha256": "dabb6baa856f1c84690d87485618f536d13412fab097057390cce46988832cb4"
         },
         {
           "path": "codex-resources",
@@ -400,9 +400,9 @@
         {
           "path": "codex-resources/voice/bin/codex-voice-host",
           "kind": "file",
-          "sha256": "bc11d95b0b6131b6126b6e0c693bcb1874685298abf403bc0837ebf6a1f49b01",
+          "sha256": "657a29b250af206e858e9ce087215f2545d9c83d7ef90116cfdd4c1196a55fc5",
           "executable": true,
-          "normalizedSha256": "8911a81506cef1bf231adfa7c070442518d3518248231c1fe2bd6c7303bccc51"
+          "normalizedSha256": "14fd01b173e26274bbeb41634b697e87b5e0787a25590e37056cd42ecf97ae63"
         },
         {
           "path": "codex-resources/voice/lib",
@@ -411,126 +411,126 @@
         {
           "path": "codex-resources/voice/lib/libffi.8.dylib",
           "kind": "file",
-          "sha256": "010285e53dc05e74570a21ff467298a42d575e69f80aa3b1bc06f005da582401",
+          "sha256": "529e5974f4afa18ca9ae5d325819c27896dee01e1de8e8db2e04cf8ecd1fca4c",
           "executable": true,
-          "normalizedSha256": "b5d479873714429ec75281845acfd339885b2e4e7773649b70f2c9b78ea02826"
+          "normalizedSha256": "4e40433a57b4511d1193cb702fc0d90d447f50eafaf8203e12e11b838d6f3825"
         },
         {
           "path": "codex-resources/voice/lib/libgio-2.0.0.dylib",
           "kind": "file",
-          "sha256": "e61041044484e9a1c470723cf32188eaf8363a6bd8e7e6b25a0c56b6fc69c026",
+          "sha256": "ca0f674c8d41be9a2e812b5242285365a60bf90efa682f7c1ed8448e49331ccc",
           "executable": true,
-          "normalizedSha256": "997c38ce81063838745f2970d4ebe87659dbd3ebd9b1cca1f5edf674032d5ed5"
+          "normalizedSha256": "9bdcd00cfc9032e79753290a261b9f795ce531e54ac3fd222a9f9ffc56ec9e3f"
         },
         {
           "path": "codex-resources/voice/lib/libglib-2.0.0.dylib",
           "kind": "file",
-          "sha256": "685e162893f5f26266f7d5aade65f9e5b1f03ff7c146c977d15af4aef58ae4ea",
+          "sha256": "92c262ca044b7785c888b83b62955225c178899d9f912af7a48a7c5c5d7a7f5c",
           "executable": true,
-          "normalizedSha256": "8d20f780483908e6385844974fd2fc35e0dd07d834ee44aec642fcc8c7dbd9c8"
+          "normalizedSha256": "8189cfc0b62bce3d15b7199c49e3f7ce82266ce203d571667dc00006469de06a"
         },
         {
           "path": "codex-resources/voice/lib/libgmodule-2.0.0.dylib",
           "kind": "file",
-          "sha256": "e089b6c56e79918e150af88a70822a8943cd01cf09836b9df1816265a0930883",
+          "sha256": "a138b57a258a6db2db3b9065d2d33d7753a25d87bcbc3486d639ea164d9963bd",
           "executable": true,
-          "normalizedSha256": "5f4d649ba2cb8894ab1d381a0ee5552d5dcf348f7ee2fbcce6b5631aa75d1c4a"
+          "normalizedSha256": "285dbfea8d038ce179655436358bf73cb4cb9935a7b36aa8dde6fc68c493059f"
         },
         {
           "path": "codex-resources/voice/lib/libgobject-2.0.0.dylib",
           "kind": "file",
-          "sha256": "afa88747df516473ea10a385fb4ab257d3c10346368641df14cdf9be37d9a6ee",
+          "sha256": "f241a9f5d5134dbe566d8bd57bafa729bbb27b90eb4e0e4a3b55dd4c48d8e0e6",
           "executable": true,
-          "normalizedSha256": "5166ce458f863d86fab6bc197762404323d8fc2b4396c7d0de1c23fa3341c8a0"
+          "normalizedSha256": "137444f818d76429dd6c15b24c936caea7a6e5b374b06d66ba0fd2919ef9d518"
         },
         {
           "path": "codex-resources/voice/lib/libgstapp-1.0.0.dylib",
           "kind": "file",
-          "sha256": "73748faad4e71d7051e1dd1b5dfe2e2a24bb87b8266d29b9ea60527480f393c5",
+          "sha256": "452c63d9ae0cf9af07f8c13aa755a50fd935db85ce7d7adc6f9f5c9d4cd31a4b",
           "executable": true,
-          "normalizedSha256": "5deb0d1749a45136788b8525dcc1a3e7d31d2d4311e83aca46ee0e5b5d289c45"
+          "normalizedSha256": "2263e3c33a19e044de74560a2ac25a48fbc67ade15ff430c9c32f78972756762"
         },
         {
           "path": "codex-resources/voice/lib/libgstaudio-1.0.0.dylib",
           "kind": "file",
-          "sha256": "6845e521a6475773c7e034d318d1ce48e175d5338eb8d892bf735e9827ba8156",
+          "sha256": "ebaf1a3118dc13de8baa9527d1b22eea70410b4b0155a345a692a5f88cf0a375",
           "executable": true,
-          "normalizedSha256": "152d37063ec8dbebca801c7486f6d5f5d855715fbd3df29c5d60fb6a1a016d45"
+          "normalizedSha256": "d9b7496871d1695f3bd67c4193effbbf9a292421c4af832a1cacfdb653537244"
         },
         {
           "path": "codex-resources/voice/lib/libgstbase-1.0.0.dylib",
           "kind": "file",
-          "sha256": "ada29e1e971a2d7027f0e80353e7a6f8a71dc8b73b1a3858b483308eea0d6dd4",
+          "sha256": "a794047f883d31cd30677d9002179417b64103b014f58d707b1e4e29098c413b",
           "executable": true,
-          "normalizedSha256": "57bf0cb378e99594283eb19cc138de42ba571ba68674817ccc431997d1ddbda9"
+          "normalizedSha256": "0efdb7080cffb2a2be431e7bb4420189efd7966337f0acbf230477dc62bb86e8"
         },
         {
           "path": "codex-resources/voice/lib/libgstnet-1.0.0.dylib",
           "kind": "file",
-          "sha256": "892920802d1e92f93ca702de0a62ff742e445f8357dc1c74769b7ab7b5c65571",
+          "sha256": "21e2765a5f6a757f50ef8ecb72c83918f46266a5ab86b85f36552c68542c8e80",
           "executable": true,
-          "normalizedSha256": "eeeba051c0f8a1a0a8c39be895dde54962da365aa8d3770d8d87130fc0260132"
+          "normalizedSha256": "e9ffe58e472895ae58b3261a592b1526102bc4b2dc50e701889a98bdac90fda1"
         },
         {
           "path": "codex-resources/voice/lib/libgstpbutils-1.0.0.dylib",
           "kind": "file",
-          "sha256": "a25f72ff86761e15e6f95df1b58174710d44dfd1b0c450489ec07024d0815c08",
+          "sha256": "12f635ba5101b52220aa208cdcb8c96606432d44602f43bbe0b51e1f10c6c71e",
           "executable": true,
-          "normalizedSha256": "35ba7b653d1f367416a085c18b44911459985cfaacb23c47fd527580ad20cc52"
+          "normalizedSha256": "b2849a314d974a9797806f711c8b9071d4e087d68e413da9766b555aae1fa9fb"
         },
         {
           "path": "codex-resources/voice/lib/libgstreamer-1.0.0.dylib",
           "kind": "file",
-          "sha256": "fcf24b1618e9a28a42048f1b7a37ad41f21ae898c9f7165bd0e1bb2235f8bb5f",
+          "sha256": "eaf4e525d0d04f748814f84a13792b79fbdb90d4d31ff967597b193d693c82ce",
           "executable": true,
-          "normalizedSha256": "331d5f065b4ff94e4db38a3e14dfb6e55f30a8fba2dbbc8d9cd34d71267abd6f"
+          "normalizedSha256": "672cc352bc1ffe19083d2f511ff605eb8b08fc47d56885278272733c7d5e51e4"
         },
         {
           "path": "codex-resources/voice/lib/libgstrtp-1.0.0.dylib",
           "kind": "file",
-          "sha256": "b16b9fff6fdd9ef6eb0e4ae9528946ed6064fc1d6979a91d857b5a49043cc353",
+          "sha256": "fc3f7d66ca83a932b97188a1cbd0c4e5777444086fdd7391db25907c924a34a1",
           "executable": true,
-          "normalizedSha256": "d860465bf27bd6cd46e5943df695941de315e5d12ed8cc352267bd5ec349eaf5"
+          "normalizedSha256": "c3fdd0883b78eb5566c413b3ffc07e5d4e4681f0a0a6c9e1725f8be9103b5a18"
         },
         {
           "path": "codex-resources/voice/lib/libgsttag-1.0.0.dylib",
           "kind": "file",
-          "sha256": "c889c57b5f2d6573d1488a0b94b7302d8fa04e8582041c971aeabd3ff8f5d4aa",
+          "sha256": "84750114e7160b6454be47954d6d40005ddf03fdd8490e6fa78e54e743af0fba",
           "executable": true,
-          "normalizedSha256": "bbf7336a295ecd78828ac8fe58cb5cc70dbc152958b28082c1d586ea195deb1b"
+          "normalizedSha256": "60b64c2795c5dab66f0acad22414191e4e93f5e785b91abe93dc7374e7974729"
         },
         {
           "path": "codex-resources/voice/lib/libgstvideo-1.0.0.dylib",
           "kind": "file",
-          "sha256": "b420d045d57d725162f1926d6e29f51b3e08c431c9008d7bf6162b41ce0fb9c3",
+          "sha256": "ccc534a68c752437d32011c4f0b1483c80b426f304b2ac2c2a3c8547269fa7a6",
           "executable": true,
-          "normalizedSha256": "cfc6db96f02d279c3d3cb601f4785352716f655276465fbf4ec1d451a60eaf82"
+          "normalizedSha256": "a80ecc8b3fa51c212fd567e140fc0631e94670bdde8cd5482f033e66a4e1808a"
         },
         {
           "path": "codex-resources/voice/lib/libintl.8.dylib",
           "kind": "file",
-          "sha256": "27d5340928a5c00a7c725201af0af2752b41613f8adfbc66c9c4e2c0686d984d",
+          "sha256": "fe627ac3958d76d62690bdeaa2a3daff18d73cc872bc4f184985291d4aaaeecf",
           "executable": true,
-          "normalizedSha256": "aaccc214915d4052d9f3c193381951463ece6032dad8c45767886b95155b7df9"
+          "normalizedSha256": "09f6f86165519016b932223dd76d63b66decd725dbd935f342c4afbd9e79755d"
         },
         {
           "path": "codex-resources/voice/lib/libopus.0.dylib",
           "kind": "file",
-          "sha256": "6769ee4963e31c88cdca6836012af1049da5ad2bc79fb1dc08196a315c97f022",
+          "sha256": "2e8e5ccca7b731c0033b081af73db7a58b44cbf3464e0ccaf71768caf0fab596",
           "executable": true,
-          "normalizedSha256": "ffd8e3f5b4dcf677dc6fc12421a1c112f4ab0a0661f10ab7dc29bdb4dbd69a59"
+          "normalizedSha256": "5fcb8423ffaa31c860dd31df6bff4e3ea0b38b65add7e685b37720e70e73c7d1"
         },
         {
           "path": "codex-resources/voice/lib/libpcre2-8.0.dylib",
           "kind": "file",
-          "sha256": "1e953220df3139c59545163bdf91b7f04894d513e85f3f306390aa9d02755e9d",
+          "sha256": "a68d4f812c0df291994f36ce2be6acf7b51253293c3250a896013ffb6f58fa58",
           "executable": true,
           "normalizedSha256": "fbffad8a3c7311ff13c8d2ca9bad009a84b8d8d0d05ccdfb37e9afdb4aa93dc5"
         },
         {
           "path": "codex-resources/voice/lib/libz.1.dylib",
           "kind": "file",
-          "sha256": "fbb8c6ab6f8db1f7a3ad18e551927a5ed9e299173653f8afa81ea80a6d888cfe",
+          "sha256": "3083f7eafded17e784a3e68b288ad263531c6161d3a1db31a875083629f84dc4",
           "executable": true,
           "normalizedSha256": "a88f4565842c4931685494b7620251a575b256b64254cd2618dea7a93fb0fc68"
         },
@@ -583,7 +583,7 @@
         {
           "path": "codex-resources/voice/manifest.json",
           "kind": "file",
-          "sha256": "d100b4e36b8a5badeba173c202d114e8272ea61bb1c0bff0d2eaef0b0a0570db",
+          "sha256": "3b843a9a98b4fe263043c8b3dd06c720ac7dc8f2e73742573b3439d68f336ee2",
           "executable": false
         },
         {
@@ -593,56 +593,56 @@
         {
           "path": "codex-resources/voice/plugins/libgstapp.dylib",
           "kind": "file",
-          "sha256": "e0521565a93e032548fd3614717600458aa7795a7f772da6569066874834bcd6",
+          "sha256": "8447a3d48e977a5c474581aebed7838ad302be487652e81d6d584ac2ea2bf340",
           "executable": true,
-          "normalizedSha256": "3991049394a9d1c0591d356fb83c1e5468c4f51c6110583da1225ad553fecb88"
+          "normalizedSha256": "3ddd7f45125b2f95bf9a3210cc5d610631bccdf68b380b48a06551bec965837d"
         },
         {
           "path": "codex-resources/voice/plugins/libgstaudioconvert.dylib",
           "kind": "file",
-          "sha256": "f8b649d76c1e264a0ec33578448032080d2ff00a3fe0591cf9a90852dc25d4ff",
+          "sha256": "00ebd7cb19603cb9fe3078f280b87bf9e5974a253ef7c495adf9305eb171d9c8",
           "executable": true,
-          "normalizedSha256": "afafa40a36548f24974e81051eaf0a3c325fae831e8aa518ea8f30c78cd09924"
+          "normalizedSha256": "87145e71b9711fc5d7a3c90f307a07e5a0b505c32d9fc85b423368eb9291c193"
         },
         {
           "path": "codex-resources/voice/plugins/libgstaudioresample.dylib",
           "kind": "file",
-          "sha256": "c463fd46fbb1c8eeaebd225fdc8ed2bc1a33c7e391a82f33f5c8a3010c81a1f1",
+          "sha256": "cf2a14a18bbdda47f37d34d2c077b57c1c53bcb614035e410ae36dad2dc61b9f",
           "executable": true,
-          "normalizedSha256": "07825ac4d3f3d5cb7c0694d8ada8c90685970d633dfbe90b300778d95dc7442e"
+          "normalizedSha256": "2f9f43d5ec18144e783a2970083a9e928e6e357d5961df616feaf751ff5bd19b"
         },
         {
           "path": "codex-resources/voice/plugins/libgstcoreelements.dylib",
           "kind": "file",
-          "sha256": "193b7a0fbd7495bb272f024ca7c8d3e79b8a0c3d8528b555046fdfea932626ab",
+          "sha256": "3e493f6ce74e08af790fa040161cb87b27d7a38c95c16bc1fe75f4c9bfd60ef6",
           "executable": true,
-          "normalizedSha256": "a17f95a0036ec174eb856239927c452707de22b52dd95796c3221a6319b2957a"
+          "normalizedSha256": "abefade0d92fca798bcd39ca92a03e16a7323fa2639b03f0015b039f6c5a73c1"
         },
         {
           "path": "codex-resources/voice/plugins/libgstopus.dylib",
           "kind": "file",
-          "sha256": "2181583c74964fe0001674f3114d080e32525d98c052f3887c01c4ca6f2b51b4",
+          "sha256": "1abfbe3f58b0c237fd55f7fdab26fe927ddc46d2e756421debe7a748a729a7c7",
           "executable": true,
-          "normalizedSha256": "07947ce4e5fea5b3a97ff3ab7c3ed923cdeb19a1475a405dd5f639d6dd9d32c9"
+          "normalizedSha256": "b878efec78c1f408f476820e9becee127d82dec9ceb57a4bf9c50692f3586494"
         },
         {
           "path": "codex-resources/voice/plugins/libgstrtp.dylib",
           "kind": "file",
-          "sha256": "b1d80d953d1b446dc14c9c7d758d947b6e747e47481b472fcef6e25c305c2701",
+          "sha256": "9383ecb0c92bd2a1653894ccca8e94cfacc5377a87e0e5a347d85be1468cf7e8",
           "executable": true,
-          "normalizedSha256": "dddd52e660b399678e695818a63fd996d88b417c4d9d06b1cee7dec295a86f8d"
+          "normalizedSha256": "aca47e35fc50a63d601ae4a2b7c6d4e174860a4d994966a47708dda3765d323c"
         },
         {
           "path": "codex-resources/voice/plugins/libgstrtpmanager.dylib",
           "kind": "file",
-          "sha256": "22c335fd30ba60ee0fffb260d671278306ccb0f805d918e57f529f268139edd4",
+          "sha256": "edcb6870ce62828ed0c5151444595d03409459343218ee335017429ca3248dde",
           "executable": true,
-          "normalizedSha256": "2cf36f09c8315b0404684a682438c4081906cd452f361ee37f4ea6ba721db92c"
+          "normalizedSha256": "40474dc8eec1291671b6e9dde4e4df2fdec899372b78e00c4bea74a4e1f8e419"
         },
         {
           "path": "codex-resources/voice/runtime.json",
           "kind": "file",
-          "sha256": "6dff9dd7970bf1d560f40c142f26f94534c129c88e46d8501a0889526681b30c",
+          "sha256": "80479f433c54c555c81e2458b65b3b00fb43ca2630763ebd7b86d513f6864b5d",
           "executable": true
         },
         {

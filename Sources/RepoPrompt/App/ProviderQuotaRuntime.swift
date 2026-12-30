@@ -1,8 +1,10 @@
 import AppKit
 import Combine
 import Foundation
+import RepoPromptCodexProvider
 import RepoPromptProviderQuota
 import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 
 /// One app-owned composition root. Construction performs no provider IO. Sources retain the
 /// sole account caches; Settings, the small status pill, and future advisory consumers share them.
@@ -10,6 +12,7 @@ import RepoPromptSettingsCore
 final class ProviderQuotaRuntime {
     let codex: CodexProviderQuotaService
     let claude: ProviderAccountQuotaService
+    let antigravity: ProviderAccountQuotaService
     let claudeTelemetry = ClaudeRunRateLimitTelemetryService()
     let data: ProviderUsageHub
     let usageAdvisor = AgentUsageBalancer()
@@ -24,7 +27,7 @@ final class ProviderQuotaRuntime {
     private let settingsStore: GlobalSettingsStore
     private var claudeConnectionGeneration: UInt64 = 0
     private var foregroundObservation: AnyCancellable?
-    private var consentObservation: AnyCancellable?
+    private var consentObservation: SettingsSubscription?
     private var consentTask: Task<Void, Never>?
     private var managedAuthTransitionTask: Task<Void, Never>?
     private var telemetryDisplayBridge: ClaudeRunTelemetryDisplayBridge?
@@ -43,6 +46,7 @@ final class ProviderQuotaRuntime {
             await CodexManagedAuthRecoveryService.shared.authTransitions()
         },
         settingsStore: GlobalSettingsStore = .shared,
+        activationCoordinator: AppActivationCoordinator? = nil,
         claudeSourceFactory: (
             @escaping @Sendable () async -> String?,
             @escaping @Sendable () async -> String?
@@ -63,17 +67,33 @@ final class ProviderQuotaRuntime {
         let claude = ProviderAccountQuotaService(periodicReads: false, cachedRead: { await source.cachedSnapshot() }, read: { context in try await source.read(context) })
         self.codex = codex
         self.claude = claude
-        // Display only; no advisor, model routing or background reads.
-        let antigravity = ProviderAccountQuotaService(manualOnly: true) { context in
-            guard await settingsStore.antigravityUsageQuotaEnabled(), await settingsStore.usageLimitsDisplayEnabled() else {
+        // Manual-only for display; advisory reads require separate opt-in consent and CLI runtime parity.
+        let antigravity = ProviderAccountQuotaService(manualOnly: true, allowsAdvisoryReads: true) { context in
+            let usageEnabled = await settingsStore.antigravityUsageQuotaEnabled()
+            guard usageEnabled else { throw ProviderQuotaReadError.needsConsent }
+            let advisoryAllowed: Bool
+            if context.userInitiated {
+                advisoryAllowed = false
+            } else {
+                let balancingEnabled = await settingsStore.usageBalancingConfiguration().enabled
+                let refreshConsented = await settingsStore.antigravityBalancingRefreshEnabled()
+                advisoryAllowed = balancingEnabled && refreshConsented && AntigravityCLIUsageSource.sharesRuntimeWithAgentMode()
+                guard advisoryAllowed else { throw ProviderQuotaReadError.needsConsent }
+            }
+            let snapshot = try await AntigravityCLIUsageSource.read(context, allowAdvisoryRead: advisoryAllowed)
+            guard await settingsStore.antigravityUsageQuotaEnabled() else {
                 throw ProviderQuotaReadError.needsConsent
             }
-            let snapshot = try await AntigravityCLIUsageSource.read(context)
-            guard await settingsStore.antigravityUsageQuotaEnabled(), await settingsStore.usageLimitsDisplayEnabled() else {
-                throw ProviderQuotaReadError.needsConsent
+            if !context.userInitiated {
+                let stillBalancing = await settingsStore.usageBalancingConfiguration().enabled
+                let stillConsented = await settingsStore.antigravityBalancingRefreshEnabled()
+                guard stillBalancing, stillConsented, AntigravityCLIUsageSource.sharesRuntimeWithAgentMode() else {
+                    throw ProviderQuotaReadError.needsConsent
+                }
             }
             return snapshot
         }
+        self.antigravity = antigravity
         data = ProviderUsageHub(sources: [.codex: codex, .claude: claude, .antigravity: antigravity])
         codexUI = ProviderQuotaUIStore(
             service: codex,
@@ -94,12 +114,21 @@ final class ProviderQuotaRuntime {
             service: antigravity,
             settingsProvider: { settingsStore.antigravityUsageQuotaEnabled() },
             presentationProvider: { settingsStore.usageLimitsDisplayEnabled() },
-            showsDetailsOnlyIndicator: true
+            detailBucketIDs: AntigravityUsageGroup.allCases.map(\.bucketID)
         )
         antigravityIndicator = ProviderQuotaIndicatorStore(store: antigravityUI)
-        consentObservation = settingsStore.objectWillChange.receive(on: RunLoop.main).sink { [weak self] _ in self?.applyAcquisitionConsent() }
+        consentObservation = settingsStore.observeChanges { [weak self] _ in
+            RunLoop.main.perform { MainActor.assumeIsolated { self?.applyAcquisitionConsent() } }
+        }
         applyAcquisitionConsent()
-        routingObservation = ProviderUsageRoutingObservation(settings: settingsStore, codex: codex, claude: claude, advisor: usageAdvisor, accountID: accountIDProvider)
+        routingObservation = ProviderUsageRoutingObservation(
+            settings: settingsStore,
+            codex: codex,
+            claude: claude,
+            antigravity: antigravity,
+            advisor: usageAdvisor,
+            accountID: accountIDProvider
+        )
         // The managed-auth authority, not each sign-in surface, reports credential transitions
         // in one ordered stream. The Codex usage process caches credentials at start, so an
         // established transition replaces it; a sign-out fences out earlier generations. The
@@ -114,14 +143,12 @@ final class ProviderQuotaRuntime {
                 }
             }
         }
-        // One app-level foreground hook, not one listener per pill/window. Hidden stores
-        // immediately return without creating acquisition work.
-        foregroundObservation = NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.codexUI.refreshOnForeground()
-                self?.claudeUI.refreshOnForeground()
-            }
+        // One app-level post-presentation foreground hook, not one listener per pill/window.
+        // Hidden stores immediately return without creating acquisition work.
+        foregroundObservation = activationCoordinator?.registerPostPresentationHandler { [weak self] in
+            self?.codexUI.refreshOnForeground()
+            self?.claudeUI.refreshOnForeground()
+        }
         // One app-level subscription. Passive SDK `rate_limit_event` telemetry refreshes the
         // *displayed* Claude snapshot during runs without another CLI launch. It is recorded and
         // shown by default once Claude usage display is connected (no diagnostics toggle
@@ -141,12 +168,14 @@ final class ProviderQuotaRuntime {
     /// usage display), applied in this one ordered task so toggles cannot reorder.
     func applyAcquisitionConsent() {
         consentTask?.cancel()
-        consentTask = Task { [weak self, codex, claude, claudeTelemetry] in
+        consentTask = Task { [weak self, codex, claude, antigravity, claudeTelemetry] in
             guard let self, !Task.isCancelled else { return }
             await codex.setEnabled(settingsStore.codexUsageQuotaEnabled())
             guard !Task.isCancelled else { return }
             let grant = settingsStore.claudeCLIUsageGrant()
             await claude.setEnabled(grant?.isReady == true && grant?.applies(toProfileID: currentClaudeUsageProfileID) == true)
+            guard !Task.isCancelled else { return }
+            await antigravity.setEnabled(settingsStore.antigravityUsageQuotaEnabled())
             guard !Task.isCancelled else { return }
             await claudeTelemetry.setEnabled(settingsStore.claudeRunTelemetryRecordingEnabled(profileID: currentClaudeUsageProfileID))
         }
@@ -164,7 +193,11 @@ final class ProviderQuotaRuntime {
 
     func applyAntigravityUsageEnabled(_ enabled: Bool) {
         settingsStore.setAntigravityUsageQuotaEnabled(enabled)
+        if !enabled {
+            settingsStore.setAntigravityBalancingRefreshEnabled(false)
+        }
         antigravityUI.setEnabled(enabled)
+        applyAcquisitionConsent()
     }
 
     func applyCodexUsageEnabled(_ enabled: Bool) {
@@ -223,22 +256,5 @@ final class ProviderQuotaRuntime {
             guard let self, claudeConnectionGeneration == generation else { return }
             await claudeSource.clearCache()
         }
-    }
-}
-
-@MainActor
-enum CodexUsageQuotaRuntimeBridge {
-    static var applyEnabled: (Bool) -> Void = { enabled in
-        WindowStatesManager.shared.providerQuotaRuntime.applyCodexUsageEnabled(enabled)
-    }
-}
-
-@MainActor
-enum ClaudeUsageQuotaRuntimeBridge {
-    /// The diagnostics toggle was already persisted; recording is the combined policy
-    /// (diagnostics OR connected usage display), so turning diagnostics off never stops the
-    /// display's own telemetry.
-    static var applyEnabled: (Bool) -> Void = { _ in
-        WindowStatesManager.shared.providerQuotaRuntime.applyAcquisitionConsent()
     }
 }

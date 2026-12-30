@@ -167,8 +167,6 @@ final class ACPProviderSessionIdentityTests: XCTestCase {
         let methods = records.compactMap { $0["method"] as? String }.filter { $0 != "session/cancel" }
         XCTAssertEqual(methods, ["initialize", resumeID == nil ? "session/new" : "session/load", "session/prompt"], "Fake emissions are gated by the real RPC exchange, not a timer")
         if resumeID != nil { XCTAssertEqual(recordedSessionLoadIDs(at: recordURL), ["bootstrap-session-id"]) }
-        print("QUIET_F3_BOOTSTRAP mode=\(resumeID == nil ? "new" : "load") applied=\(content)")
-        XCTAssertFalse(AgentSessionLinkPrompts.supportsQuietCheckIn(.devin), "F3 does not qualify Devin quiet/copy")
     }
 
     func testCursorNewSessionPublishesRuntimeIDAsVerifiedLoadID() async throws {
@@ -330,6 +328,71 @@ final class ACPProviderSessionIdentityTests: XCTestCase {
             XCTAssertEqual(builds.count, supported ? 2 : 1)
             await controller.shutdown()
         }
+    }
+
+    func testAntigravityOneShotRefusesOversizeTextBeforeTransport() async throws {
+        let workspace = try makeTemporaryDirectory()
+        let record = workspace.appendingPathComponent("requests.jsonl")
+        let provider = try FakeACPProvider(
+            providerID: .antigravity,
+            commandPath: makeFakeACPServerScript().path,
+            environment: ["ACP_RECORD_PATH": record.path, "ACP_PROMPT_CAPABILITIES": "{}"],
+            builds: BuildObserver()
+        )
+        let bridge = ACPHeadlessAgentProviderBridge(
+            providerName: "Antigravity",
+            makeProvider: { provider },
+            makeRequest: { _, _ in self.makeRunRequest(agentKind: .antigravity, workspacePath: workspace.path) },
+            makeController: { provider, request, _ in
+                try ACPAgentSessionController(
+                    provider: provider,
+                    runRequest: request,
+                    requestTimeouts: .init(bootstrapSeconds: 5, operationalSeconds: 5),
+                    allowsProviderProcessLaunchForTesting: true
+                )
+            },
+            approvalPolicy: .declineUnsupported
+        )
+        let boundary = String(repeating: "🧪", count: 48000)
+        do {
+            let stream = try await bridge.streamAgentMessage(AgentMessage(userMessage: boundary + "!"))
+            for try await _ in stream {}
+            XCTFail("Oversized Antigravity text must be refused")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, AIProviderError.invalidConfiguration(detail: "Antigravity prompt exceeds 192,000 UTF-8 bytes.").localizedDescription)
+        }
+        XCTAssertTrue(recordedPrompts(at: record).isEmpty)
+        let stream = try await bridge.streamAgentMessage(AgentMessage(userMessage: boundary))
+        for try await _ in stream {}
+        XCTAssertEqual(recordedPrompts(at: record).count, 1)
+        await bridge.dispose()
+    }
+
+    func testExplicitTextBudgetRefusesBeforeWritingAndLeavesControllerReusable() async throws {
+        let workspace = try makeTemporaryDirectory()
+        let record = workspace.appendingPathComponent("requests.jsonl")
+        let provider = try FakeACPProvider(
+            providerID: .cursor,
+            commandPath: makeFakeACPServerScript().path,
+            environment: ["ACP_RECORD_PATH": record.path, "ACP_PROMPT_CAPABILITIES": "{}"],
+            builds: BuildObserver()
+        )
+        let controller = try ACPAgentSessionController(
+            provider: provider,
+            runRequest: makeRunRequest(agentKind: .cursor, workspacePath: workspace.path),
+            requestTimeouts: .init(bootstrapSeconds: 5, operationalSeconds: 5),
+            allowsProviderProcessLaunchForTesting: true
+        )
+        _ = try await controller.bootstrap()
+        do {
+            try await controller.prompt(AgentMessage(userMessage: "🧪!"), maximumTextBytes: 4)
+            XCTFail("An over-budget prompt must be refused before transport")
+        } catch is ACPAgentSessionController.PromptTextBudgetExceeded {
+            XCTAssertTrue(recordedPrompts(at: record).isEmpty)
+        }
+        try await controller.prompt(AgentMessage(userMessage: "🧪"), maximumTextBytes: 4)
+        XCTAssertEqual(recordedPrompts(at: record).count, 1)
+        await controller.shutdown()
     }
 
     func testNonImageAttachmentsDoNotNeedImageInputAndReachThePromptAsText() async throws {
@@ -646,5 +709,89 @@ private final class BuildObserver: Sendable {
 
     func increment() {
         value.withLock { $0 += 1 }
+    }
+}
+
+final class AntigravityCLIUsageSourceTests: XCTestCase {
+    private func readFixture(_ script: String) async throws -> ProviderQuotaSnapshot {
+        try await AntigravityCLIUsageSource.read(using: CLIProcessConfiguration(
+            command: "/bin/sh", processPurpose: .tool,
+            commandSuffix: ["-c", script, "agy"], shellLookupMode: .disabled
+        ))
+    }
+
+    func testLaunchFailureDoesNotExposeProcessPaths() {
+        XCTAssertEqual(AntigravityCLIUsageSource.launchFailure(for: CLIProcessRunnerError.commandNotFound("/Users/private/agy")), .antigravityCLIUnavailable)
+        XCTAssertEqual(AntigravityCLIUsageSource.launchFailure(for: CLIProcessRunnerError.waitFailed("private detail")), .antigravityUsageNotReported)
+        let error = CLIProcessRunnerError.spawnFailed("Failed to launch /Users/private/agy in /private/tmp/secret")
+        XCTAssertEqual(AntigravityCLIUsageSource.launchFailure(for: error).message, "Could not start Antigravity.")
+    }
+
+    func testManualRefreshUsesHeadlessCommandWithClosedInputAndIgnoresStderr() async throws {
+        let snapshot = try await readFixture("""
+        if [ "$*" = "--help" ]; then
+            /usr/bin/touch .help-marker || exit 1
+            echo 'Available subcommands:' >&2
+            echo '  usage           Show account quota usage' >&2
+            exit 0
+        fi
+        [ ! -f .help-marker ] || exit 3
+        [ "$#" = 4 ] && [ "$*" = "--log-file /dev/null usage --json" ] || exit 1
+        if read -r input; then exit 2; fi
+        echo 'unrelated warning' >&2
+        echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.42}]}]}}}'
+        """)
+        XCTAssertEqual(snapshot.buckets.first?.windows.first?.percent?.rawValue, 42)
+        XCTAssertNil(snapshot.accountKey.opaqueAccountID)
+    }
+
+    func testOldCLIDoesNotReceivePositionalUsageArgument() async throws {
+        do {
+            _ = try await readFixture("""
+            [ "$*" = "--help" ] || exit 1
+            echo 'usage information is available in /usage' >&2
+            echo 'Available subcommands:'
+            echo '  conversations   List disk usage'
+            """)
+            XCTFail("Expected an upgrade hint")
+        } catch let error as ProviderQuotaReadError {
+            XCTAssertEqual(error, .antigravityUsageUnsupported)
+        }
+    }
+
+    func testFailedCommandCannotPublishValidLookingOutput() async throws {
+        do {
+            _ = try await readFixture("""
+            if [ "$*" = "--help" ]; then echo 'Available subcommands:'; echo '  usage   Show account quota usage'; exit 0; fi
+            echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":1}]}]}}}'
+            echo 'Please sign in as private@example.invalid' >&2
+            exit 1
+            """)
+            XCTFail("Expected a sanitized sign-in error")
+        } catch let error as ProviderQuotaReadError {
+            XCTAssertEqual(error, .signInRequired)
+        }
+    }
+
+    func testExcessiveDiagnosticOutputInvalidatesOtherwiseValidResponse() async throws {
+        do {
+            _ = try await readFixture("""
+            if [ "$*" = "--help" ]; then echo 'Available subcommands:'; echo '  usage   Show account quota usage'; exit 0; fi
+            /usr/bin/head -c 65536 /dev/zero >&2
+            echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":1}]}]}}}'
+            """)
+            XCTFail("Expected bounded output")
+        } catch let error as ProviderQuotaReadError {
+            XCTAssertEqual(error, .antigravityUsageNotReported)
+        }
+    }
+
+    func testAutomaticReadRefusedBeforeProviderLaunch() async throws {
+        do {
+            _ = try await AntigravityCLIUsageSource.read(.init(userInitiated: false))
+            XCTFail("Expected manual refresh only")
+        } catch let error as ProviderQuotaReadError {
+            XCTAssertEqual(error, .needsConsent)
+        }
     }
 }

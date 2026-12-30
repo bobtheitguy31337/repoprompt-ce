@@ -63,6 +63,41 @@ final class AgentCodexModelRegistryCacheTests: XCTestCase {
         XCTAssertFalse(registry.resolvedOptions(staticOptions: []).contains { $0.rawValue.hasPrefix("future-model-ultrafast") })
     }
 
+    @MainActor
+    func testCoordinatorReadsAndAdvertisesRefreshedRegistryOptions() throws {
+        let catalogue = AgentModelCatalogRuntime.shared
+        let registry = catalogue.codexRegistry
+        let originalModels = registry.currentLiveModels()
+        let persistenceKey = "CodexDynamicModelRecords"
+        let originalPersistence = UserDefaults.standard.object(forKey: persistenceKey)
+        defer {
+            registry.updateLiveModels(originalModels)
+            UserDefaults.standard.set(originalPersistence, forKey: persistenceKey)
+            catalogue.invalidate(.codexExec)
+        }
+
+        let viewModel = AgentModeViewModel(
+            testWorkspacePath: NSTemporaryDirectory(),
+            codexControllerFactory: { _, _, _, _, _, _ in fatalError("Catalog lookup must not launch Codex") }
+        )
+        let coordinator = viewModel.codexCoordinator
+        let availability = AgentModelCatalog.AvailabilityContext()
+        let earlier = remoteModel(id: "fixture-catalog-one", displayName: "First", isDefault: true)
+        let latest = remoteModel(id: "fixture-catalog-two", displayName: "Second", isDefault: true)
+        XCTAssertTrue(registry.updateLiveModels([earlier]))
+        let earlierOptions = coordinator.modelOptions(for: .codexExec, availability: availability)
+        XCTAssertTrue(earlierOptions.contains { $0.rawValue == earlier.id })
+
+        XCTAssertTrue(registry.updateLiveModels([latest]))
+        let latestOptions = coordinator.modelOptions(for: .codexExec, availability: availability)
+        XCTAssertFalse(latestOptions.contains { $0.rawValue == earlier.id })
+        XCTAssertTrue(latestOptions.contains { $0.rawValue == latest.id })
+        XCTAssertEqual(
+            try catalogue.selection("codexExec:\(latest.id)", availability: availability).storedModelRaw,
+            latest.id
+        )
+    }
+
     func testInvalidationRejectsPausedProducerWithoutOverwritingNewCatalogue() async throws {
         let registry = AgentModelCatalogRuntime.shared.codexRegistry
         let catalogue = AgentModelCatalogRuntime.shared
@@ -103,6 +138,87 @@ final class AgentCodexModelRegistryCacheTests: XCTestCase {
             try catalogue.selection("codexExec:current-new", availability: availability).storedModelRaw,
             "current-new"
         )
+    }
+
+    #if DEBUG
+        func testStandardOptionsCannotOverwriteANewerSaveDuringMapping() {
+            let key = "CodexDynamicModelRecords"
+            let original = UserDefaults.standard.object(forKey: key)
+            defer { UserDefaults.standard.set(original, forKey: key) }
+
+            let first = remoteModel(id: "cache-early", displayName: "Early", isDefault: true)
+            let newer = remoteModel(id: "cache-later", displayName: "Later", isDefault: true)
+            CodexDynamicModelStore.save([first])
+            let captured = CodexDynamicModelStore.test_modelOptions(defaults: .standard) {
+                CodexDynamicModelStore.save([newer])
+                _ = CodexDynamicModelStore.modelOptions()
+            }
+            XCTAssertTrue(captured.contains { $0.id == first.id })
+            XCTAssertEqual(CodexDynamicModelStore.load().map(\.id), [newer.id])
+            let current = CodexDynamicModelStore.modelOptions()
+            XCTAssertTrue(current.contains { $0.id == newer.id })
+            XCTAssertFalse(current.contains { $0.id == first.id })
+        }
+    #endif
+
+    func testStandardDynamicModelStoreCacheInvalidatesOnDirectDefaultsMutation() throws {
+        let key = "CodexDynamicModelRecords"
+        let original = UserDefaults.standard.object(forKey: key)
+        defer { UserDefaults.standard.set(original, forKey: key) }
+
+        let first = remoteModel(id: "cache-probe-one", displayName: "One", isDefault: true)
+        CodexDynamicModelStore.save([first])
+        let revAfterSave = CodexDynamicModelStore.standardCacheRevision
+        XCTAssertEqual(CodexDynamicModelStore.load().map(\.id), ["cache-probe-one"])
+        XCTAssertEqual(CodexDynamicModelStore.standardCacheRevision, revAfterSave)
+
+        // Writing an unrelated UserDefaults key must not invalidate the cached Codex catalog or bump its revision.
+        let unrelatedKey = "CodexDynamicModelStore.UnrelatedProbe.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removeObject(forKey: unrelatedKey) }
+        UserDefaults.standard.set("unrelated-value", forKey: unrelatedKey)
+        XCTAssertEqual(CodexDynamicModelStore.standardCacheRevision, revAfterSave)
+        XCTAssertEqual(CodexDynamicModelStore.load().map(\.id), ["cache-probe-one"])
+
+        let secondRecords = CodexDynamicModelStore.canonicalRecords(from: [
+            remoteModel(id: "cache-probe-two", displayName: "Two", isDefault: true)
+        ])
+        let encoded = try JSONEncoder().encode(secondRecords)
+        UserDefaults.standard.set(encoded, forKey: key)
+
+        XCTAssertNotEqual(CodexDynamicModelStore.standardCacheRevision, revAfterSave)
+        XCTAssertEqual(CodexDynamicModelStore.load().map(\.id), ["cache-probe-two"])
+
+        UserDefaults.standard.removeObject(forKey: key)
+        XCTAssertTrue(CodexDynamicModelStore.load().isEmpty)
+    }
+
+    @MainActor
+    func testRemoteDiscoveryModelLookupMatchesDiscoveryModelEquivalently() {
+        let discoveryAgent = AgentModelCatalog.discoveryAgent(
+            .codexExec,
+            availability: .init(codexAvailable: true)
+        )
+        let lookup = AgentModeViewModel.RemoteDiscoveryModelLookup(
+            discoveryAgent: discoveryAgent,
+            codexCatalogRecords: CodexDynamicModelStore.load()
+        )
+
+        var queries = ["nonexistent-model", "default"]
+        if let first = discoveryAgent.models.first {
+            queries.append(first.id)
+            queries.append(first.id.uppercased())
+            queries.append("\(first.id)-high")
+            if let target = first.startTargets.first {
+                queries.append(target.modelRaw)
+            }
+        }
+        for query in queries {
+            XCTAssertEqual(
+                lookup.matching(query)?.id,
+                AgentModeViewModel.discoveryModel(matching: query, in: discoveryAgent)?.id,
+                "Mismatch for query \(query)"
+            )
+        }
     }
 
     private func remoteModel(id: String, displayName: String, isDefault: Bool) -> CodexAppServerClient.RemoteModel {

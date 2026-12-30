@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 
@@ -57,24 +58,6 @@ struct AgentSessionLinkRunCatalogProjection: Equatable {
         self.offerExpiresAt = offerExpiresAt
     }
 
-    /// Positive definition evidence, not a role, dispatch grant or attempt authorization.
-    /// The server query qualifies the latest revision and exact live route before using it.
-    func containsReturnedTool(_ definition: MCP.Tool) -> Bool {
-        guard let matches = returnedCatalog?[definition.name], matches.count == 1 else { return false }
-        return matches[0] == definition
-    }
-
-    /// Mirror-side necessary condition only; the server also revalidates all input revisions and
-    /// current route authorization. The actual offer's original generation is never rewritten.
-    var hasUnchangedOffer: Bool {
-        hasUnchangedOffer(at: Date())
-    }
-
-    func hasUnchangedOffer(at date: Date) -> Bool {
-        offerInputs?.advertisementRevision == ServerNetworkManager.catalogAdvertisementRevision
-            && (offerExpiresAt.map { date < $0 } ?? true)
-    }
-
     var isReady: Bool {
         routeToken != nil && hasAgentSessionLink == true && hasActiveOutboundLink == true
     }
@@ -122,4 +105,24 @@ enum AgentSessionLinkRunCatalogWaitOutcome: Equatable {
     case superseded
     case timedOut
     case cancelled
+}
+
+extension AgentSessionLinkCodexCatalogRepair {
+    static func isStuckProjection(_ projection: AgentSessionLinkRunCatalogProjection) -> Bool {
+        isStuckProjection(
+            expectedSurface: projection.expectedSurface,
+            returnedSurface: projection.returnedSurface,
+            hasAgentSessionLink: projection.hasAgentSessionLink,
+            hasAnyActiveLink: projection.hasAnyActiveLink
+        )
+    }
+
+    static func projectionResolvesCycle(_ projection: AgentSessionLinkRunCatalogProjection) -> Bool {
+        projectionResolvesCycle(
+            expectedSurface: projection.expectedSurface,
+            returnedSurface: projection.returnedSurface,
+            hasAgentSessionLink: projection.hasAgentSessionLink,
+            hasAnyActiveLink: projection.hasAnyActiveLink
+        )
+    }
 }

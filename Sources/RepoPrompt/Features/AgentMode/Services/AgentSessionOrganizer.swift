@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 // Shared organizing primitives behind `session_admin` organize/release ops and the sidebar bulk
@@ -20,6 +21,7 @@ struct AgentSessionOrganizeState: Equatable {
     var pinnedOrder: Int?
     var sidebarGroup: String?
     var sidebarGroupOrder: Int?
+    var sidebarGroupItemOrder: Int?
     /// `idle` when there is no live run; `unknown` when it cannot be established.
     var runState: DomainDelegationScopeTargetState
 }
@@ -42,6 +44,18 @@ struct AgentSessionArchiveOutcome {
     var failures: [UUID: AgentSessionStashFailure] = [:]
     /// Targets refused at commit time because they were not idle and the scope lacked `control`.
     var requiresControl: Set<UUID> = []
+
+    mutating func recordOwnedStash(_ id: UUID, saveAccepted: Bool, matchesReadback: Bool, runtimeSettled: Bool) {
+        let confirmed = saveAccepted && matchesReadback
+        if confirmed, runtimeSettled {
+            archived.insert(id)
+        } else {
+            failures[id] = .init(
+                reason: confirmed ? "runtime_cleanup_unconfirmed" : "persistence_unconfirmed",
+                localChanges: true, persistenceConfirmed: confirmed
+            )
+        }
+    }
 }
 
 struct AgentSessionUnarchiveOutcome {
@@ -81,20 +95,26 @@ final class AgentSessionRunStateRefusals {
     }
 }
 
-/// The organizing mutations a handler may perform, all on loaded sessions only.
+/// Read-only inspection of loaded sessions and their live run state.
 @MainActor
-protocol AgentSessionOrganizingBackend: AnyObject {
+protocol AgentSessionOrganizingReadBackend: AnyObject {
     /// `nil` when the session is not in any open window's active workspace.
     func state(of sessionID: UUID) -> AgentSessionOrganizeState?
     /// Fresh values for one synchronous read region, never an authority cache.
     func states(of sessionIDs: [UUID]) -> [UUID: AgentSessionOrganizeState]
-    /// Every loaded session, active and archived.
-    func loadedSessionIDs() -> [UUID]
-    /// Displayed pinned order (sidebar order) for one loaded workspace.
-    func pinnedSessionOrder(workspaceID: UUID) -> [UUID]?
+    /// Workspace order with all sections expanded, optionally previewing a rank change without writing.
+    func pinnedSessionOrder(workspaceID: UUID, applyingTabRanks: [UUID: Int]) -> [UUID]?
     /// Group mirrors for every active tab in one loaded workspace.
     func groupEntries(workspaceID: UUID) -> [(sessionID: UUID, group: String, order: Int?)]?
+    /// Run state aggregated across every open window: `running` if any window runs the session,
+    /// otherwise `unknown` if any lookup fails, otherwise `idle` (also for sessions with no live run).
+    func runState(of sessionID: UUID) -> DomainDelegationScopeTargetState
+    func runStates(of sessionIDs: [UUID]) -> [UUID: DomainDelegationScopeTargetState]
+}
 
+/// Naming, pinning, and grouping mutations on loaded sessions.
+@MainActor
+protocol AgentSessionOrganizingMetadataBackend: AnyObject {
     func rename(_ sessionID: UUID, to name: String) -> Bool
     func rename(_ sessionIDs: [UUID], to name: String) -> Set<UUID>
     func rename(_ names: [UUID: String]) -> Set<UUID>
@@ -105,10 +125,7 @@ protocol AgentSessionOrganizingBackend: AnyObject {
     func setPinnedRanks(_ ranks: [UUID: Int?]) -> Set<UUID>
     /// Returns the sessions whose group changed.
     func setGroup(_ group: String?, order: Int?, sessionIDs: [UUID]) -> Set<UUID>
-    func setGroups(_ groups: [UUID: (name: String?, order: Int?)]) -> Set<UUID>
-    /// Writes group order values, only to sessions that are still grouped and active. Writes nothing
-    /// else. Returns the sessions whose value changed.
-    func setGroupOrderValues(_ values: [UUID: Int?]) -> Set<UUID>
+    func setGroups(_ groups: [UUID: (name: String?, order: Int?, itemOrder: Int?)]) -> Set<UUID>
     /// Group order is a workspace presentation edit, not a session payload write. The backend
     /// compares the captured mirrors and authority at commit, and acknowledges its one writer.
     func commitGroupOrderValues(
@@ -116,10 +133,11 @@ protocol AgentSessionOrganizingBackend: AnyObject {
         expected: Set<AgentSessionGroupOrderEntry>, affectedSessionIDs: Set<UUID>,
         isAuthorized: @escaping @MainActor (UUID) -> Bool
     ) async -> AgentSessionGroupOrderWriteOutcome
-    /// Run state aggregated across every open window: `running` if any window runs the session,
-    /// otherwise `unknown` if any lookup fails, otherwise `idle` (also for sessions with no live run).
-    func runState(of sessionID: UUID) -> DomainDelegationScopeTargetState
-    func runStates(of sessionIDs: [UUID]) -> [UUID: DomainDelegationScopeTargetState]
+}
+
+/// Archiving, unarchiving, and run-stop lifecycle operations on loaded sessions.
+@MainActor
+protocol AgentSessionOrganizingLifecycleBackend: AnyObject {
     /// Archives (stashes) active sessions, one stash per session. `isAuthorized(sessionID)` is folded
     /// into that session's stash mutation-context check, which the stash re-evaluates after its own
     /// suspensions and immediately before it commits. Durable success requires an exact stash readback.
@@ -136,33 +154,19 @@ protocol AgentSessionOrganizingBackend: AnyObject {
     ) async -> AgentSessionRunStopOutcome
 }
 
-extension AgentSessionOrganizingBackend {
-    func commitGroupOrderValues(
-        _ values: [UUID: Int?], workspaceID: UUID,
-        expected: Set<AgentSessionGroupOrderEntry>, affectedSessionIDs: Set<UUID>,
-        isAuthorized: @escaping @MainActor (UUID) -> Bool
-    ) async -> AgentSessionGroupOrderWriteOutcome {
-        guard let entries = groupEntries(workspaceID: workspaceID),
-              Set(entries.map { AgentSessionGroupOrderEntry(sessionID: $0.sessionID, group: $0.group, order: $0.order) }) == expected
-        else { return .init(failure: "group_state_changed") }
-        guard !Task.isCancelled, affectedSessionIDs.allSatisfy(isAuthorized) else {
-            return .init(failure: "scope_no_longer_current")
-        }
-        let changed = setGroupOrderValues(values)
-        return changed == Set(values.keys) ? .init(changed: changed)
-            : .init(changed: changed, failure: "workspace_writer_unavailable", localChanges: !changed.isEmpty)
-    }
-
+extension AgentSessionOrganizingMetadataBackend {
     func rename(_ names: [UUID: String]) -> Set<UUID> {
         Set(names.compactMap { id, name in rename(id, to: name) ? id : nil })
     }
 
-    func setGroups(_ groups: [UUID: (name: String?, order: Int?)]) -> Set<UUID> {
-        var changed: Set<UUID> = []
-        for (id, group) in groups {
-            changed.formUnion(setGroup(group.name, order: group.order, sessionIDs: [id]))
-        }
-        return changed
+    func rename(_ sessionIDs: [UUID], to name: String) -> Set<UUID> {
+        Set(sessionIDs.filter { rename($0, to: name) })
+    }
+}
+
+extension AgentSessionOrganizingReadBackend {
+    func pinnedSessionOrder(workspaceID: UUID) -> [UUID]? {
+        pinnedSessionOrder(workspaceID: workspaceID, applyingTabRanks: [:])
     }
 
     func runStates(of sessionIDs: [UUID]) -> [UUID: DomainDelegationScopeTargetState] {
@@ -176,17 +180,13 @@ extension AgentSessionOrganizingBackend {
         }
         return result
     }
-
-    func rename(_ sessionIDs: [UUID], to name: String) -> Set<UUID> {
-        Set(sessionIDs.filter { rename($0, to: name) })
-    }
 }
 
 // MARK: - Production backend
 
 /// Organizing over every open window's active workspace.
 @MainActor
-final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
+final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingReadBackend, AgentSessionOrganizingMetadataBackend, AgentSessionOrganizingLifecycleBackend {
     private struct Location {
         let window: WindowState
         let workspaceID: UUID
@@ -203,6 +203,22 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
     }
 
     // MARK: Shared window primitives (also used by the sidebar bulk dispatcher)
+
+    /// An unavailable carrier may be detached only when no other window holds its tab or associated work.
+    static func hasOtherWindowClaim(carrier: ComposeTabState, workspace: WorkspaceModel, excludingWindowID: Int) -> Bool {
+        WindowStatesManager.shared.allWindows.contains { window in
+            guard window.windowID != excludingWindowID else { return false }
+            if window.promptManager.hasActiveContextBuilderWorkForTab?(carrier.id) == true
+                || !window.oracleViewModel.confirmsNoResidentChat(for: carrier, workspaceID: workspace.id)
+            {
+                return true
+            }
+            guard let other = window.workspaceManager.activeWorkspace,
+                  AgentSavedSessionTargetLoader.sameStorage(other, workspace)
+            else { return false }
+            return window.workspaceManager.modelRoutingTab(workspaceID: workspace.id, tabID: carrier.id) != nil
+        }
+    }
 
     /// Pin or unpin tabs in one window. The single pin mutation path for UI and agents.
     static func setTabsPinned(
@@ -230,7 +246,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
         )
     }
 
-    // MARK: AgentSessionOrganizingBackend
+    // MARK: - Loaded sessions
 
     func state(of sessionID: UUID) -> AgentSessionOrganizeState? {
         states(of: [sessionID])[sessionID]
@@ -265,11 +281,31 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
         return result
     }
 
-    func pinnedSessionOrder(workspaceID: UUID) -> [UUID]? {
+    func pinnedSessionOrder(workspaceID: UUID, applyingTabRanks: [UUID: Int]) -> [UUID]? {
         guard let (window, workspace) = loadedWorkspace(workspaceID) else { return nil }
-        return window.agentModeViewModel.sidebarSessions(for: workspace.composeTabs)
-            .filter { $0.isPinned && $0.sessionID != nil }
+        return Self.pinnedSessionRows(targetWindow: window, workspace: workspace, applyingTabRanks: applyingTabRanks)
             .compactMap(\.sessionID)
+    }
+
+    /// Both administration tools read and preview the same full sidebar. A user's temporary
+    /// search, paging or collapsed sections must never hide a pin from the ordering check.
+    static func pinnedSessionRows(
+        targetWindow: WindowState,
+        workspace: WorkspaceModel,
+        applyingTabRanks ranks: [UUID: Int] = [:]
+    ) -> [AgentModeViewModel.SidebarSession] {
+        var tabs = workspace.composeTabs
+        if !ranks.isEmpty {
+            for index in tabs.indices {
+                if let rank = ranks[tabs[index].id] { tabs[index].pinnedOrder = rank }
+            }
+        }
+        let rows = targetWindow.agentModeViewModel.sidebarSessions(for: tabs)
+        // The tools edit Custom Order. Preview the same expanded thread and group layout
+        // even when this window is currently displaying a different temporary sort.
+        let ordered = AgentSidebarRowSorter.sort(rows, config: .init(mode: .custom))
+        return AgentModeViewModel.sidebarDisplayOrder(ordered, collapsedGroups: [])
+            .filter { $0.isPinned && $0.sessionID != nil }
     }
 
     func groupEntries(workspaceID: UUID) -> [(sessionID: UUID, group: String, order: Int?)]? {
@@ -278,9 +314,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
     }
 
     func rename(_ sessionID: UUID, to name: String) -> Bool {
-        guard let location = locate(sessionID), location.stashedTabID == nil else { return false }
-        location.window.agentModeViewModel.renameSession(tabID: location.tabID, to: name)
-        return true
+        rename([sessionID: name]).contains(sessionID)
     }
 
     func rename(_ sessionIDs: [UUID], to name: String) -> Set<UUID> {
@@ -288,15 +322,32 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
     }
 
     func rename(_ names: [UUID: String]) -> Set<UUID> {
-        var changed: Set<UUID> = []
+        var attempted: [UUID: (original: Location, name: String)] = [:]
         for (window, entries) in activeLocationsByWindow(Array(names.keys)) {
             for entry in entries {
-                guard let name = names[entry.sessionID] else { continue }
-                window.agentModeViewModel.renameSession(tabID: entry.location.tabID, to: name)
-                changed.insert(entry.sessionID)
+                let location = entry.location
+                let manager = window.workspaceManager
+                guard let raw = names[entry.sessionID],
+                      manager.activeWorkspaceID == location.workspaceID,
+                      let before = manager.modelRoutingTab(workspaceID: location.workspaceID, tabID: location.tabID),
+                      before.activeAgentSessionID == location.tab.activeAgentSessionID,
+                      window.agentModeViewModel.sessions[location.tabID]?.activeAgentSessionID.map({ $0 == entry.sessionID }) ?? true
+                else { continue }
+                let name = AgentSession.validatedName(raw)
+                guard before.name != name else { continue }
+                window.agentModeViewModel.renameSession(tabID: location.tabID, to: name)
+                attempted[entry.sessionID] = (location, name)
             }
         }
-        return changed
+        // Read back one batch with the same carrier rules, including sessions
+        // indexed by tab. A detached subscription can silently refuse a write.
+        let after = locations(for: Set(attempted.keys), windows: liveWindows(), writableOnly: true)
+        return Set(attempted.compactMap { id, change -> UUID? in
+            guard let current = after[id]?.location, current.stashedTabID == nil,
+                  current.window === change.original.window, current.workspaceID == change.original.workspaceID,
+                  current.tabID == change.original.tabID, current.tab.name == change.name else { return nil }
+            return id
+        })
     }
 
     func setPinned(_ pinned: Bool, sessionIDs: [UUID]) -> Set<UUID> {
@@ -332,6 +383,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
                 guard tabIDs.contains(tab.id) else { return false }
                 let nextOrder = group == nil ? nil : order
                 guard tab.sidebarGroup != group || tab.sidebarGroupOrder != nextOrder else { return false }
+                if tab.sidebarGroup != group { tab.sidebarGroupItemOrder = nil }
                 tab.sidebarGroup = group
                 tab.sidebarGroupOrder = nextOrder
                 return true
@@ -343,23 +395,16 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
         return changed
     }
 
-    func setGroups(_ groups: [UUID: (name: String?, order: Int?)]) -> Set<UUID> {
+    func setGroups(_ groups: [UUID: (name: String?, order: Int?, itemOrder: Int?)]) -> Set<UUID> {
         writeActiveTabField(Array(groups.keys)) { tab, id in
             guard let group = groups[id] else { return false }
             let order = group.name == nil ? nil : group.order
-            guard tab.sidebarGroup != group.name || tab.sidebarGroupOrder != order else { return false }
+            let itemOrder = group.name == nil ? nil : group.itemOrder
+            guard tab.sidebarGroup != group.name || tab.sidebarGroupOrder != order ||
+                tab.sidebarGroupItemOrder != itemOrder else { return false }
+            tab.sidebarGroupItemOrder = itemOrder
             tab.sidebarGroup = group.name
             tab.sidebarGroupOrder = order
-            return true
-        }
-    }
-
-    func setGroupOrderValues(_ values: [UUID: Int?]) -> Set<UUID> {
-        writeActiveTabField(Array(values.keys)) { tab, sessionID in
-            guard tab.sidebarGroup != nil, let value = values[sessionID], tab.sidebarGroupOrder != value else {
-                return false
-            }
-            tab.sidebarGroupOrder = value
             return true
         }
     }
@@ -370,7 +415,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
         isAuthorized: @escaping @MainActor (UUID) -> Bool
     ) async -> AgentSessionGroupOrderWriteOutcome {
         guard !values.isEmpty else { return .init() }
-        let windows = liveWindows().filter { !$0.isPreparedSessionOwner }
+        let windows = liveWindows()
         var workspaceWindows = windows.filter { $0.workspaceManager.activeWorkspaceID == workspaceID }
         guard let writer = workspaceWindows.sorted(by: { $0.windowID < $1.windowID }).first(where: {
             $0.workspaceManager.canCommitComposeTabPresentation(workspaceID: workspaceID)
@@ -380,7 +425,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
             return .init(failure: "compose_flush_rejected")
         }
         workspaceWindows = liveWindows().filter {
-            !$0.isPreparedSessionOwner && $0.workspaceManager.activeWorkspaceID == workspaceID
+            $0.workspaceManager.activeWorkspaceID == workspaceID
         }
         // Flushing can invoke synchronous subscribers. Re-read every replica and all authority
         // after it, immediately before accepting the one workspace presentation mutation.
@@ -429,7 +474,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
         guard !writer.isClosing, manager.activeWorkspaceID == workspaceID, let published = manager.activeWorkspace else {
             return .init(failure: "group_projection_changed", localChanges: true)
         }
-        writer.promptManager.loadComposeTabsFromWorkspace(published)
+        writer.promptManager.refreshComposeTabsFromWorkspace(published)
         manager.markWorkspaceDirty()
         let persistence = await manager.pollAndSaveStateWithOutcomeAsync(workspaceID: workspaceID)
         let workingCommitted: Bool = if case let .rejected(rejection) = persistence { rejection.workingCommitted } else { false }
@@ -490,7 +535,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
                 tab.sidebarGroupOrder = value
             }
             if let workspace = peer.workspaceManager.activeWorkspace {
-                peer.promptManager.loadComposeTabsFromWorkspace(workspace)
+                peer.promptManager.refreshComposeTabsFromWorkspace(workspace)
             }
         }
         guard let settled = currentProjection(), settled.rows.allSatisfy({ row in
@@ -610,6 +655,66 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
         return outcome
     }
 
+    /// Archive one already-admitted group as a single guarded stash. Unlike ordinary archive,
+    /// an owned subagent must have an exact durable binding rather than inferred placement.
+    func archiveOwnedSubagents(
+        _ sessionIDs: Set<UUID>, in window: WindowState, workspaceID: UUID,
+        validateBeforeRequiredSave: @escaping @MainActor () async -> Bool,
+        isAuthorized: @escaping @MainActor () -> Bool
+    ) async -> AgentSessionArchiveOutcome {
+        var outcome = AgentSessionArchiveOutcome()
+        guard !sessionIDs.isEmpty else { return outcome }
+        let manager = window.workspaceManager
+        let expected = locations(for: sessionIDs, windows: liveWindows(), writableOnly: true)
+        guard expected.count == sessionIDs.count, expected.values.allSatisfy({ row in
+            row.location.window === window && row.location.workspaceID == workspaceID
+                && row.location.stashedTabID == nil && row.location.tab.activeAgentSessionID == row.sessionID
+        }) else { return outcome }
+        let tabIDs = Set(expected.values.map(\.location.tabID))
+        guard tabIDs.count == sessionIDs.count else { return outcome }
+        let report = await window.promptManager.stashComposeTabs(
+            withIDs: tabIDs,
+            isMutationContextCurrent: {
+                guard manager.activeWorkspaceID == workspaceID, isAuthorized() else { return false }
+                let current = self.locations(for: sessionIDs, windows: self.liveWindows(), writableOnly: true)
+                return expected.allSatisfy { id, prior in
+                    guard let found = current[id]?.location else { return false }
+                    return found.window === window && found.workspaceID == workspaceID
+                        && found.tabID == prior.location.tabID && found.stashedTabID == nil
+                        && found.tab.activeAgentSessionID == id
+                }
+            },
+            validateBeforeRequiredSave: validateBeforeRequiredSave,
+            expandCascade: false
+        )
+        guard !report.removedComposeTabIDs.isEmpty else { return outcome }
+        let saved: WorkspaceModel?
+        let accepted: Bool
+        if let current = manager.composeTabCarrierWorkspace(workspaceID: workspaceID)?.workspace, current.isEphemeral {
+            saved = current
+            accepted = true
+        } else {
+            let persistence = await manager.pollAndSaveStateWithOutcomeAsync(workspaceID: workspaceID)
+            accepted = persistence.acceptedForLifecycleAdmission && persistence.workspaceID == workspaceID
+            saved = await manager.durableWorkspaceForMutationReadback(workspaceID: workspaceID)
+        }
+        let stashesByTab = Dictionary(grouping: saved?.stashedTabs ?? [], by: \.tab.id)
+        let stashesBySession = Dictionary(grouping: (saved?.stashedTabs ?? []).compactMap(\.tab.activeAgentSessionID), by: { $0 })
+        let activeTabs = Set((saved?.composeTabs ?? []).map(\.id))
+        let activeSessions = Set((saved?.composeTabs ?? []).compactMap(\.activeAgentSessionID))
+        let unsettledTabs = Set(report.cleanupIssues.map(\.tabID))
+        for (id, prior) in expected {
+            let tabID = prior.location.tabID
+            guard report.removedComposeTabIDs.contains(tabID) else { continue }
+            let stashes = stashesByTab[tabID] ?? []
+            let confirmed = stashes.count == 1 && stashes[0].id == report.stashIDsByComposeTabID[tabID]
+                && stashes[0].tab.activeAgentSessionID == id && stashesBySession[id]?.count == 1
+                && !activeTabs.contains(tabID) && !activeSessions.contains(id)
+            outcome.recordOwnedStash(id, saveAccepted: accepted, matchesReadback: confirmed, runtimeSettled: !unsettledTabs.contains(tabID))
+        }
+        return outcome
+    }
+
     func runState(of sessionID: UUID) -> DomainDelegationScopeTargetState {
         Self.runState(liveWindows().compactMap { $0.agentModeViewModel.authoritativeLiveSessionStates(for: [sessionID])[sessionID] })
     }
@@ -725,7 +830,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
                 }
                 continue
             }
-            window.promptManager.loadComposeTabsFromWorkspace(published.workspace)
+            window.promptManager.refreshComposeTabsFromWorkspace(published.workspace)
             manager.markWorkspaceDirty()
             let persistence = await manager.pollAndSaveStateWithOutcomeAsync(workspaceID: workspaceID)
             guard persistence.acceptedForLifecycleAdmission, persistence.workspaceID == workspaceID else {
@@ -899,6 +1004,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
             pinnedOrder: location.tab.pinnedOrder,
             sidebarGroup: location.tab.sidebarGroup,
             sidebarGroupOrder: location.tab.sidebarGroupOrder,
+            sidebarGroupItemOrder: location.tab.sidebarGroupItemOrder,
             runState: runState
         )
     }
@@ -959,7 +1065,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
             _ = mutate(&tab)
         }
         guard !changed.isEmpty, let workspace = manager.activeWorkspace else { return [] }
-        window.promptManager.loadComposeTabsFromWorkspace(workspace)
+        window.promptManager.refreshComposeTabsFromWorkspace(workspace)
         manager.markWorkspaceDirty()
         manager.pollAndSaveState()
         return changed

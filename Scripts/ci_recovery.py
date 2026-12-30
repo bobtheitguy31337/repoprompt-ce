@@ -172,8 +172,12 @@ def plan(run: dict, jobs: list[dict], diagnostics: dict[int, str], artifacts: li
                         positive(roots[0]['id']))
     if any(cause == 'evicted' for _, cause in causes):
         if len(causes) != 1:
-            if all(cause == 'evicted' and job.get('name') in SHARD_WORKERS for job, cause in causes):
-                return Decision('retry_failed', 'Only positively identified current-main shard evictions remain; retain successful siblings.')
+            if all(
+                cause == 'evicted' and (job.get('name') in SHARD_WORKERS
+                                        or STAGE_GROUPS.get(job.get('name')) == 'ci-sentry-main')
+                for job, cause in causes
+            ):
+                return Decision('retry_failed', 'Only positively identified current-main shard or Sentry evictions remain; retain successful jobs.')
             return Decision('none', 'More than one independent failure prevents an isolated concurrency recovery.')
         return Decision('retry_job', 'The current main candidate was evicted from a pending CI stage; retry uses its own run group.',
                         positive(causes[0][0]['id']))
@@ -248,8 +252,14 @@ def candidate_guard(api: GitHub, run: dict) -> str | None:
             return 'The original PR merge candidate is unavailable or ambiguous; update the PR instead of retrying unknown evidence.'
         merge = api.request(f'git/commits/{references[0]["sha"]}')
         parents = [parent.get('sha') for parent in merge.get('parents', [])]
-        if (merge.get('sha') != references[0]['sha']
-                or parents != [base.get('sha'), run['head_sha']]):
+        # pulls/<n>.base.sha can lag the merge that Actions actually tested.
+        # Check both live refs against the immutable workflow revision.
+        main_sha = api.request('git/ref/heads/main')['object']['sha']
+        merge_sha = api.request(f'git/ref/pull/{number}/merge')['object']['sha']
+        if (not re.fullmatch(r'[0-9a-f]{40}', str(main_sha))
+                or merge_sha != references[0]['sha']
+                or merge.get('sha') != references[0]['sha']
+                or parents != [main_sha, run['head_sha']]):
             return 'The PR base or merge candidate changed; update the PR instead of retrying obsolete merge evidence.'
     query = urlencode({'event': run['event'], 'branch': run['head_branch'], 'per_page': 1})
     latest = api.request(f'actions/workflows/{positive(run["workflow_id"])}/runs?{query}')['workflow_runs']

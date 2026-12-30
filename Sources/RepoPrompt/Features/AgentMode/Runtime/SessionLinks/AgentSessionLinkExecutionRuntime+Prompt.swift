@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
@@ -110,6 +111,55 @@ extension AgentSessionLinkExecutionRuntime {
         return await AgentSessionLinkRuntimeBridge.shared.hasActiveOutboundLink(
             observerEndpoint: endpoint
         )
+    }
+
+    /// Keep the shared negative outbound-link fence across projections. In-progress
+    /// membership writers withhold the same endpoint's inventory before their authority hop.
+    func mcpRequireResidentLinkFence(
+        _ endpoint: DomainAgentSessionLinkEndpointIdentity, authoritativeHasLinks: Bool = false
+    ) throws {
+        guard agentSessionLinkPromptInventoryHoldsByEndpoint[endpoint] == nil else {
+            throw MCPError.invalidParams(AgentModeViewModel.mcpResidentTargetError)
+        }
+        let published = agentSessionLinkPromptInventoryBySessionID[endpoint.sessionID]
+        let publishedLinks = published?.endpoint == endpoint && published?.inventory.isEmpty == false
+        if authoritativeHasLinks || publishedLinks {
+            throw MCPError.invalidParams(
+                "Session \(endpoint.sessionID.uuidString) is app-owned and oversees other sessions. MCP activation would revoke its oversight links. Use agent_run.steer with wait=false, agent_run.poll, and agent_manage.get_log."
+            )
+        }
+    }
+
+    /// Counts only published rows whose link IDs and generations agree with the endpoint's
+    /// current inventory. The caller separately re-proves its exact authorization.
+    func mcpResidentLaneStateCounts(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity, hasOutboundLinks: Bool, props: AgentMonitorPillProps?
+    ) throws -> (idle: Int, running: Int, awaitingUser: Int, unavailable: Int) {
+        let notReady = MCPError.invalidParams("Live status is not ready for this session binding. Retry agent_run.poll.")
+        guard agentSessionLinkPromptInventoryHoldsByEndpoint[endpoint] == nil else { throw notReady }
+        let published = agentSessionLinkPromptInventoryBySessionID[endpoint.sessionID]
+        guard hasOutboundLinks else {
+            // A grant can finish between the authority hop and the publication read.
+            guard published?.endpoint != endpoint || published?.inventory.isEmpty == true else { throw notReady }
+            return (0, 0, 0, 0)
+        }
+        guard let props, props.endpoint == endpoint, let published, published.endpoint == endpoint else { throw notReady }
+        let references = published.inventory.items.compactMap(\.reference)
+        let rows = props.outbound
+        guard references.count == published.inventory.items.count,
+              !rows.isEmpty, rows.count == references.count,
+              Set(references) == Set(rows.map { DomainAgentSessionLinkReference(linkID: $0.linkID, generation: $0.generation) })
+        else { throw notReady }
+        var counts = (idle: 0, running: 0, awaitingUser: 0, unavailable: 0)
+        for row in rows {
+            switch row.status {
+            case .idle: counts.idle += 1
+            case .running: counts.running += 1
+            case .awaitingUser: counts.awaitingUser += 1
+            case .unavailable: counts.unavailable += 1
+            }
+        }
+        return counts
     }
 
     private func agentSessionLinkAuthoritativeRunCatalogRouteToken(
@@ -249,7 +299,7 @@ extension AgentSessionLinkExecutionRuntime {
             inventory: inventory
         )
         if existing == published { return }
-        defer { agentSessionLinkReconcilePeriodicWake(for: endpoint) }
+        defer { agentSessionLinkPeriodicInventoryDidChange(for: endpoint) }
         agentSessionLinkPromptInventoryBySessionID[endpoint.sessionID] = published
         // An accepted publication names the incarnation this session UUID currently *is*, so a passive
         // queue filed under that UUID for any other incarnation belongs to a retired one. Collected
@@ -260,6 +310,7 @@ extension AgentSessionLinkExecutionRuntime {
            passive.observerEndpoint != endpoint
         {
             agentSessionLinkPassiveNoticesBySessionID.removeValue(forKey: endpoint.sessionID)
+            scope?.reconcileOversightOverseerMessageSuppression(tabID: endpoint.tabID, pending: [])
         }
     }
 
@@ -310,7 +361,6 @@ extension AgentSessionLinkExecutionRuntime {
         }
 
         record(.accepted)
-        defer { agentSessionLinkReconcilePeriodicWake(for: endpoint) }
         let becameReady = projection.isReady && !(existing?.runID == projection.runID && existing?.isReady == true)
         agentSessionLinkRunCatalogProjectionByEndpoint[endpoint] = projection
         if projection.isReady {
@@ -430,6 +480,10 @@ extension AgentSessionLinkExecutionRuntime {
             return
         }
         agentSessionLinkPassiveNoticesBySessionID[endpoint.sessionID] = snapshot
+        scope?.reconcileOversightOverseerMessageSuppression(
+            tabID: endpoint.tabID,
+            pending: snapshot.overseerMessages.map(\.occurrence)
+        )
         // This is also the auto-wake scheduling hint. Deliberately the same endpoint-addressed hook
         // rather than a second channel: whatever publishes deliverable content is exactly what a wake
         // would be scheduled against, and whatever clears it is exactly what cancels one.
@@ -461,7 +515,6 @@ extension AgentSessionLinkExecutionRuntime {
     func agentSessionLinkWithholdPromptInventory(
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> UInt64 {
-        defer { agentSessionLinkReconcilePeriodicWake(for: endpoint) }
         agentSessionLinkNextPromptInventoryHoldToken &+= 1
         let token = agentSessionLinkNextPromptInventoryHoldToken
         // An overlapping write *joins* the existing fence rather than replacing it: the baseline to
@@ -487,6 +540,7 @@ extension AgentSessionLinkExecutionRuntime {
             retracted: retracted,
             committed: nil
         )
+        agentSessionLinkPeriodicInventoryDidChange(for: endpoint)
         return token
     }
 
@@ -582,6 +636,10 @@ extension AgentSessionLinkExecutionRuntime {
             where agentSessionLinkObserverEndpoint(tabID: passive.observerEndpoint.tabID) != passive.observerEndpoint
         {
             agentSessionLinkPassiveNoticesBySessionID.removeValue(forKey: sessionID)
+            let tabID = passive.observerEndpoint.tabID
+            if agentSessionLinkObserverEndpoint(tabID: tabID).flatMap(agentSessionLinkCurrentPassiveSnapshot(for:)) == nil {
+                scope?.reconcileOversightOverseerMessageSuppression(tabID: tabID, pending: [])
+            }
         }
         // An endpoint that disappeared or rebound must not keep a reservation: the replacement
         // incarnation starts fresh, and a task still waiting on the dead one would otherwise hold
@@ -723,8 +781,7 @@ extension AgentSessionLinkExecutionRuntime {
     /// Codex, Claude native, ACP, and headless alike.
     func agentSessionLinkPromptClaimOutcome(
         for session: TabSession,
-        dispatchID: AgentSessionLinkPromptDispatchID,
-        allowsQuietCheckIn: Bool = true
+        dispatchID: AgentSessionLinkPromptDispatchID
     ) -> AgentSessionLinkPromptClaimOutcome {
         guard commands.isAvailable() else {
             return Self.dispatchRequiresLaneBatch(session, dispatchID) ? .requiredLaneBatchUnavailable : .nothingOwed
@@ -735,21 +792,31 @@ extension AgentSessionLinkExecutionRuntime {
         }
         if let periodicAttempt {
             guard periodicAttempt.phase != .cancelledBeforeDispatch,
-                  agentSessionLinkPeriodicWakeIsEligible(session, endpoint: periodicAttempt.observerEndpoint)
+                  agentSessionLinkPeriodicWakeIsEligible(
+                      session, endpoint: periodicAttempt.observerEndpoint,
+                      ignoresAutomaticWakePause: periodicAttempt.phase == .dispatching
+                  )
             else { return .requiredLaneBatchUnavailable }
         }
         guard let context = agentSessionLinkPromptContext(for: session) else {
-            // No prompt context at all still refuses a wake: the batch it exists to deliver cannot be
-            // rendered, so the turn has nothing to say. Classified by reserved family, exactly as the
-            // claim store does, so a malformed Auto-wake identity cannot report the benign
-            // "nothing owed" outcome and be dispatched as an ordinary turn.
+            if let periodicAttempt,
+               agentSessionLinkPromptInventoryHoldsByEndpoint[periodicAttempt.observerEndpoint] == nil,
+               agentSessionLinkPromptClaimStore.pendingClaim(
+                   dispatchID: effectiveID, observerSessionID: periodicAttempt.observerEndpoint.sessionID
+               ) == nil
+            {
+                // The exact periodic producer already has a message. It needs no fabricated
+                // lane claim; withholding inventory or losing a reserved claim still fails closed.
+                return .nothingOwed
+            }
+            // Other wake IDs owe a lane batch. A malformed reserved ID fails closed too.
             return effectiveID.isAutoWakeFamily ? .requiredLaneBatchUnavailable : .nothingOwed
         }
         // Snapshot only this exact observer incarnation's current UI projection. The generation-
         // qualified join remains transient local-display input: it does not enter prompt context,
         // rendering, receipts, or any lookup after this claim is constructed.
         var locationLabelsByReference: [DomainAgentSessionLinkReference: String] = [:]
-        if let props = displayProps?(context.epoch.endpoint),
+        if let props = scope?.presentation.monitorProps(for: context.epoch.endpoint),
            props.endpoint == context.epoch.endpoint
         {
             for row in props.outbound {
@@ -766,23 +833,6 @@ extension AgentSessionLinkExecutionRuntime {
                 locationLabelsByReference[reference] = locationLabel
             }
         }
-        // Preparation preserves only the original idle-route candidacy. Catalog eligibility is
-        // finalized from the actual current-route response before physical acquisition.
-        let routineQuietCheckIn: Bool = if let attempt = session.oversight.pendingAutoWake, attempt.wakeID == effectiveID.autoWakeID {
-            if attempt.phase.ownsTransportBoundary,
-               let reserved = agentSessionLinkPromptClaimStore.pendingClaim(dispatchID: effectiveID, observerSessionID: context.epoch.endpoint.sessionID)
-            {
-                (reserved.routineQuietCheckIn || (attempt.phase == .preparingDispatch && attempt.routineQuietCandidate))
-                    && selfNoopHintIsCurrent(for: session)
-            } else {
-                attempt.admissionBasis == .routineStatusOrOverflow
-                    && agentSessionLinkAutoWakeRoute(session) == .idleFollowUp
-                    && AgentSessionLinkPrompts.supportsQuietCheckIn(context.epoch.providerContext)
-                    && selfNoopHintIsCurrent(for: session)
-            }
-        } else {
-            false
-        }
         return agentSessionLinkPromptClaimStore.claimOutcome(
             dispatchID: effectiveID,
             epoch: context.epoch,
@@ -790,7 +840,8 @@ extension AgentSessionLinkExecutionRuntime {
             passiveNotices: context.passiveNotices,
             locationLabelsByReference: locationLabelsByReference,
             allowsClaimlessAutoWake: periodicAttempt != nil,
-            routineQuietCheckIn: routineQuietCheckIn && allowsQuietCheckIn,
+            requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence(for: session, autoWakeID: effectiveID.autoWakeID),
+            allowsOverseerMessages: !session.isExcludedFromOverseerMessages,
             decorateLocalInputs: { baseline in
                 #if DEBUG
                     if let decorate = self.test_agentSessionLinkLocalInputDecoration { return decorate(baseline) }
@@ -897,7 +948,6 @@ extension AgentSessionLinkExecutionRuntime {
             )
         }
         return AgentSessionLinkDecoratedProviderText(
-            quietMarkerProducerLifetime: session.retainQuietMarkerProducer(for: claim),
             dispatchContext: captured,
             text: AgentSessionLinkPromptComposer.decorated(providerText, with: claim),
             claim: claim,
@@ -905,40 +955,33 @@ extension AgentSessionLinkExecutionRuntime {
         )
     }
 
-    func selfNoopHintIsCurrent(for session: TabSession) -> Bool {
-        guard commands.isAvailable() else { return false }
-        guard ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.selfNoop),
-              let endpoint = agentSessionLinkObserverEndpoint(tabID: session.tabID),
-              let projection = agentSessionLinkRunCatalogProjectionByEndpoint[endpoint],
-              let route = projection.routeToken, route.runID == session.runID,
-              route.observerEndpoint == endpoint,
-              hasCurrentRunCatalogRouteTokenInCurrentMCPServer(route, tabID: session.tabID),
-              projection.hasUnchangedOffer,
-              projection.containsReturnedTool(Self.selfNoopCatalogDefinition) else { return false }
-        if let owner = session.activeRunOwnership,
-           session.quietLedger.hasOrdinaryOccurrence(owner: owner) { return false }
-        return true
-    }
-
-    static var selfNoopCatalogDefinition: MCP.Tool {
-        let definition = AgentSelfNoopTool.definition
-        return MCP.Tool(name: definition.name, description: definition.description, inputSchema: definition.inputSchema)
-    }
-
     func agentSessionLinkProveProviderInput(
         for session: TabSession, claim: AgentSessionLinkOutboundPromptClaim?
     ) async -> AgentSessionLinkProviderInputRelease.Proof {
         guard commands.isAvailable() else { return await AgentSessionLinkProviderInputRelease.prove(claim) { _ in false } }
-        let owner = session.activeRunOwnership
-        let attempt = session.oversight.pendingAutoWake
-        let canUpgrade = claim?.dispatchID.autoWakeID == attempt?.wakeID
-            && attempt?.phase == .preparingDispatch && attempt?.routineQuietCandidate == true
-        let proof = await AgentSessionLinkProviderInputRelease.prove(claim, managedProof: { observer, requirements in
+        return await AgentSessionLinkProviderInputRelease.prove(claim, managedProof: { observer, requirements in
             guard self.sessions[session.tabID] === session else { return nil }
             #if DEBUG
                 if let managedProof = self.test_agentSessionLinkManagedMetadataProof { return await managedProof(observer, requirements) }
             #endif
             return await AgentSessionLinkRuntimeBridge.shared.proveManagedMetadata(observer: observer, requirements: requirements)
+        }, overseerMessageProof: { message in
+            guard self.sessions[session.tabID] === session,
+                  !session.isExcludedFromOverseerMessages
+            else { return nil }
+            #if DEBUG
+                if let overseerProof = self.test_agentSessionLinkOverseerMessageProof {
+                    let withdrawal = await overseerProof(message)
+                    return session.isExcludedFromOverseerMessages ? nil : withdrawal
+                }
+            #endif
+            let withdrawal = await AgentSessionLinkRuntimeBridge.shared.proveOverseerMessageLinkActive(
+                observer: message.observerEndpoint,
+                reference: message.reference,
+                source: message.sourceEndpoint
+            )
+            guard self.sessions[session.tabID] === session, !session.isExcludedFromOverseerMessages else { return nil }
+            return withdrawal
         }) { decoration in
             guard let observer = claim?.observerEndpoint,
                   self.sessions[session.tabID] === session else { return false }
@@ -947,72 +990,6 @@ extension AgentSessionLinkExecutionRuntime {
             #endif
             return await AgentSessionLinkRuntimeBridge.shared.proveLocalInputRead(decoration, observer: observer)
         }
-        // Keep the server's stable-input observation proof the last await: a withdrawal during
-        // optional local-read proof must not survive through a lagging MainActor mirror. Its two
-        // bounded input collections establish a coherent sample, not a cross-actor atomic send.
-        // Mutations after that shared sample point linearize after the proof.
-        let projection = claim?.observerEndpoint.flatMap { agentSessionLinkRunCatalogProjectionByEndpoint[$0] }
-        let needsDeclarationProof = canUpgrade || claim?.routineQuietCheckIn == true
-        var supportsDeclaration = !needsDeclarationProof
-        if needsDeclarationProof, let projection, let route = projection.routeToken {
-            supportsDeclaration = await ServerNetworkManager.shared.hasCurrentReturnedTool(
-                Self.selfNoopCatalogDefinition, routeToken: route, projectionRevision: projection.projectionRevision
-            )
-        }
-        let currentProjection = claim?.observerEndpoint.flatMap { agentSessionLinkRunCatalogProjectionByEndpoint[$0] }
-        guard needsDeclarationProof, let claim, let owner,
-              session.isCurrentRunAttemptForCurrentBinding(owner)
-        else { return proof }
-        let supportHolds = supportsDeclaration && selfNoopHintIsCurrent(for: session)
-            && currentProjection?.projectionRevision == projection?.projectionRevision
-            && currentProjection?.routeToken == projection?.routeToken
-        let qualifies = supportHolds && agentSessionLinkPromptClaimStore.isPending(claim)
-        var finalized: AgentSessionLinkOutboundPromptClaim? = claim
-        let mayUpgrade = session.oversight.pendingAutoWake.map {
-            $0.wakeID == claim.dispatchID.autoWakeID && $0.phase == .preparingDispatch
-        } == true
-        if agentSessionLinkPromptClaimStore.isPending(claim),
-           !qualifies && claim.routineQuietCheckIn || qualifies && !claim.routineQuietCheckIn && mayUpgrade
-        {
-            finalized = agentSessionLinkPromptClaimOutcome(
-                for: session, dispatchID: claim.dispatchID, allowsQuietCheckIn: qualifies
-            ).claim
-        }
-        // Adding the hint cannot select different debt or membership from the reserved batch.
-        // If its budget would change that receipt, keep the ordinary rendering instead.
-        if finalized?.routineQuietCheckIn == true,
-           finalized?.passive != claim.passive || finalized?.membership != claim.membership
-        {
-            finalized = agentSessionLinkPromptClaimOutcome(
-                for: session, dispatchID: claim.dispatchID, allowsQuietCheckIn: false
-            ).claim
-        }
-        if var current = session.oversight.pendingAutoWake,
-           current.wakeID == claim.dispatchID.autoWakeID, current.phase == .preparingDispatch,
-           current.routineQuietCandidate
-        {
-            let definition: AgentSessionLinkReturnedDefinition
-            if let catalog = projection?.returnedCatalog {
-                let matches = catalog[MCPWindowToolName.selfNoop] ?? []
-                definition = matches.isEmpty ? .absent : matches.count != 1 ? .ambiguous
-                    : matches[0] == Self.selfNoopCatalogDefinition ? .exact : .different
-            } else {
-                definition = .unknown
-            }
-            catalogDiagnosticsSink.record(.quietQualification(
-                tabID: session.tabID, reserved: claim.routineQuietCheckIn, candidate: true,
-                routingGeneration: projection?.routeToken?.routingAuthorityGeneration,
-                definition: definition, serverProof: supportsDeclaration,
-                ordinary: session.quietLedger.hasOrdinaryOccurrence(owner: owner),
-                qualified: supportHolds && finalized?.routineQuietCheckIn == true
-            ))
-            current.routineQuietCandidate = false
-            session.oversight.pendingAutoWake = current
-        }
-        if !supportHolds || claim.routineQuietCheckIn && finalized?.routineQuietCheckIn != true {
-            session.quietLedger.noteOccurrence(owner: owner)
-        }
-        return proof.replacingClaim(finalized)
     }
 
     func agentSessionLinkHandoffProviderInput(
@@ -1025,12 +1002,21 @@ extension AgentSessionLinkExecutionRuntime {
         if claim?.managedMetadataRequirements.isEmpty == false {
             AgentSessionLinkRuntimeBridge.shared.reconcileManagedMetadataAuthority()
         }
-        let finalized = proof.claim.flatMap { prepared in
+        let preparedClaim = proof.claim.flatMap { prepared in
             prepared.dispatchID == claim?.dispatchID && prepared.epochToken == claim?.epochToken
                 && prepared.observerEndpoint == claim?.observerEndpoint ? prepared : nil
-        } ?? claim
-        let released = AgentSessionLinkProviderInputRelease.handoff(
+        }
+        let finalized = preparedClaim ?? claim
+        var released = AgentSessionLinkProviderInputRelease.handoff(
             original: finalized, proof: proof,
+            allowsOverseerMessages: sessions[session.tabID] === session && !session.isExcludedFromOverseerMessages,
+            isOverseerMessageStillAuthorized: { message in
+                session.oversight.overseerMessageOwners[message.occurrence] == nil
+                    && self.overseerMessageLinkStillAuthorized(message, for: session)
+            },
+            wakeClaimSupportsAdmission: { candidate in
+                self.agentSessionLinkWakeClaimSupportsAdmission(candidate, for: session)
+            },
             current: { self.agentSessionLinkPromptClaimOutcome(for: session, dispatchID: dispatchID) },
             isPending: { self.agentSessionLinkPromptClaimStore.isPending($0) },
             consume: { decoration in
@@ -1038,13 +1024,11 @@ extension AgentSessionLinkExecutionRuntime {
                 return AgentSessionLinkRuntimeBridge.shared.consumeLocalInputHandoff(decoration, observer: observer)
             }
         )
-        // Callers retain their transport fences around proof. Synchronous handoff may only
-        // remove qualification, including qualification first gained by this proof.
-        if finalized?.routineQuietCheckIn == true, released.claim?.routineQuietCheckIn != true,
-           let owner = session.activeRunOwnership, session.isCurrentRunAttemptForCurrentBinding(owner)
-        {
-            session.quietLedger.noteOccurrence(owner: owner)
+        if !released.mustAbortDispatch, let message = released.claim?.overseerMessage {
+            session.oversight.overseerMessageOwners[message.occurrence] = dispatchID
         }
+        agentSessionLinkReconcileReleasedWakeMessages(for: session, dispatchID: dispatchID, finalized: finalized, released: released)
+        if !released.mustAbortDispatch { released.tabNamingCue = AgentSessionProviderInputRuntime.tabNamingCue(for: session, dispatchID: dispatchID, links: self) }
         return released
     }
 
@@ -1055,6 +1039,47 @@ extension AgentSessionLinkExecutionRuntime {
         guard commands.isAvailable() else { return !Self.dispatchRequiresLaneBatch(session, dispatchID) }
         return providerSwitchAcquirePhysicalDispatch(session: session, dispatchID: dispatchID)
             && agentSessionLinkAcquireAutoWakePhysicalDispatch(for: session, dispatchID: dispatchID)
+    }
+
+    /// A rejected RPC did not pay its receipt. Retry the released baseline only, never a new
+    /// claim or optional Read decoration. The caller settles exactly the returned claim.
+    func agentSessionLinkRetryPendingBaseline(
+        for session: TabSession, dispatchID: AgentSessionLinkPromptDispatchID,
+        claim: AgentSessionLinkOutboundPromptClaim, proof: AgentSessionLinkProviderInputRelease.Proof?
+    ) throws -> AgentSessionLinkOutboundPromptClaim? {
+        var retainsMessage = false
+        defer {
+            // A veto or a stripped retry cannot pay the first attempt's pending receipt.
+            if !retainsMessage, claim.overseerMessage != nil {
+                session.oversight.releaseOverseerMessages(for: dispatchID)
+            }
+        }
+        if !claim.managedMetadataRequirements.isEmpty {
+            AgentSessionLinkRuntimeBridge.shared.reconcileManagedMetadataAuthority()
+        }
+        guard commands.isAvailable(), sessions[session.tabID] === session,
+              agentSessionLinkEffectiveDispatchID(for: session, dispatchID: dispatchID) == claim.dispatchID
+        else { throw CancellationError() }
+        let context = agentSessionLinkPromptContext(for: session)
+        let current = context.map { agentSessionLinkPromptClaimStore.canRetryPendingClaim(claim, context: $0) } ?? false
+        // Only an already acquired periodic turn has independent input after losing its lane batch.
+        var requiresLaneBatch = claim.dispatchID.isAutoWakeFamily
+        if let attempt = session.oversight.pendingAutoWake, attempt.isPeriodic, attempt.wakeID == claim.dispatchID.autoWakeID {
+            guard attempt.phase == .dispatching, attempt.periodicProducerDispatchID == dispatchID,
+                  attempt.observerEndpoint == claim.observerEndpoint,
+                  agentSessionLinkPeriodicWakeIsEligible(
+                      session, endpoint: attempt.observerEndpoint, ignoresAutomaticWakePause: true
+                  )
+            else { throw CancellationError() }
+            requiresLaneBatch = false
+        }
+        let released = handoffLinkBaseline(
+            for: session, claim: claim.baselineOnly, proof: proof, isCurrent: current,
+            requiresLaneBatch: requiresLaneBatch, accepted: false, retrying: dispatchID
+        )
+        guard !released.mustAbortDispatch else { throw CancellationError() }
+        retainsMessage = released.claim?.overseerMessage != nil
+        return released.claim
     }
 
     /// Auth recovery has already paid its receipt. Preserve those immutable bytes rather than
@@ -1069,8 +1094,88 @@ extension AgentSessionLinkExecutionRuntime {
         let isCurrent = claim.map {
             agentSessionLinkCanReuseAcceptedPromptClaim($0, for: session, dispatchID: $0.dispatchID)
         } ?? false
+        return handoffLinkBaseline(
+            for: session, claim: claim, proof: proof, isCurrent: isCurrent,
+            requiresLaneBatch: requiresLaneBatch, accepted: true
+        )
+    }
+
+    private func handoffLinkBaseline(
+        for session: TabSession, claim: AgentSessionLinkOutboundPromptClaim?,
+        proof: AgentSessionLinkProviderInputRelease.Proof?, isCurrent: Bool,
+        requiresLaneBatch: Bool, accepted: Bool, retrying dispatchID: AgentSessionLinkPromptDispatchID? = nil
+    ) -> AgentSessionLinkProviderInputRelease.ReleasedDispatchContext {
+        let allowsOverseerMessages = sessions[session.tabID] === session && !session.isExcludedFromOverseerMessages
         return AgentSessionLinkProviderInputRelease.handoffAcceptedReplay(
-            claim, proof: proof, isCurrent: isCurrent, requiresLaneBatch: requiresLaneBatch
+            claim, proof: proof, isCurrent: isCurrent, requiresLaneBatch: requiresLaneBatch,
+            allowsOverseerMessages: allowsOverseerMessages,
+            isOverseerMessageStillAuthorized: { message in
+                guard self.overseerMessageLinkStillAuthorized(message, for: session) else { return false }
+                // An accepted replay has already removed this occurrence from the queue.
+                if accepted { return true }
+                guard let dispatchID, session.oversight.overseerMessageOwners[message.occurrence] == dispatchID else { return false }
+                return self.agentSessionLinkCurrentPassiveSnapshot(for: message.observerEndpoint)?
+                    .overseerMessages.contains { $0.occurrence == message.occurrence && $0.sourceEndpoint == message.sourceEndpoint } == true
+            },
+            wakeClaimSupportsAdmission: { candidate in
+                self.agentSessionLinkWakeClaimSupportsAdmission(
+                    candidate,
+                    for: session,
+                    isAcceptedReplay: accepted,
+                    overseerMessageWasStripped: claim?.overseerMessage != nil && candidate.overseerMessage == nil
+                )
+            }
+        )
+    }
+
+    private func overseerMessageLinkStillAuthorized(
+        _ message: AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent,
+        for session: TabSession
+    ) -> Bool {
+        guard commands.isAvailable(), !AgentSessionLinkRuntimeBridge.shared.isFrozenForTermination,
+              sessions[session.tabID] === session,
+              !session.isExcludedFromOverseerMessages,
+              let context = agentSessionLinkPromptContext(for: session),
+              context.epoch.allowsSupplement,
+              context.epoch.endpoint == message.observerEndpoint
+        else {
+            return false
+        }
+        return context.inventory.items.contains {
+            $0.targetSessionID == message.sourceEndpoint.sessionID && $0.reference == message.reference
+        }
+    }
+
+    func requiredOverseerMessageOccurrence(
+        for session: TabSession,
+        autoWakeID: UUID?
+    ) -> AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity? {
+        guard let autoWakeID,
+              let attempt = session.oversight.pendingAutoWake,
+              attempt.wakeID == autoWakeID
+        else { return nil }
+        return attempt.requiredOverseerMessageOccurrence
+    }
+
+    /// Actual bounded rendered size of the next eligible pending overseer message for `session`,
+    /// or `0` when none is pending or Computer Use excludes messages. Shares selection with
+    /// `AgentSessionLinkPrompts.rendered(_:)`.
+    func pendingOverseerMessageRenderedBytes(
+        for session: TabSession,
+        requiredOccurrence: AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity? = nil
+    ) -> Int {
+        guard !session.isExcludedFromOverseerMessages,
+              let context = agentSessionLinkPromptContext(for: session),
+              let passive = context.passiveNotices,
+              passive.isEnabled, passive.isDeliverable,
+              let selected = AgentSessionLinkPrompts.selectedOverseerMessage(
+                  in: passive,
+                  requiredOccurrence: requiredOccurrence
+              )
+        else { return 0 }
+        return min(
+            AgentSessionLinkPrompts.overseerMessageBlock(selected).utf8.count,
+            AgentSessionLinkPrompts.maximumOverseerMessageRenderedBytes
         )
     }
 
@@ -1094,7 +1199,7 @@ extension AgentSessionLinkExecutionRuntime {
         guard commands.isAvailable() else { return }
         providerSwitchRecordPhysicalAcceptance(session: session, context: context)
         guard context?.isPeriodic == true else {
-            acceptAgentSessionLinkPromptClaim(claim)
+            acceptAgentSessionLinkPromptClaim(claim, markerPlacement: context?.markerPlacement)
             return
         }
         if let attempt = session.oversight.pendingAutoWake,
@@ -1109,23 +1214,27 @@ extension AgentSessionLinkExecutionRuntime {
             }
             session.noteMonitorObservationInputsChanged()
         }
-        if let claim {
-            agentSessionLinkPromptClaimStore.accept(claim)
-            if let passive = claim.passive {
-                AgentSessionLinkRuntimeBridge.shared.applyPassiveMonitorNoticeReceipt(
-                    passive.receipt, observerEndpoint: passive.observerEndpoint
-                )
-            }
-        }
+        acceptAgentSessionLinkReceipt(claim)
         agentSessionLinkDrainAutoWakeReevaluationIfOwed(session: session)
     }
 
-    func acceptAgentSessionLinkPromptClaim(_ claim: AgentSessionLinkOutboundPromptClaim?) {
+    /// Settle the captured claim without touching the session now occupying the tab.
+    func acceptAgentSessionLinkReceipt(_ claim: AgentSessionLinkOutboundPromptClaim?) {
+        guard commands.isAvailable(), let claim else { return }
+        agentSessionLinkPromptClaimStore.accept(claim)
+        if let passive = claim.passive {
+            AgentSessionLinkRuntimeBridge.shared.applyPassiveMonitorNoticeReceipt(
+                passive.receipt, observerEndpoint: passive.observerEndpoint
+            )
+        }
+    }
+
+    func acceptAgentSessionLinkPromptClaim(_ claim: AgentSessionLinkOutboundPromptClaim?, markerPlacement: AgentSessionLinkHostMarkerPlacement? = nil) {
         guard commands.isAvailable() else { return }
         guard let claim else { return }
         agentSessionLinkPromptClaimStore.accept(claim)
         guard let passive = claim.passive else { return }
-        agentSessionLinkRecordAcceptedAutoWake(claim)
+        agentSessionLinkRecordAcceptedAutoWake(claim, markerPlacement: markerPlacement)
         AgentSessionLinkRuntimeBridge.shared.applyPassiveMonitorNoticeReceipt(
             passive.receipt,
             observerEndpoint: passive.observerEndpoint

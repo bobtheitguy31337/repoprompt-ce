@@ -1,15 +1,73 @@
 import Foundation
+import RepoPromptACPProviders
+import RepoPromptAgentRuntime
+import RepoPromptAIContracts
 @testable import RepoPromptApp
+@testable import RepoPromptDomainRuntime
+import RepoPromptInstrumentation
+import RepoPromptSettingsCore
+import RepoPromptWorkspaceContext
 import XCTest
 
 @MainActor
 final class AgentSessionPinOrderTests: XCTestCase {
-    func testExplicitPinnedOrderPrecedesLegacyActivityOrder() {
+    func testFilteredReorderReusesVisibleSlotsWithoutOverwritingHiddenPinsOrGroupItems() {
+        let a = ComposeTabState(name: "A", isPinned: true, pinnedOrder: 0)
+        let hidden = ComposeTabState(name: "Hidden", isPinned: true, pinnedOrder: 1)
+        let c = ComposeTabState(name: "C", isPinned: true, pinnedOrder: 2)
+        let outsider = ComposeTabState(name: "Other", sidebarGroup: "Work")
+        let tabs = [c, hidden, a, outsider]
+        let ranks = AgentSidebarTabOrganizationService.manualRanks(tabs: tabs, moving: c.id, into: nil, desired: [c.id, a.id])
+        XCTAssertEqual(ranks, [c.id: 0, a.id: 2])
+        XCTAssertNil(AgentSidebarTabOrganizationService.manualRanks(tabs: tabs, moving: c.id, into: nil, desired: [c.id, outsider.id]))
+        XCTAssertNil(AgentSidebarTabOrganizationService.manualRanks(tabs: tabs, moving: c.id, into: nil, desired: [c.id, c.id]))
+        XCTAssertNil(AgentSidebarTabOrganizationService.manualRanks(tabs: [a], moving: c.id, into: nil, desired: [c.id, a.id]))
+
+        let members = [a, hidden, c].map { tab in
+            var item = tab
+            item.sidebarGroup = "Review"
+            item.sidebarGroupItemOrder = tab.pinnedOrder
+            return item
+        }
+        let joined = AgentSidebarTabOrganizationService.manualRanks(
+            tabs: members + [outsider], moving: outsider.id, into: "Review", desired: [c.id, outsider.id, a.id]
+        )
+        XCTAssertEqual(joined, [c.id: 0, outsider.id: 2, a.id: 3])
+    }
+
+    func testMovingNameSortedHeadersUsesDisplayedNeighborsAndRetainsFilteredGroups() {
+        let tabs = ["C", "Hidden", "B", "A"].enumerated().map { rank, name in
+            ComposeTabState(name: name, sidebarGroup: name, sidebarGroupOrder: rank)
+        }
+        // Name shows A, B, C. Moving C up must land between A and B in Custom Order.
+        let order = AgentSidebarTabOrganizationService.reorderedGroups(tabs: tabs, visibleOrder: ["A", "C", "B"])
+        XCTAssertEqual(order, ["A", "Hidden", "C", "B"])
+        XCTAssertNil(AgentSidebarTabOrganizationService.reorderedGroups(tabs: tabs, visibleOrder: ["C", "Gone"]))
+        XCTAssertNil(AgentSidebarTabOrganizationService.reorderedGroups(tabs: tabs, visibleOrder: ["B", "B"]))
+    }
+
+    func testSidebarDropRejectsPlainTextOtherWindowsAndCancelledDrags() {
+        let coordinator = AgentSidebarDragCoordinator()
+        let workspaceID = UUID()
+        let cancelled = coordinator.beginGroupDrag(name: "Work", workspaceID: workspaceID)
+        XCTAssertFalse(coordinator.owns([NSItemProvider(object: "Work" as NSString)]))
+        let next = coordinator.beginSessionDrag(tabID: UUID(), sessionID: UUID(), workspaceID: workspaceID, sourceSection: .pinned)
+        XCTAssertFalse(coordinator.owns([cancelled]))
+        XCTAssertFalse(coordinator.owns([next, cancelled]))
+        XCTAssertTrue(coordinator.owns([next]))
+        let other = AgentSidebarDragCoordinator()
+        _ = other.beginGroupDrag(name: "Work", workspaceID: workspaceID)
+        XCTAssertFalse(other.owns([next]))
+        coordinator.clear()
+        XCTAssertFalse(coordinator.owns([next]))
+    }
+
+    func testExplicitPinRanksPrecedeRecencyOrderedUnrankedPins() {
         let now = Date(timeIntervalSince1970: 1000)
-        let legacyNew = tab("Legacy new", modified: now, pinned: true)
-        let legacyOld = tab("Legacy old", modified: now.addingTimeInterval(-100), pinned: true)
-        let manualSecond = tab("Manual second", modified: now.addingTimeInterval(-200), pinned: true, order: 1)
-        let manualFirst = tab("Manual first", modified: now.addingTimeInterval(-300), pinned: true, order: 0)
+        let legacyNew = tab("Build 10", modified: now, pinned: true)
+        let legacyOld = tab("build 2", modified: now.addingTimeInterval(-100), pinned: true)
+        let manualSecond = tab("Alpha", modified: now.addingTimeInterval(-200), pinned: true, order: 1)
+        let manualFirst = tab("Zulu", modified: now.addingTimeInterval(-300), pinned: true, order: 0)
         let unpinned = tab("Unpinned", modified: now.addingTimeInterval(100), pinned: false)
         let tabs = [legacyNew, legacyOld, manualSecond, manualFirst, unpinned]
         let rows = AgentModeSidebarSessionBuilder(
@@ -24,23 +82,40 @@ final class AgentSessionPinOrderTests: XCTestCase {
         ).build()
 
         XCTAssertEqual(rows.map(\.title), [
-            "Manual first", "Manual second", "Legacy new", "Legacy old", "Unpinned"
+            "Zulu", "Alpha", "Build 10", "build 2", "Unpinned"
         ])
     }
 
-    func testPinOrderRoundTripsAndLegacyTabDecodesWithoutOrder() throws {
-        let original = tab("Pinned", modified: Date(timeIntervalSince1970: 100), pinned: true, order: 3)
+    func testPinOrderAndGroupItemOrderRoundTripAndLegacyTabDecodesWithoutOrder() throws {
+        let original = ComposeTabState(
+            name: "Pinned",
+            lastModified: Date(timeIntervalSince1970: 100),
+            isPinned: true,
+            pinnedOrder: 3,
+            sidebarGroup: "Work",
+            sidebarGroupOrder: 1,
+            sidebarGroupItemOrder: 2,
+            activeAgentSessionID: UUID()
+        )
         let encoded = try JSONEncoder().encode(original)
-        XCTAssertEqual(try JSONDecoder().decode(ComposeTabState.self, from: encoded).pinnedOrder, 3)
+        let decoded = try JSONDecoder().decode(ComposeTabState.self, from: encoded)
+        XCTAssertEqual(decoded.pinnedOrder, 3)
+        XCTAssertEqual(decoded.sidebarGroupItemOrder, 2)
 
         var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
         legacy.removeValue(forKey: "pinnedOrder")
+        legacy.removeValue(forKey: "sidebarGroupItemOrder")
         let legacyData = try JSONSerialization.data(withJSONObject: legacy)
-        XCTAssertNil(try JSONDecoder().decode(ComposeTabState.self, from: legacyData).pinnedOrder)
+        let legacyDecoded = try JSONDecoder().decode(ComposeTabState.self, from: legacyData)
+        XCTAssertNil(legacyDecoded.pinnedOrder)
+        XCTAssertNil(legacyDecoded.sidebarGroupItemOrder)
 
         legacy["pinnedOrder"] = "future-format"
+        legacy["sidebarGroupItemOrder"] = "future-format"
         let malformedData = try JSONSerialization.data(withJSONObject: legacy)
-        XCTAssertNil(try JSONDecoder().decode(ComposeTabState.self, from: malformedData).pinnedOrder)
+        let malformedDecoded = try JSONDecoder().decode(ComposeTabState.self, from: malformedData)
+        XCTAssertNil(malformedDecoded.pinnedOrder)
+        XCTAssertNil(malformedDecoded.sidebarGroupItemOrder)
     }
 
     private func tab(
@@ -200,7 +275,7 @@ final class AgentSidebarRestoreCharacterizationTests: XCTestCase {
         )
     }
 
-    func testManualAndLegacyPinsKeepPinRulesWithBaselineOrdinalWithinPeers() {
+    func testManualPinsPreserveOrderAndUnrankedPinsFollowRecency() {
         let tabs = [
             tab(5, modified: -4320, pinned: true, order: 1),
             tab(6, modified: -7200, pinned: true, order: 0),
@@ -208,28 +283,57 @@ final class AgentSidebarRestoreCharacterizationTests: XCTestCase {
             tab(8, modified: -1440, pinned: true),
             tab(9, modified: 0)
         ]
-        let newerT8 = [entry(8, interaction: 0)]
-        assertProjection(
-            "settled legacy recency reorders",
-            build(tabs, entries: newerT8),
-            rows: "6/106/-/0/-7200/-/-;5/105/-/0/-4320/-/-;8/108/-/0/0/0/-;7/107/-/0/-60/-/-;9/109/-/0/0/-/-",
-            groups: "6:previous:6;5:previous:5;8:today:8;7:today:7;9:today:9",
-            sections: "6:previous:6,5;8:today:8,7,9"
-        )
         let baseline = makeBaseline(tabs)
-        assertProjection(
-            "baseline legacy pins keep captured ordinal and bucket",
-            build(tabs, entries: newerT8, baseline: baseline),
-            rows: "6/106/-/0/-7200/-/-;5/105/-/0/-4320/-/-;7/107/-/0/-60/-/-;8/108/-/0/0/0/-;9/109/-/0/0/-/-",
-            groups: "6:previous:6;5:previous:5;7:today:7;8:yesterday:8;9:today:9",
-            sections: "6:previous:6,5;7:today:7;8:yesterday:8;9:today:9"
-        )
-        // An uncovered pinned row stays in its pin group, after covered legacy peers.
-        let withNewPin = tabs + [tab(10, modified: 0, pinned: true)]
+        let entries = [entry(7, interaction: -60), entry(8, interaction: 0)]
+        for state in [baseline, nil] {
+            assertProjection(
+                state == nil ? "settled pins" : "restoring pins",
+                build(tabs, entries: entries, baseline: state),
+                rows: "6/106/-/0/-7200/-/-;5/105/-/0/-4320/-/-;8/108/-/0/0/0/-;7/107/-/0/-60/-60/-;9/109/-/0/0/-/-",
+                groups: "6:pinned:6;5:pinned:5;8:pinned:8;7:pinned:7;9:today:9",
+                sections: "6:pinned:6,5,8,7;9:today:9"
+            )
+        }
+        var newPin = tab(10, modified: -7200, pinned: true)
+        newPin.name = "Notes"
+        let expanded = tabs + [newPin]
         XCTAssertEqual(
-            build(withNewPin, baseline: baseline).map { label($0.id) },
-            ["6", "5", "7", "8", "10", "9"]
+            build(expanded, baseline: baseline).map { label($0.id) },
+            ["6", "5", "7", "8", "10", "9"], "Unranked pins sort by recency (7 at -60, 8 at -1440, 10 at -7200)"
         )
+        XCTAssertEqual(
+            build(expanded, entries: entries, baseline: baseline).map { label($0.id) },
+            ["6", "5", "8", "7", "10", "9"], "Fresher index interaction moves 8 ahead of 7, while older 10 follows"
+        )
+    }
+
+    func testPinnedRootsShareOneRecencySectionAboveDatedThreads() {
+        var tabs = [
+            tab(1, modified: 0, pinned: true), tab(2, modified: -4320, pinned: true),
+            tab(3, modified: -60, pinned: true), tab(4, modified: -1440, pinned: true),
+            tab(5, modified: 0, pinned: true), tab(6, modified: -10),
+            tab(7, modified: -30), tab(8, modified: -4320), tab(9, modified: -2880, pinned: true)
+        ]
+        let names = ["Willow", "Harbor", "Violet", "river", "Apple", "Child", "Today row", "Old row", "Berry"]
+        for index in tabs.indices {
+            tabs[index].name = names[index]
+        }
+        let children = [
+            entry(5, interaction: 0, parent: 101), entry(6, interaction: -10, parent: 102),
+            entry(9, interaction: -2880, parent: 108)
+        ]
+        let rows = build(tabs, entries: children)
+        let rendered = AgentSidebarDateSectionBuilder.renderedActiveRowsWithSections(
+            for: rows, sortConfig: .default, collapsedSections: [], now: day, calendar: calendar
+        )
+        XCTAssertEqual(rendered.filter(\.showsHeader).map(\.headerTitle), ["Pinned", "Today", "Previous"])
+        // Unranked pinned roots sort by newest thread activity: Willow (0), Harbor (child -10), Violet (-60), river (-1440)
+        XCTAssertEqual(rendered.map(\.session.title), [
+            "Willow", "Apple", "Harbor", "Child", "Violet", "river", "Today row", "Old row", "Berry"
+        ])
+        XCTAssertEqual(rendered.map(\.session.depth), [0, 1, 0, 1, 0, 0, 0, 0, 1])
+        XCTAssertTrue(rendered.prefix(6).allSatisfy(\.suppressesInlinePinIndicator))
+        XCTAssertTrue(rendered.dropFirst(6).allSatisfy { !$0.suppressesInlinePinIndicator })
     }
 
     func testParentChildArrivalPermutationsStayFlatUntilReleaseThenThread() {
@@ -434,3 +538,1043 @@ final class AgentSidebarRestoreCharacterizationTests: XCTestCase {
         UUID(uuidString: "00000000-0000-0000-0000-\(String(format: "%012d", number))")!
     }
 }
+
+private actor PinRaceGate {
+    private var entered = false
+    private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
+    private var opened = false
+    private var openWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func pauseOnce() async {
+        if opened { return }
+        entered = true
+        let waiters = enteredWaiters
+        enteredWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+        await withCheckedContinuation { continuation in
+            if opened {
+                continuation.resume()
+            } else {
+                openWaiters.append(continuation)
+            }
+        }
+    }
+
+    func waitUntilEntered() async {
+        if entered { return }
+        await withCheckedContinuation { continuation in
+            if entered {
+                continuation.resume()
+            } else {
+                enteredWaiters.append(continuation)
+            }
+        }
+    }
+
+    func open() {
+        opened = true
+        let waiters = openWaiters
+        openWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+}
+
+@MainActor
+final class AgentSessionPinDuringInitTests: XCTestCase {
+    private struct Harness {
+        let host: AgentSessionRuntimeHost
+        let session: AgentTabSession
+        let links: AgentSessionLinkExecutionRuntime
+        let provider: AgentSessionLinkCapturingACPProvider
+        let authority: DomainWorkspaceAuthorityClient
+        let workspaceID: UUID
+        let tabID: UUID
+        let fileURL: URL
+        let files: WorkspaceFileContextStore
+        let domain: MCPDomainRuntime
+        let settingsLease: APISettingsRuntimeLease
+        let activations: AgentWorkspaceSessionIndexStore
+    }
+
+    func testPinDuringFreshCreationPreservesPinAndCompletesBinding() async throws {
+        let gate = PinRaceGate()
+        let harness = try await makeHarness(
+            boundCanonicalCarrier: false,
+            commandWillExecute: { envelope in
+                if case .replaceWorkingDocument = envelope.command {
+                    await gate.pauseOnce()
+                }
+            }
+        )
+        let submission = try claimFreshSubmission(in: harness)
+        defer { _ = harness.host.scope.submissions.release(submission) }
+
+        let pending = Task {
+            try await harness.host.prepareFreshCreation(submission: submission)
+        }
+        await gate.waitUntilEntered()
+        let createdSessionID = try XCTUnwrap(harness.session.activeAgentSessionID)
+
+        // Simulate PromptViewModel.setComposeTabsPinned -> workspace save landing while
+        // prepareFreshCreation is between canonical snapshot capture and carrier write.
+        try await mutateCanonicalWorkspace(in: harness) { workspace in
+            let index = try XCTUnwrap(workspace.composeTabs.firstIndex(where: { $0.id == harness.tabID }))
+            workspace.composeTabs[index].isPinned = true
+            workspace.composeTabs[index].pinnedOrder = 0
+            workspace.composeTabs[index].lastModified = Date().addingTimeInterval(5)
+            workspace.dateModified = Date().addingTimeInterval(5)
+        }
+
+        await gate.open()
+
+        let prepared = try await pending.value
+        XCTAssertTrue(prepared.command.isCurrent)
+        XCTAssertEqual(prepared.command.writer.identity.sessionID, createdSessionID)
+        XCTAssertTrue(prepared.stopFence.permitsStart(of: harness.session))
+        XCTAssertTrue(harness.session.permitsBoundOperationAndSave)
+
+        let latestSnapshot = await harness.authority.canonicalWorkspaceSnapshot(harness.workspaceID)
+        let snapshot = try XCTUnwrap(latestSnapshot)
+        let persistedWorkspace = try JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes)
+        let persistedTab = try XCTUnwrap(persistedWorkspace.composeTabs.first(where: { $0.id == harness.tabID }))
+        XCTAssertEqual(persistedTab.activeAgentSessionID, createdSessionID)
+        XCTAssertTrue(persistedTab.isPinned, "Fresh creation rebase must preserve the concurrent pin state")
+        XCTAssertEqual(persistedTab.pinnedOrder, 0)
+    }
+
+    func testFirstSendDistinguishesWorkspaceRefusalsFromRebasableConflicts() {
+        let diagnostic = "/private/workspace"
+        func check(_ code: DomainCommandErrorCode, _ disposition: DomainCommandDisposition = .failed) throws {
+            try FirstSendWorkspaceFailure.checkPublication(.init(
+                operationID: UUID(), disposition: disposition,
+                before: nil, after: nil, catalogRevision: 0, resultingDigest: nil,
+                errorCode: code, diagnostic: diagnostic
+            ))
+        }
+
+        let conflicts: [(DomainAuthorityHealth, DomainCommandErrorCode, FirstSendWorkspaceFailure)] = [
+            (.externalConflict(reason: diagnostic), .workspaceExternalConflict, .externalConflict),
+            (.degradedReadOnly(reason: diagnostic), .workspaceReadOnlyDegraded, .readOnly)
+        ]
+        for (health, code, refusal) in conflicts {
+            XCTAssertThrowsError(try FirstSendWorkspaceFailure.checkHealth(health)) {
+                XCTAssertEqual($0 as? FirstSendWorkspaceFailure, refusal)
+            }
+            XCTAssertThrowsError(try check(code, code == .workspaceExternalConflict ? .conflict : .readOnly)) {
+                XCTAssertEqual($0 as? FirstSendWorkspaceFailure, refusal)
+                XCTAssertFalse($0.localizedDescription.contains(diagnostic))
+            }
+        }
+        XCTAssertThrowsError(try check(.lockTimedOut)) { XCTAssertEqual($0 as? FirstSendWorkspaceFailure, .busy) }
+        XCTAssertThrowsError(try check(.runtimeReadOnlyDegraded, .readOnly)) { XCTAssertEqual($0 as? FirstSendWorkspaceFailure, .readOnly) }
+        XCTAssertThrowsError(try check(.persistenceFailure)) { XCTAssertEqual($0 as? FirstSendWorkspaceFailure, .saveFailed) }
+        XCTAssertNoThrow(try check(.stateConflict, .conflict))
+        XCTAssertNoThrow(try check(.cancelled))
+    }
+
+    func testFirstSendReportsRecoveryRefusalWithoutPublishingOrBindingTheDraft() async throws {
+        struct FullDisk: Error, CustomStringConvertible {
+            var description: String {
+                "temp_open_failed_28 /private/workspace"
+            }
+        }
+
+        let harness = try await makeHarness(
+            boundCanonicalCarrier: false,
+            durableReplacementGuard: .init { replacement in
+                if replacement.location == .workingDocument { throw FullDisk() }
+            }
+        )
+        let original = await harness.authority.canonicalWorkspaceSnapshot(harness.workspaceID)
+        let model = try JSONDecoder().decode(WorkspaceModel.self, from: XCTUnwrap(original).document.documentBytes)
+        var draft = try XCTUnwrap(model.composeTabs.first { $0.id == harness.tabID })
+        draft.isForegroundAgentDraft = true
+        // First create a dirty working copy. Publishing the draft would replace those bytes.
+        try await mutateCanonicalWorkspace(in: harness) { workspace in
+            workspace.composeTabs.removeAll { $0.id == harness.tabID }
+        }
+        let captured = await harness.authority.canonicalWorkspaceSnapshot(harness.workspaceID)
+        let before = try XCTUnwrap(captured)
+        XCTAssertNotNil(before.revisions.dirtyRevision)
+        harness.session.initializeUnboundConversation(isForegroundDraft: true)
+        harness.host.scope.drafts.write(tabID: harness.tabID, text: "first message")
+        let submission = try claimFreshSubmission(in: harness)
+        defer { _ = harness.host.scope.submissions.release(submission) }
+        harness.host.scope.submissions.captureSubmittedDraft(submission)
+        XCTAssertEqual(harness.session.draftText, "")
+        harness.host.scope.drafts.write(tabID: harness.tabID, text: "newer typing")
+
+        do {
+            _ = try await harness.host.prepareFreshCreation(submission: submission, draftCarrier: draft)
+            XCTFail("A failed recovery backup must block publication")
+        } catch let error as WorkspaceRecoveryBackupBlockedError {
+            let message = try XCTUnwrap(error.errorDescription)
+            XCTAssertTrue(message.contains("disk is full"))
+            XCTAssertFalse(message.contains("/private/workspace"))
+            XCTAssertFalse(message.contains("temp_open_failed"))
+            submission.cancellation.restoreOwedDraftIfNeeded(message: message)
+            XCTAssertEqual(harness.session.draftText, "first message\nnewer typing")
+        }
+
+        let after = await harness.authority.canonicalWorkspaceSnapshot(harness.workspaceID)
+        XCTAssertEqual(after?.revisions, before.revisions)
+        XCTAssertEqual(after?.document.documentBytes, before.document.documentBytes)
+        XCTAssertNil(harness.session.activeAgentSessionID)
+        XCTAssertNil(harness.session.persistentSessionBindingIdentity)
+        XCTAssertTrue(harness.session.isUnsentForegroundComposer)
+        XCTAssertTrue(harness.provider.promptedMessages.isEmpty)
+    }
+
+    func testForegroundFirstSendRebasesOntoAutosavedDraftAndPreservesOpaqueTabData() async throws {
+        try await checkForegroundDraftRebase(removeAfterAutosave: false)
+    }
+
+    func testFirstSendCannotReinsertADraftThatWasPublishedThenRemovedDuringTheWrite() async throws {
+        try await checkForegroundDraftRebase(removeAfterAutosave: true)
+    }
+
+    private func checkForegroundDraftRebase(removeAfterAutosave: Bool) async throws {
+        let gate = PinRaceGate()
+        let harness = try await makeHarness(
+            boundCanonicalCarrier: false,
+            commandWillExecute: { envelope in
+                if case .replaceWorkingDocument = envelope.command {
+                    await gate.pauseOnce()
+                }
+            }
+        )
+        let original = await harness.authority.canonicalWorkspaceSnapshot(harness.workspaceID)
+        let model = try JSONDecoder().decode(WorkspaceModel.self, from: XCTUnwrap(original).document.documentBytes)
+        var draft = try XCTUnwrap(model.composeTabs.first { $0.id == harness.tabID })
+        draft.isForegroundAgentDraft = true
+        try await mutateCanonicalWorkspace(in: harness) { workspace in
+            workspace.composeTabs.removeAll { $0.id == harness.tabID }
+        }
+        harness.session.initializeUnboundConversation(isForegroundDraft: true)
+        let submission = try claimFreshSubmission(in: harness)
+        defer { _ = harness.host.scope.submissions.release(submission) }
+        let pending = Task {
+            try await harness.host.prepareFreshCreation(submission: submission, draftCarrier: draft)
+        }
+        await gate.waitUntilEntered()
+        let allocated = try XCTUnwrap(harness.session.activeAgentSessionID)
+
+        // Autosave publishes the same foreground tab before the initial working write.
+        // The latest canonical fields must win over the original presentation draft.
+        let peer = DomainWorkspaceAuthorityClient(store: harness.domain.workspaceStore, windowID: harness.host.routeID + 1)
+        let captured = await peer.canonicalWorkspaceSnapshot(harness.workspaceID)
+        let snapshot = try XCTUnwrap(captured)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: snapshot.document.documentBytes) as? [String: Any])
+        var tabs = try XCTUnwrap(json["composeTabs"] as? [[String: Any]])
+        var saved = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(draft)) as? [String: Any])
+        saved["promptText"] = "newer prompt"
+        saved["future"] = ["keep": true]
+        tabs.append(saved)
+        json["composeTabs"] = tabs
+        let document = try DomainWorkspaceDocument.decode(
+            documentBytes: JSONSerialization.data(withJSONObject: json), fileURL: snapshot.document.fileURL
+        )
+        let autosave = try await peer.replaceWorkingFailClosed(document, expectedWorkspaceRevision: snapshot.revisions.workingRevision)
+        XCTAssertEqual(autosave.disposition, .applied)
+        if removeAfterAutosave {
+            // The original bytes are current again, but the intervening removal must win.
+            let removal = try await peer.replaceWorkingFailClosed(
+                snapshot.document, expectedWorkspaceRevision: XCTUnwrap(autosave.after).workingRevision
+            )
+            await gate.open()
+            XCTAssertEqual(removal.disposition, .applied)
+            do {
+                _ = try await pending.value
+                XCTFail("An older send must not resurrect a removed draft")
+            } catch AgentHostWorkspaceResources.Failure.contextUnavailable {}
+            let latest = await peer.canonicalWorkspaceSnapshot(harness.workspaceID)
+            XCTAssertEqual(latest?.revisions, removal.after)
+            XCTAssertEqual(latest?.document.contentDigest, snapshot.document.contentDigest)
+            XCTAssertNil(harness.session.activeAgentSessionID)
+            return
+        }
+        await gate.open()
+        let prepared = try await pending.value
+        XCTAssertTrue(prepared.command.isCurrent)
+        XCTAssertEqual(prepared.command.writer.identity.sessionID, allocated)
+        let latest = await peer.canonicalWorkspaceSnapshot(harness.workspaceID)
+        let result = try XCTUnwrap(latest)
+        let updated = try XCTUnwrap(JSONSerialization.jsonObject(with: result.document.documentBytes) as? [String: Any])
+        let actual = try XCTUnwrap(updated["composeTabs"] as? [[String: Any]])
+        XCTAssertEqual(actual.count, tabs.count)
+        let bound = try XCTUnwrap(actual.first { ($0["id"] as? String) == harness.tabID.uuidString })
+        XCTAssertEqual(bound["activeAgentSessionID"] as? String, allocated.uuidString)
+        XCTAssertNil(bound["isForegroundAgentDraft"])
+        XCTAssertEqual(bound["promptText"] as? String, "newer prompt")
+        XCTAssertEqual(bound["future"] as? [String: Bool], ["keep": true])
+    }
+
+    func testLocalDraftFirstSendKeepsTheLegacyWorkspacePrompt() async throws {
+        let harness = try await makeHarness(boundCanonicalCarrier: false)
+        let captured = await harness.authority.canonicalWorkspaceSnapshot(harness.workspaceID)
+        let snapshot = try XCTUnwrap(captured)
+        var raw = try XCTUnwrap(JSONSerialization.jsonObject(with: snapshot.document.documentBytes) as? [String: Any])
+        raw.removeValue(forKey: "composeTabs")
+        raw.removeValue(forKey: "activeComposeTabID")
+        let selectedPrompt = UUID()
+        raw["currentPromptText"] = "unsaved legacy prompt"
+        raw["selectedMetaPromptIDs"] = [selectedPrompt.uuidString]
+        raw["future"] = "keep"
+        let legacy = try DomainWorkspaceDocument.decode(
+            documentBytes: JSONSerialization.data(withJSONObject: raw), fileURL: snapshot.document.fileURL
+        )
+        let written = try await harness.authority.replaceWorkingFailClosed(legacy, expectedWorkspaceRevision: snapshot.revisions.workingRevision)
+        XCTAssertEqual(written.disposition, .applied)
+        var draft = ComposeTabState(id: harness.tabID, name: "T2", promptText: "new chat")
+        draft.isForegroundAgentDraft = true
+        harness.session.initializeUnboundConversation(isForegroundDraft: true)
+        let submission = try claimFreshSubmission(in: harness)
+        defer { _ = harness.host.scope.submissions.release(submission) }
+        let prepared = try await harness.host.prepareFreshCreation(submission: submission, draftCarrier: draft)
+        let latest = await harness.authority.canonicalWorkspaceSnapshot(harness.workspaceID)
+        let bytes = try XCTUnwrap(latest?.document.documentBytes)
+        let updated = try JSONDecoder().decode(WorkspaceModel.self, from: bytes)
+        XCTAssertEqual(updated.composeTabs.map(\.promptText), ["unsaved legacy prompt", "new chat"])
+        XCTAssertEqual(updated.composeTabs.first?.selectedMetaPromptIDs, [selectedPrompt])
+        XCTAssertEqual(updated.activeComposeTabID, updated.composeTabs.first?.id)
+        XCTAssertNil(updated.composeTabs.first?.activeAgentSessionID)
+        XCTAssertEqual(updated.composeTabs.last?.activeAgentSessionID, prepared.command.writer.identity.sessionID)
+        let result = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        XCTAssertEqual(result["future"] as? String, "keep")
+    }
+
+    func testPinDuringRunStartDoesNotAbortFirstMessage() async throws {
+        let harness = try await makeHarness(boundCanonicalCarrier: true)
+        let command = try harness.host.scope.admit(session: harness.session)
+        let resources = try await harness.host.captureStartupResources(for: command)
+        let gate = PinRaceGate()
+        var validationCalls = 0
+        resources.test_beforeValidation = {
+            validationCalls += 1
+            if validationCalls == 1 {
+                await gate.pauseOnce()
+            }
+        }
+        let environment = try harness.host.makeStartupEnvironment(resources: resources)
+        let outcome = AgentRunStartOutcomeRecorder()
+
+        let runTask = Task {
+            _ = await harness.host.scope.startup.start(
+                session: harness.session,
+                initialMessage: "First message while pinning",
+                startOutcome: outcome,
+                claudeCoordinator: harness.host.claudeCoordinator,
+                links: harness.links,
+                environment: environment
+            )
+        }
+        await gate.waitUntilEntered()
+
+        let captured = await harness.authority.canonicalWorkspaceSnapshot(harness.workspaceID)
+        let canonical = try XCTUnwrap(captured)
+        var overlay = try JSONDecoder().decode(WorkspaceModel.self, from: canonical.document.documentBytes)
+        let overlayTab = try XCTUnwrap(overlay.composeTabs.firstIndex(where: { $0.id == harness.tabID }))
+        overlay.composeTabs[overlayTab].promptText = "Transient read overlay prompt"
+        let overlayDocument = try DomainWorkspaceDocument.decode(
+            documentBytes: JSONEncoder().encode(overlay), fileURL: canonical.document.fileURL
+        )
+        let registration = await harness.authority.store.registerReadDocument(overlayDocument)
+        XCTAssertGreaterThan(registration.executionRevision, canonical.executionRevision)
+
+        // Pin the initializing tab while RunStart awaits validation after a transient read registration.
+        try await mutateCanonicalWorkspace(in: harness) { workspace in
+            let index = try XCTUnwrap(workspace.composeTabs.firstIndex(where: { $0.id == harness.tabID }))
+            workspace.composeTabs[index].isPinned = true
+            workspace.composeTabs[index].pinnedOrder = 0
+            workspace.composeTabs[index].sidebarGroup = "Active"
+            workspace.composeTabs[index].sidebarGroupOrder = 0
+            workspace.composeTabs[index].sidebarGroupItemOrder = 3
+            workspace.dateModified = Date().addingTimeInterval(5)
+        }
+
+        let pinned = await harness.authority.canonicalWorkspaceSnapshot(harness.workspaceID)
+        XCTAssertEqual(pinned?.executionRevision, canonical.executionRevision)
+        for rank: Int? in [0, nil] {
+            try await mutateCanonicalWorkspace(in: harness) { workspace in
+                let index = try XCTUnwrap(workspace.composeTabs.firstIndex { $0.id == harness.tabID })
+                workspace.composeTabs[index].sidebarGroupItemOrder = rank
+            }
+            let reordered = await harness.authority.canonicalWorkspaceSnapshot(harness.workspaceID)
+            XCTAssertEqual(reordered?.executionRevision, canonical.executionRevision)
+        }
+        let routed = await harness.authority.store.workspaceSnapshot(harness.workspaceID)
+        XCTAssertGreaterThanOrEqual(routed?.executionRevision ?? 0, registration.executionRevision)
+
+        await gate.open()
+        await runTask.value
+        XCTAssertTrue(outcome.outcome.didStart, "Pinning during run start must not cancel or abort the first message")
+        try await routeScriptedHostProvider(harness.session)
+        await harness.session.agentTask?.value
+
+        XCTAssertEqual(harness.provider.promptedMessages.count, 1)
+        XCTAssertTrue(harness.provider.promptedMessages.first?.userMessage.contains("First message while pinning") == true)
+    }
+
+    func testProviderLaunchSharesOnlyTheExactStartupValidation() async throws {
+        let harness = try await makeHarness(boundCanonicalCarrier: true)
+        let command = try harness.host.scope.admit(session: harness.session)
+        let resources = try await harness.host.captureStartupResources(for: command)
+        let borrowedSource = try await resources.inputWorkspace(for: harness.session)
+        let borrowed = try XCTUnwrap(borrowedSource)
+        var startupChecks = 0
+        resources.test_beforeValidation = { startupChecks += 1 }
+        var independentChecks = 0
+        var independentAllowsDispatch = true
+        let independent = AgentSessionProviderInputRuntime.WorkspaceSource(
+            store: harness.files, lookupSource: nil,
+            validation: .captured(isCurrent: { true }, validate: {
+                independentChecks += 1
+                return independentAllowsDispatch
+            })
+        )
+
+        let launch = try await resources.captureProviderLaunchInput(for: command, inputSources: [borrowed, borrowed, independent])
+        XCTAssertEqual(startupChecks, 1)
+        XCTAssertEqual(independentChecks, 1)
+
+        let validated = await launch.validate(for: harness.session)
+        XCTAssertTrue(validated)
+        XCTAssertEqual(startupChecks, 2)
+        XCTAssertEqual(independentChecks, 2)
+
+        independentAllowsDispatch = false
+        let rejected = await launch.validate(for: harness.session)
+        XCTAssertFalse(rejected)
+    }
+
+    func testRealConflictDuringFreshCreationAndRunStartStillFailsClosed() async throws {
+        // 1. Fresh creation fails closed when execution-relevant tab content changes concurrently.
+        let creationGate = PinRaceGate()
+        let creationHarness = try await makeHarness(
+            boundCanonicalCarrier: false,
+            commandWillExecute: { envelope in
+                if case .replaceWorkingDocument = envelope.command {
+                    await creationGate.pauseOnce()
+                }
+            }
+        )
+        let submission = try claimFreshSubmission(in: creationHarness)
+        defer { _ = creationHarness.host.scope.submissions.release(submission) }
+
+        let pendingCreation = Task {
+            try await creationHarness.host.prepareFreshCreation(submission: submission)
+        }
+        await creationGate.waitUntilEntered()
+
+        try await mutateCanonicalWorkspace(in: creationHarness) { workspace in
+            let index = try XCTUnwrap(workspace.composeTabs.firstIndex(where: { $0.id == creationHarness.tabID }))
+            workspace.composeTabs[index].promptText = "Conflicting prompt edit"
+        }
+
+        await creationGate.open()
+        do {
+            _ = try await pendingCreation.value
+            XCTFail("Real content conflict during fresh creation must still fail closed")
+        } catch AgentHostWorkspaceResources.Failure.contextUnavailable {}
+
+        // 2. Run start fails closed when execution-relevant tab content changes concurrently.
+        let runHarness = try await makeHarness(boundCanonicalCarrier: true)
+        let command = try runHarness.host.scope.admit(session: runHarness.session)
+        let resources = try await runHarness.host.captureStartupResources(for: command)
+        let runGate = PinRaceGate()
+        var validations = 0
+        resources.test_beforeValidation = {
+            validations += 1
+            if validations == 1 {
+                await runGate.pauseOnce()
+            }
+        }
+        let environment = try runHarness.host.makeStartupEnvironment(resources: resources)
+        let outcome = AgentRunStartOutcomeRecorder()
+
+        let pendingRun = Task {
+            _ = await runHarness.host.scope.startup.start(
+                session: runHarness.session,
+                initialMessage: "Should abort on prompt conflict",
+                startOutcome: outcome,
+                claudeCoordinator: runHarness.host.claudeCoordinator,
+                links: runHarness.links,
+                environment: environment
+            )
+        }
+        await runGate.waitUntilEntered()
+
+        try await mutateCanonicalWorkspace(in: runHarness) { workspace in
+            let index = try XCTUnwrap(workspace.composeTabs.firstIndex(where: { $0.id == runHarness.tabID }))
+            workspace.composeTabs[index].promptText = "Changed prompt during start"
+        }
+
+        await runGate.open()
+        await pendingRun.value
+
+        XCTAssertFalse(outcome.outcome.didStart)
+        XCTAssertTrue(runHarness.provider.promptedMessages.isEmpty)
+    }
+
+    func testChangeThenRevertWithoutIntermediateValidationInvalidatesLeaseAndFreshCreation() async throws {
+        // 1. Run start lease must stay permanently invalidated across an A -> B -> A' change-then-revert
+        //    even when validate() is never called while B is active.
+        let runHarness = try await makeHarness(boundCanonicalCarrier: true)
+        let command = try runHarness.host.scope.admit(session: runHarness.session)
+        let resources = try await runHarness.host.captureStartupResources(for: command)
+        let rawOriginalSnapshot = await runHarness.authority.canonicalWorkspaceSnapshot(runHarness.workspaceID)
+        let originalSnapshot = try XCTUnwrap(rawOriginalSnapshot)
+        let originalWorkspace = try JSONDecoder().decode(
+            WorkspaceModel.self,
+            from: originalSnapshot.document.documentBytes
+        )
+        let runGate = PinRaceGate()
+        var validations = 0
+        resources.test_beforeValidation = {
+            validations += 1
+            if validations == 1 {
+                await runGate.pauseOnce()
+            }
+        }
+        let environment = try runHarness.host.makeStartupEnvironment(resources: resources)
+        let outcome = AgentRunStartOutcomeRecorder()
+
+        let pendingRun = Task {
+            _ = await runHarness.host.scope.startup.start(
+                session: runHarness.session,
+                initialMessage: "Should abort after ABA change-then-revert",
+                startOutcome: outcome,
+                claudeCoordinator: runHarness.host.claudeCoordinator,
+                links: runHarness.links,
+                environment: environment
+            )
+        }
+        await runGate.waitUntilEntered()
+
+        // Mutate A -> B (execution-relevant prompt change) and immediately revert B -> A'
+        // with matching bytes, with zero intermediate validate() calls.
+        try await mutateCanonicalWorkspace(in: runHarness) { workspace in
+            let index = try XCTUnwrap(workspace.composeTabs.firstIndex(where: { $0.id == runHarness.tabID }))
+            workspace.composeTabs[index].promptText = "Transient real edit"
+        }
+        try await mutateCanonicalWorkspace(in: runHarness) { workspace in
+            workspace = originalWorkspace
+        }
+
+        // A send returning from provider proof cannot suspend again before
+        // handoff. It must see the revoked lineage even before validate resumes.
+        XCTAssertFalse(resources.isCurrent)
+        await runGate.open()
+        await pendingRun.value
+
+        XCTAssertFalse(outcome.outcome.didStart, "An A -> B -> A' revert must permanently invalidate an in-flight run start")
+        XCTAssertTrue(runHarness.provider.promptedMessages.isEmpty)
+        let stillValid = await resources.validate()
+        XCTAssertFalse(stillValid, "A stale lease cannot become current again through matching bytes")
+
+        try await checkCreationRejectsRevertedEdit(foreground: false)
+    }
+
+    func testForegroundCarrierRejectsRevertedEditDuringFirstSend() async throws {
+        try await checkCreationRejectsRevertedEdit(foreground: true)
+    }
+
+    private func checkCreationRejectsRevertedEdit(foreground: Bool) async throws {
+        let creationGate = PinRaceGate()
+        let creationHarness = try await makeHarness(
+            boundCanonicalCarrier: false,
+            commandWillExecute: { envelope in
+                if case .replaceWorkingDocument = envelope.command {
+                    await creationGate.pauseOnce()
+                }
+            }
+        )
+        let rawCreationOriginalSnapshot = await creationHarness.authority.canonicalWorkspaceSnapshot(creationHarness.workspaceID)
+        let creationOriginalSnapshot = try XCTUnwrap(rawCreationOriginalSnapshot)
+        let creationOriginalWorkspace = try JSONDecoder().decode(
+            WorkspaceModel.self,
+            from: creationOriginalSnapshot.document.documentBytes
+        )
+        var draft = try XCTUnwrap(creationOriginalWorkspace.composeTabs.first { $0.id == creationHarness.tabID })
+        if foreground {
+            draft.isForegroundAgentDraft = true
+            creationHarness.session.initializeUnboundConversation(isForegroundDraft: true)
+        }
+        let submission = try claimFreshSubmission(in: creationHarness)
+        defer { _ = creationHarness.host.scope.submissions.release(submission) }
+
+        let pendingCreation = Task {
+            try await creationHarness.host.prepareFreshCreation(submission: submission, draftCarrier: foreground ? draft : nil)
+        }
+        await creationGate.waitUntilEntered()
+
+        try await mutateCanonicalWorkspace(in: creationHarness) { workspace in
+            let index = try XCTUnwrap(workspace.composeTabs.firstIndex(where: { $0.id == creationHarness.tabID }))
+            workspace.composeTabs[index].promptText = "Transient real edit"
+        }
+        try await mutateCanonicalWorkspace(in: creationHarness) { workspace in
+            workspace = creationOriginalWorkspace
+        }
+
+        await creationGate.open()
+        do {
+            _ = try await pendingCreation.value
+            XCTFail("Fresh creation must fail closed across an A -> B -> A' change-then-revert")
+        } catch AgentHostWorkspaceResources.Failure.contextUnavailable {}
+    }
+
+    func testUnrelatedTabCreationAndEditsDuringFreshCreationAndRunStartSucceed() async throws {
+        // 1. Fresh creation for tab A succeeds when an unrelated tab B is created, bound to an
+        //    agent session, and edited concurrently in the same workspace.
+        let creationGate = PinRaceGate()
+        let creationHarness = try await makeHarness(
+            boundCanonicalCarrier: false,
+            commandWillExecute: { envelope in
+                if case .replaceWorkingDocument = envelope.command {
+                    await creationGate.pauseOnce()
+                }
+            }
+        )
+        let submission = try claimFreshSubmission(in: creationHarness)
+        defer { _ = creationHarness.host.scope.submissions.release(submission) }
+
+        let pendingCreation = Task {
+            try await creationHarness.host.prepareFreshCreation(submission: submission)
+        }
+        await creationGate.waitUntilEntered()
+
+        try await mutateCanonicalWorkspace(in: creationHarness) { workspace in
+            var sibling = ComposeTabState(name: "Concurrent Agent Tab")
+            sibling.activeAgentSessionID = UUID()
+            sibling.promptText = "Unrelated sibling prompt"
+            workspace.composeTabs.append(sibling)
+            workspace.dateModified = Date().addingTimeInterval(3)
+        }
+
+        await creationGate.open()
+        let (createdCommand, _) = try await pendingCreation.value
+        XCTAssertEqual(createdCommand.writer.session.tabID, creationHarness.tabID)
+        XCTAssertNotNil(creationHarness.session.activeAgentSessionID)
+
+        // 2. Run start for tab A (e.g. during slow Antigravity ACP bootstrap) succeeds when
+        //    unrelated tabs are added, bound, edited, or removed in the same workspace.
+        let runHarness = try await makeHarness(boundCanonicalCarrier: true)
+        let command = try runHarness.host.scope.admit(session: runHarness.session)
+        let resources = try await runHarness.host.captureStartupResources(for: command)
+        let runGate = PinRaceGate()
+        var validations = 0
+        resources.test_beforeValidation = {
+            validations += 1
+            if validations == 1 {
+                await runGate.pauseOnce()
+            }
+        }
+        let environment = try runHarness.host.makeStartupEnvironment(resources: resources)
+        let outcome = AgentRunStartOutcomeRecorder()
+
+        let pendingRun = Task {
+            _ = await runHarness.host.scope.startup.start(
+                session: runHarness.session,
+                initialMessage: "First message during concurrent sibling activity",
+                startOutcome: outcome,
+                claudeCoordinator: runHarness.host.claudeCoordinator,
+                links: runHarness.links,
+                environment: environment
+            )
+        }
+        await runGate.waitUntilEntered()
+
+        let siblingTabID = UUID()
+        try await mutateCanonicalWorkspace(in: runHarness) { workspace in
+            var sibling = ComposeTabState(id: siblingTabID, name: "Delegated Child")
+            sibling.activeAgentSessionID = UUID()
+            sibling.promptText = "Delegated prompt"
+            workspace.composeTabs.append(sibling)
+        }
+        try await mutateCanonicalWorkspace(in: runHarness) { workspace in
+            let index = try XCTUnwrap(workspace.composeTabs.firstIndex(where: { $0.id == siblingTabID }))
+            workspace.composeTabs[index].promptText = "Updated sibling prompt"
+        }
+
+        await runGate.open()
+        await pendingRun.value
+        XCTAssertTrue(
+            outcome.outcome.didStart,
+            "Unrelated tab creation/edits in the same workspace must not abort an in-flight run start"
+        )
+        try await routeScriptedHostProvider(runHarness.session)
+        await runHarness.session.agentTask?.value
+
+        XCTAssertEqual(runHarness.provider.promptedMessages.count, 1)
+        XCTAssertTrue(
+            runHarness.provider.promptedMessages.first?.userMessage.contains("First message during concurrent sibling activity") == true
+        )
+    }
+
+    // MARK: - Helpers
+
+    private func routeScriptedHostProvider(_ session: AgentTabSession) async throws {
+        let runID = try XCTUnwrap(session.runID)
+        let controller = try XCTUnwrap(session.acpController)
+        let controllerHost = await controller.hostForRoutingHandoff(expectedRunID: runID)
+        let appHost = try XCTUnwrap(controllerHost as? ACPAgentSessionAppHost)
+        var captured: MCPRunRoutingCleanupReceipt?
+        try await AsyncTestWait.waitUntil("original ACP controller routing receipt") {
+            captured = appHost.test_originatingRoutingCleanupReceipt()
+            return captured != nil
+        }
+        let receipt = try XCTUnwrap(captured)
+        XCTAssertEqual(receipt.runID, runID)
+        XCTAssertFalse(receipt.isConsumed)
+        let generation = try XCTUnwrap(receipt.routingWaitGeneration)
+        await MCPRoutingWaiter.notifyRouted(runID: runID, generation: generation)
+    }
+
+    private func claimFreshSubmission(in harness: Harness) throws -> AgentSessionComposerSubmitClaim {
+        let session = harness.session
+        session.installPersistentSessionBinding(nil)
+        if let runID = session.runID {
+            session.clearRunID(ifCurrent: runID)
+        }
+        let target = AgentComposerSubmitTarget(
+            tabID: session.tabID,
+            route: .createAgentSessionFromSourceTab,
+            expectedSourceTabSessionIdentity: ObjectIdentifier(session),
+            expectedSourceAgentSessionID: nil,
+            expectedPersistentBindingIdentity: nil,
+            expectedBindingTransitionGeneration: session.bindingTransitionGeneration,
+            expectedRunState: .idle,
+            expectedRunID: nil,
+            expectedRunAttemptID: nil,
+            expectedSubmissionToken: session.composerSubmissionToken,
+            expectedInitialStartLocation: .local
+        )
+        guard case let .claimed(submission) = harness.host.scope.submissions.claim(
+            .init(id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "first message"),
+            publishesPresentation: false
+        ) else {
+            throw NSError(domain: "AgentSessionPinDuringInitTests", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "Expected local fresh-creation claim"
+            ])
+        }
+        return submission
+    }
+
+    private func mutateCanonicalWorkspace(
+        in harness: Harness,
+        mutate: (inout WorkspaceModel) throws -> Void
+    ) async throws {
+        // Use an independent authority client so we don't trigger the host client's test gate.
+        let writer = DomainWorkspaceAuthorityClient(store: harness.domain.workspaceStore, windowID: harness.host.routeID + 1)
+        let current = await writer.canonicalWorkspaceSnapshot(harness.workspaceID)
+        let snapshot = try XCTUnwrap(current)
+        var workspace = try JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes)
+        try mutate(&workspace)
+        let result = try await writer.replaceWorkingFailClosed(
+            workspace,
+            fileURL: snapshot.document.fileURL,
+            expectedWorkspaceRevision: snapshot.revisions.workingRevision
+        )
+        XCTAssertTrue(
+            result.disposition == .applied || result.disposition == .unchanged || result.disposition == .deduplicated,
+            "Expected concurrent workspace mutation to apply, got \(result.disposition) (\(String(describing: result.errorCode)))"
+        )
+    }
+
+    private func makeHarness(
+        boundCanonicalCarrier: Bool,
+        durableReplacementGuard: DomainDurableReplacementGuard? = nil,
+        commandWillExecute: (@Sendable (DomainWorkspaceCommandEnvelope) async -> Void)? = nil
+    ) async throws -> Harness {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("PinDuringInit-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let domain = MCPDomainRuntime(configuration: .init(
+            mode: .app,
+            profileIdentifier: "pin-init-\(UUID())",
+            storageDirectory: directory,
+            workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
+            eventDirectory: directory.appendingPathComponent("events"),
+            temporaryDirectory: directory.appendingPathComponent("tmp"),
+            externalReloadInterval: nil,
+            durableReplacementGuard: durableReplacementGuard
+        ))
+        try await domain.start()
+        addTeardownBlock {
+            _ = await domain.shutdown()
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        let script = try AgentSessionLinkACPServerScript.write(to: directory)
+        let provider = AgentSessionLinkCapturingACPProvider(
+            providerID: .openCode,
+            commandPath: script.path,
+            environment: [:]
+        )
+        let routeIdentity = MCPRouteIdentityAllocator.allocateHost()
+        let route = MCPHostRouteResources(identity: routeIdentity, coordinator: nil)
+        let policy: AgentRunExecutionContracts.ConnectionPolicyInstaller = { _, _, _, _, _, _, _, runID, _, _, _, _, _ in
+            if let runID {
+                await MCPRoutingWaiter.notifyRouted(runID: runID)
+            }
+        }
+        let codex = CodexAgentModeCoordinator(
+            windowID: route.identity.routeID,
+            runtimeWorkspacePathsProvider: { _ in .uniform(nil) },
+            codexControllerFactory: { _, _, _, _, _, _, _, _, _ in preconditionFailure("ACP must not construct Codex") },
+            connectionPolicyInstaller: policy,
+            shouldManageCodexTooling: false,
+            codexHookApprovalSettings: GlobalSettingsStore.shared
+        )
+        let host = AgentSessionRuntimeHost(
+            route: route,
+            codexCoordinator: codex,
+            claudeCoordinator: .init(windowID: route.identity.routeID, workspacePathProvider: { _ in directory.path }),
+            providerResources: .init(
+                headless: { _, _ in preconditionFailure("ACP must not construct headless provider") },
+                acp: { _, _ in provider },
+                controller: {
+                    try ACPAgentSessionController(provider: $0, runRequest: $1, allowsProviderProcessLaunchForTesting: true)
+                }
+            ),
+            runRoutingCleaner: { _, _, _ in },
+            runToolCanceller: { _, _ in 0 }
+        )
+
+        var workspace = WorkspaceModel(
+            name: "Pin during init",
+            repoPaths: [],
+            customStoragePath: directory.appendingPathComponent("saved")
+        )
+        let sessionID = UUID()
+        var tab = ComposeTabState()
+        tab.activeAgentSessionID = boundCanonicalCarrier ? sessionID : nil
+        tab.promptText = "Initial prompt"
+        let unrelated = ComposeTabState()
+        workspace.composeTabs = [unrelated, tab]
+        let fileURL = try CanonicalSavedWorkspaceFixture.documentURL(for: workspace)
+
+        var authority = DomainWorkspaceAuthorityClient(store: domain.workspaceStore, windowID: host.routeID)
+        let created = try await authority.create(workspace, fileURL: fileURL)
+        XCTAssertTrue(created.disposition == .applied || created.disposition == .unchanged || created.disposition == .deduplicated)
+
+        let files = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let keys = KeyManager()
+        let settings = APISettingsViewModel(
+            aiQueriesService: AIQueriesService(keyManager: keys),
+            keyManager: keys,
+            loadStoredDataOnInit: false
+        )
+        settings.isOpenCodeConnected = true
+        let settingsLease = try XCTUnwrap(APISettingsRuntimeLease.acquire(from: settings))
+        addTeardownBlock {
+            await MainActor.run { settingsLease.release() }
+        }
+
+        let activations = AgentWorkspaceSessionIndexStore()
+        activations.receiveWorkspaceSwitchNotification(workspace)
+        authority.commandWillExecuteForTesting = commandWillExecute
+        let activation = try AgentSessionHostWorkspaceActivation(
+            windowID: host.routeID,
+            authority: authority,
+            activations: activations,
+            resources: .init(files: files, contexts: domain.contextStore),
+            settings: settingsLease
+        )
+        try await host.installWorkspaceActivation(
+            activation,
+            attachmentWorkspaceDirectory: directory,
+            suppressesAttachmentPersistence: false
+        )
+        _ = try await activation.prepareVisibleWorkspace(fileSystemSettings: GlobalSettingsStore.shared.fileSystemSettingsSnapshot())
+
+        let links = try host.installCanonicalLinkExecution(
+            skillCatalog: AgentSkillCatalog(),
+            perfRecorder: NoopAgentModePerfRecorder(),
+            diagnostics: NoopAgentSessionLinkCatalogEventSink()
+        )
+
+        let session = AgentTabSession(tabID: tab.id)
+        if boundCanonicalCarrier {
+            session.installPersistentSessionBinding(.init(tabID: tab.id, sessionID: sessionID, workspaceID: workspace.id))
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            session.hasLoadedPersistedState = true
+        }
+        session.selectedAgent = .openCode
+        session.oversight.autoWakeOnUpdates = false
+        session.oversight.routineWakeIntervalEnabled = false
+        host.scope.replaceSessions([session.tabID: session])
+
+        host.scope.persistence.composition = AgentSessionStorageInputs(
+            workspaceID: workspace.id,
+            workspaceWithID: { $0 == workspace.id ? workspace : nil },
+            displayName: { _ in "Pin during init" },
+            isSuppressed: { false },
+            attachmentWorkspaceDirectory: { directory }
+        ).persistenceComposition(
+            scope: host.scope,
+            canonicalStorage: .init(workspaceID: workspace.id, contexts: domain.contextStore)
+        )
+        _ = host.scope.interactions(routeID: host.routeID, approvalStore: ApplyEditsApprovalStore())
+        let execution = host.makeExecution(
+            dependencies: .init(
+                windowID: host.routeID,
+                connectionPolicyInstaller: policy,
+                expectedPIDPolicyArmer: { _ in true },
+                mcpServerEnabler: { true },
+                codexCoordinator: codex,
+                claudeCoordinator: host.claudeCoordinator,
+                shouldManageCodexTooling: false,
+                providerRuntimePermissionResolver: { [binding = host.providerBindingService] in
+                    binding.runtimePermission(for: $0, profile: $1)
+                },
+                bindPendingOracleReviewContext: { _, _ in },
+                cancelMCPToolsForRun: { _, _ in },
+                awaitNoActiveMCPTools: { _ in },
+                activeAgentRunWaitQuery: { _ in false },
+                childAgentRunWaitDrainTimeoutSeconds: 0.01
+            ),
+            inputEnvironmentForSession: { _ in host.canonicalInputEnvironment(for: session) },
+            sessionTitle: { _ in "Pin during init" },
+            prepareLaunch: { nil },
+            perfRecorder: NoopAgentModePerfRecorder()
+        )
+        host.scope.installExecution(execution)
+
+        addTeardownBlock { @MainActor in
+            await session.agentTask?.value
+            await session.acpController?.shutdown()
+            await host.scope.persistence.flushSave(for: session.tabID)
+            await host.workspaceActivation?.release()
+            await route.close()
+        }
+
+        return Harness(
+            host: host,
+            session: session,
+            links: links,
+            provider: provider,
+            authority: authority,
+            workspaceID: workspace.id,
+            tabID: tab.id,
+            fileURL: fileURL,
+            files: files,
+            domain: domain,
+            settingsLease: settingsLease,
+            activations: activations
+        )
+    }
+}
+
+#if DEBUG
+    final class AgentHostExecutionLineageTests: XCTestCase {
+        override func setUp() {
+            super.setUp()
+            DomainContextCacheDiagnosticsForTesting.reset()
+        }
+
+        override func tearDown() {
+            DomainContextCacheDiagnosticsForTesting.reset()
+            super.tearDown()
+        }
+
+        func testExecutionLineageAvoidsContextPayloadExtractionAndFailsClosed() throws {
+            let workspaceID = UUID()
+            let tabIDs = [UUID(), UUID(), UUID()]
+            let fileURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("lineage-\(workspaceID).json")
+
+            func makeDocument(color: String?, prompt0: String) throws -> DomainWorkspaceDocument {
+                let tabs: [[String: Any]] = tabIDs.enumerated().map { index, id in
+                    [
+                        "id": id.uuidString,
+                        "name": "Tab \(index)",
+                        "promptText": index == 0 ? prompt0 : "unchanged-\(index)"
+                    ]
+                }
+                var payload: [String: Any] = [
+                    "id": workspaceID.uuidString,
+                    "name": "Lineage Workspace",
+                    "repoPaths": ["/Users/dev/repo"],
+                    "composeTabs": tabs
+                ]
+                if let color { payload["color"] = color }
+                let bytes = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+                return try DomainWorkspaceDocument.decode(documentBytes: bytes, fileURL: fileURL)
+            }
+
+            func makeSnapshot(
+                document: DomainWorkspaceDocument,
+                workingRevision: UInt64,
+                executionRevision: UInt64,
+                workspaceHealth: DomainAuthorityHealth = .writable,
+                removedContextIndex: Int? = nil
+            ) -> DomainWorkspaceSnapshot {
+                let revisions = DomainRevisionState(workingRevision: workingRevision, savedRevision: 1, dirtyRevision: nil)
+                let contexts = document.metadata.contexts.enumerated().map { index, metadata in
+                    DomainContextSnapshot(
+                        metadata: metadata,
+                        revisions: revisions,
+                        executionRevision: executionRevision,
+                        health: removedContextIndex == index ? .removed : workspaceHealth
+                    )
+                }
+                return DomainWorkspaceSnapshot(
+                    document: document,
+                    revisions: revisions,
+                    executionRevision: executionRevision,
+                    health: workspaceHealth,
+                    contexts: contexts
+                )
+            }
+
+            let baseDoc1 = try makeDocument(color: "blue", prompt0: "prompt-v1")
+            let baseDoc2 = try makeDocument(color: "blue", prompt0: "prompt-v1")
+            let presentationDoc = try makeDocument(color: "green", prompt0: "prompt-v1")
+            let editedDoc = try makeDocument(color: "blue", prompt0: "prompt-v2")
+
+            let baseline = makeSnapshot(document: baseDoc1, workingRevision: 2, executionRevision: 2)
+            let identicalCopy = makeSnapshot(document: baseDoc2, workingRevision: 2, executionRevision: 2)
+            let presentationOnly = makeSnapshot(document: presentationDoc, workingRevision: 3, executionRevision: 2)
+            let revertedAfterEdit = makeSnapshot(document: baseDoc2, workingRevision: 4, executionRevision: 3)
+            let regressedRevision = makeSnapshot(document: baseDoc2, workingRevision: 1, executionRevision: 2)
+            let changedContentSameExecRev = makeSnapshot(document: editedDoc, workingRevision: 3, executionRevision: 2)
+            let removedWorkspace = makeSnapshot(
+                document: baseDoc1, workingRevision: 2, executionRevision: 2, workspaceHealth: .removed
+            )
+            let removedContext = makeSnapshot(
+                document: baseDoc1, workingRevision: 2, executionRevision: 2, removedContextIndex: 1
+            )
+
+            // 1. Identical independently decoded snapshots stay in lineage without extracting context payloads.
+            XCTAssertTrue(identicalCopy.isInSameExecutionLineage(as: baseline))
+            XCTAssertTrue(identicalCopy.isInSameContextExecutionLineage(as: baseline, contextID: tabIDs[0]))
+            // 2. Presentation-only edits (color change) stay in lineage without extracting context payloads.
+            XCTAssertTrue(presentationOnly.isInSameExecutionLineage(as: baseline))
+            XCTAssertTrue(presentationOnly.isInSameContextExecutionLineage(as: baseline, contextID: tabIDs[0]))
+            let stats = DomainContextCacheDiagnosticsForTesting.stats()
+            XCTAssertEqual(stats.payloadExtractions, 0)
+            XCTAssertEqual(stats.digestTableExtractions, 0)
+
+            // 3. Removed workspace or removed context MUST fail closed even when compared to itself.
+            XCTAssertFalse(removedWorkspace.isInSameExecutionLineage(as: removedWorkspace))
+            XCTAssertFalse(removedContext.isInSameExecutionLineage(as: removedContext))
+            XCTAssertFalse(removedContext.isInSameContextExecutionLineage(as: removedContext, contextID: tabIDs[1]))
+            XCTAssertTrue(removedContext.isInSameContextExecutionLineage(as: baseline, contextID: tabIDs[0]))
+
+            // 4. Edit-then-revert (same bytes, advanced executionRevision) MUST fail closed.
+            XCTAssertFalse(revertedAfterEdit.isInSameExecutionLineage(as: baseline))
+            XCTAssertFalse(revertedAfterEdit.isInSameContextExecutionLineage(as: baseline, contextID: tabIDs[0]))
+
+            // 5. Regressed workingRevision or changed execution content MUST fail closed.
+            XCTAssertFalse(regressedRevision.isInSameExecutionLineage(as: baseline))
+            XCTAssertFalse(changedContentSameExecRev.isInSameExecutionLineage(as: baseline))
+            XCTAssertFalse(changedContentSameExecRev.isInSameContextExecutionLineage(as: baseline, contextID: tabIDs[0]))
+            // Unrelated tabIDs[1] stays in context execution lineage even when tabIDs[0]'s prompt changed.
+            XCTAssertTrue(changedContentSameExecRev.isInSameContextExecutionLineage(as: baseline, contextID: tabIDs[1]))
+        }
+    }
+#endif

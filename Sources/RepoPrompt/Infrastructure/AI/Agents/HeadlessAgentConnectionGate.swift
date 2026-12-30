@@ -1,5 +1,6 @@
 import Foundation
 import OSLog
+import RepoPromptAgentRuntime
 import RepoPromptShared
 
 /// Outcome of a bounded wait on the headless agent connection gate.
@@ -8,23 +9,7 @@ enum HeadlessAgentConnectionWaitOutcome {
     case timedOut
 }
 
-/// Acquiring the gate exceeded its deadline (see #419).
-///
-/// Deliberately distinct from `CancellationError` so a provisioning timeout is not
-/// misclassified as an intentional cancel by `catch is CancellationError` branches
-/// (e.g. the `agent_run` start path). Callers that fail fast on cancellation should
-/// keep treating `CancellationError` as a cancel and surface this as a retryable error.
-struct HeadlessAgentConnectionAcquireTimeoutError: Error, CustomStringConvertible, LocalizedError {
-    private static let message = "Timed out waiting to acquire the headless agent connection gate. Another agent start may still be in progress; please retry."
-    var description: String {
-        Self.message
-    }
-
-    /// Surfaced via `error.localizedDescription` by callers that finalize the run as failed.
-    var errorDescription: String? {
-        Self.message
-    }
-}
+typealias HeadlessAgentConnectionAcquireTimeoutError = RepoPromptAgentRuntime.HeadlessAgentConnectionAcquireTimeoutError
 
 /// Global gate to serialize headless agent connections and prevent racing.
 /// This ensures that only one headless agent (discovery, delegate-edit, or future types)
@@ -83,42 +68,6 @@ actor HeadlessAgentConnectionGate {
 
     private let log = Logger(subsystem: "com.repoprompt.agents", category: "ConnectionGate")
 
-    /// Wait for any currently connecting agent to finish before proceeding.
-    ///
-    /// - Note: This method and its static wrapper currently have no production
-    ///   callers — production bootstraps route through `acquireWithDiagnostics`,
-    ///   which atomically waits and acquires. This is most likely dead code,
-    ///   retained for symmetry/future use. If you call it, wire it through the
-    ///   same fail-fast contract as `acquireWithDiagnostics`. See #419.
-    ///
-    /// A bounded `deadline` keeps a stalled peer connection from blocking this
-    /// wait indefinitely; on expiry the wait simply returns so the caller can
-    /// proceed to acquire (which queues with its own deadline). See #419.
-    func waitForClearConnection(
-        deadline: Duration? = MCPTimeoutPolicy.headlessAgentConnectionAcquireDeadline
-    ) async {
-        guard let currentConnectionID = activeConnectionID else { return }
-        log.info("Gate busy; waiting (current=\(currentConnectionID.uuidString))")
-        let waiterID = UUID()
-        _ = await withTaskCancellationHandler(
-            operation: {
-                await withCheckedContinuation { (continuation: CheckedContinuation<HeadlessAgentConnectionWaitOutcome, Never>) in
-                    if Task.isCancelled {
-                        continuation.resume(returning: .resumed)
-                        return
-                    }
-                    waitingContinuations.append(WaitingContinuation(id: waiterID, continuation: continuation))
-                    if let deadline {
-                        scheduleDeadline(for: waiterID, deadline: deadline)
-                    }
-                }
-            },
-            onCancel: {
-                Task { await self.cancelWaitingContinuation(with: waiterID) }
-            }
-        )
-    }
-
     /// Note: Intentionally no logging here to avoid actor hop complexity during cancellation
     /// which can cause resource starvation/deadlock.
     private func cancelWaitingContinuation(with id: UUID) {
@@ -170,13 +119,14 @@ actor HeadlessAgentConnectionGate {
     /// Returns diagnostics used by the MCP bootstrap history/perf surfaces.
     func acquireWithDiagnostics(
         _ gateID: UUID,
-        deadline: Duration? = MCPTimeoutPolicy.headlessAgentConnectionAcquireDeadline
+        deadline: Duration? = MCPTimeoutPolicy.headlessAgentConnectionAcquireDeadline,
+        until clientDeadline: ContinuousClock.Instant? = nil
     ) async -> AcquisitionResult {
         let startUptime = ProcessInfo.processInfo.systemUptime
         let activeConnectionIDAtStart = activeConnectionID
         let queueDepthAtStart = waitingContinuations.count
         let clock = ContinuousClock()
-        let expiresAt = deadline.map { clock.now.advanced(by: $0) }
+        let expiresAt = [deadline.map { clock.now.advanced(by: $0) }, clientDeadline].compactMap(\.self).min()
 
         while let currentConnectionID = activeConnectionID {
             log.info("Gate busy; waiting to acquire (gateID=\(gateID.uuidString), current=\(currentConnectionID.uuidString))")
@@ -223,14 +173,18 @@ actor HeadlessAgentConnectionGate {
                 )
             }
         }
-        if Task.isCancelled {
+        // A release can wake the waiter just before expiry. Check the absolute
+        // client deadline at the ownership transfer, including an initially idle gate.
+        let expired = clientDeadline.map { clock.now >= $0 } == true
+        if Task.isCancelled || expired {
             _ = resumeNextWaiterIfIdle()
             return AcquisitionResult(
                 acquired: false,
                 activeConnectionIDAtStart: activeConnectionIDAtStart,
                 queueDepthAtStart: queueDepthAtStart,
                 queueDepthAtAcquire: waitingContinuations.count,
-                waitDurationMS: (ProcessInfo.processInfo.systemUptime - startUptime) * 1000
+                waitDurationMS: (ProcessInfo.processInfo.systemUptime - startUptime) * 1000,
+                timedOut: expired && !Task.isCancelled
             )
         }
         activeConnectionID = gateID
@@ -291,10 +245,6 @@ actor HeadlessAgentConnectionGate {
         _ = completeConnectionReturningStatus(gateID)
     }
 
-    func completeIfActive(_ gateID: UUID) -> Bool {
-        completeConnectionReturningStatus(gateID)
-    }
-
     func completeIfActiveWithDiagnostics(_ gateID: UUID) -> ReleaseResult {
         completeConnectionReturningDiagnostics(gateID)
     }
@@ -346,10 +296,6 @@ actor HeadlessAgentConnectionGate {
             waiter.cancel()
         }
 
-        func debugWaitingCount() -> Int {
-            waitingContinuations.count
-        }
-
         func debugActiveConnectionID() -> UUID? {
             activeConnectionID
         }
@@ -369,12 +315,6 @@ actor HeadlessAgentConnectionGate {
 // MARK: - Static Convenience Methods
 
 extension HeadlessAgentConnectionGate {
-    /// Wait for any in-progress agent connection to complete before proceeding.
-    /// - Note: Most likely dead code — no production callers (see instance method).
-    static func waitForClearConnection() async {
-        await HeadlessAgentConnectionGate.shared.waitForClearConnection()
-    }
-
     /// Signal that an agent began connecting
     static func beginConnection(_ gateID: UUID) async {
         await HeadlessAgentConnectionGate.shared.beginConnection(gateID)
@@ -386,8 +326,8 @@ extension HeadlessAgentConnectionGate {
         await HeadlessAgentConnectionGate.shared.acquire(gateID)
     }
 
-    static func acquireWithDiagnostics(_ gateID: UUID) async -> AcquisitionResult {
-        await HeadlessAgentConnectionGate.shared.acquireWithDiagnostics(gateID)
+    static func acquireWithDiagnostics(_ gateID: UUID, until clientDeadline: ContinuousClock.Instant? = nil) async -> AcquisitionResult {
+        await HeadlessAgentConnectionGate.shared.acquireWithDiagnostics(gateID, until: clientDeadline)
     }
 
     static func snapshot() async -> Snapshot {
@@ -402,10 +342,6 @@ extension HeadlessAgentConnectionGate {
     /// Cancel all waiting agents
     static func cancelAll() async {
         await HeadlessAgentConnectionGate.shared.cancelAll()
-    }
-
-    static func completeIfActive(_ gateID: UUID) async -> Bool {
-        await HeadlessAgentConnectionGate.shared.completeIfActive(gateID)
     }
 
     static func completeIfActiveWithDiagnostics(_ gateID: UUID) async -> ReleaseResult {

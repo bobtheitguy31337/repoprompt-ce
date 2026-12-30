@@ -1,8 +1,9 @@
+import RepoPromptDesignSystem
 import SwiftUI
 
 struct AgentResolvedFilePreviewPopover: View {
     let row: AgentContextExportRow
-    @ObservedObject var previewCoordinator: AgentSelectedFilePreviewLoadCoordinator
+    let previewCoordinator: AgentSelectedFilePreviewLoadCoordinator
 
     private var displayText: String {
         previewCoordinator.displayText(for: row)

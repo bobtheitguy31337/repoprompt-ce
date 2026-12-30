@@ -129,7 +129,13 @@ private final class GitWorkspaceAuthoritySynchronousState: @unchecked Sendable {
 /// is always bracketed by a scope-bound capture token and conditional install;
 /// reusable snapshot storage/eviction is bounded and remains observation-only.
 package actor GitWorkspaceStateAuthority {
-    package static let shared = GitWorkspaceStateAuthority()
+    package static let shared: GitWorkspaceStateAuthority = {
+        let authority = GitWorkspaceStateAuthority()
+        GitMutationLifecycleHooks.installDefaultObserverProvider {
+            GitWorkspaceAuthorityMutationObserver(authority: authority)
+        }
+        return authority
+    }()
 
     #if DEBUG
         struct Snapshot: Equatable {
@@ -168,6 +174,7 @@ package actor GitWorkspaceStateAuthority {
         var mutationDepth: Int = 0
         var metadataEventCount: Int = 0
         var monitorCoverageUnavailable = false
+        var hasUnlapsedFullCoverageState = false
         var snapshotsByScope: [GitWorkspaceAuthorityScopeKey: GitWorkspaceAuthoritySnapshot] = [:]
         var publicationGenerationByScope: [GitWorkspaceAuthorityScopeKey: UInt64] = [:]
         var acceptedWatermarkByScope: [GitWorkspaceAuthorityScopeKey: UInt64] = [:]
@@ -237,7 +244,7 @@ package actor GitWorkspaceStateAuthority {
         let id: UUID
         let task: Task<GitPrefixControlCollectedEvidence, Error>
         let observationToken: GitWorkspaceMetadataMonitor.RetainToken
-        let currentness: PrefixControlCurrentnessKey
+        var currentness: PrefixControlCurrentnessKey
         let repositoryRoot: URL
         var waiters: [UUID: CheckedContinuation<GitPrefixControlCollectedEvidence, Error>]
         var isCancelled: Bool
@@ -262,7 +269,16 @@ package actor GitWorkspaceStateAuthority {
     private var activeMutations: [UUID: GitWorkspaceMutationToken] = [:]
     private var reusableSnapshotsByIdentity: [WorkspaceRootReusableSnapshotIdentity: ReusableSnapshotCacheEntry] = [:]
     private var reusableSnapshotAliasesByScope: [GitWorkspaceAuthorityScopeKey: ReusableSnapshotAlias] = [:]
+    private var reusableSnapshotAliasScopesByRepository: [GitWorkspaceAuthorityRepositoryKey: Set<GitWorkspaceAuthorityScopeKey>] = [:]
+    private var activeExternalObservationTokensByRepository: [GitWorkspaceAuthorityRepositoryKey: Set<GitWorkspaceMetadataMonitor.RetainToken>] = [:]
+    private var inFlightMetadataObservationRetainsByRepository: [GitWorkspaceAuthorityRepositoryKey: Int] = [:]
+    private var pendingReusableSnapshotAdmissionCountByRepository: [GitWorkspaceAuthorityRepositoryKey: Int] = [:]
     private var pendingReusableSnapshotAdmissions: [UUID: PendingReusableSnapshotAdmission] = [:]
+    #if DEBUG
+        private var beforeMetadataMonitorRetainForTesting: (
+            @Sendable (GitWorkspaceAuthorityRepositoryKey) async -> Void
+        )?
+    #endif
     private var reusableSnapshotAccessOrdinal: UInt64 = 0
     private var reusableSnapshotEstimatedBytes = 0
     private var reusableSnapshotArtifactBytes: UInt64 = 0
@@ -428,7 +444,7 @@ package actor GitWorkspaceStateAuthority {
             #if DEBUG
                 recorder?.recordPreparationReason(.rootIdentityChanged)
             #endif
-            await cancelPendingPrefixControlAdmission(replacedKey, invalidated: true)
+            cancelPendingPrefixControlAdmission(replacedKey, invalidated: true)
         }
 
         if var entry = prefixControlCacheEntries[key] {
@@ -473,7 +489,9 @@ package actor GitWorkspaceStateAuthority {
                     recorder?.recordPreparationReason(.authorityGenerationChanged)
                 }
             #endif
-            await removePrefixControlCacheEntry(key, invalidated: true)
+            if prefixControlCacheEntries[key]?.id == expectedEntryID {
+                await removePrefixControlCacheEntry(key, invalidated: true)
+            }
         }
 
         if let pending = pendingPrefixControlAdmissions[key] {
@@ -494,7 +512,6 @@ package actor GitWorkspaceStateAuthority {
                 #endif
                 let evidence = try await waitForPendingPrefixControlAdmission(key: key, flightID: pending.id)
                 if requiresCollectionDetail, evidence.collectionDetail == nil {
-                    await removePrefixControlCacheEntry(key, invalidated: false)
                     return try await prefixControlCollectedEvidence(
                         in: layout,
                         prefix: prefix,
@@ -510,7 +527,7 @@ package actor GitWorkspaceStateAuthority {
                 recorder?.recordPreparationReason(.staleCurrentness)
                 lookupSpan?.end()
             #endif
-            await cancelPendingPrefixControlAdmission(key, invalidated: true)
+            cancelPendingPrefixControlAdmission(key, invalidated: true)
             throw GitPrefixControlEvidenceCacheError.resourceAdmission
         }
 
@@ -547,6 +564,9 @@ package actor GitWorkspaceStateAuthority {
             recorder?.recordPreparationReason(.absent)
             lookupSpan?.end()
         #endif
+        #if DEBUG
+            await beforeMetadataMonitorRetainForTesting?(repositoryKey)
+        #endif
         let observationToken: GitWorkspaceMetadataMonitor.RetainToken
         do {
             observationToken = try await metadataMonitor.retainPrefixControlScope(
@@ -567,6 +587,29 @@ package actor GitWorkspaceStateAuthority {
             return try await validatedCollector()
         }
 
+        func hasConcurrentLookup() -> Bool {
+            prefixControlCacheEntries[key] != nil || pendingPrefixControlAdmissions[key] != nil
+                || pendingUncachedPrefixControlFlights[key] != nil
+        }
+        func recheckLookup() async throws -> GitPrefixControlCollectedEvidence {
+            try Task.checkCancellation()
+            return try await prefixControlCollectedEvidence(
+                in: layout,
+                prefix: prefix,
+                cacheMode: cacheMode,
+                policyAuthorityIdentity: policyAuthorityIdentity,
+                requiresCollectionDetail: requiresCollectionDetail,
+                collector: collector
+            )
+        }
+
+        // Retaining coverage suspended the actor. Another cold miss can now
+        // own this key, its waiters, byte reservation and watcher. Re-enter the
+        // ordinary hit/join path instead of overwriting that flight.
+        if hasConcurrentLookup() {
+            await metadataMonitor.release(observationToken)
+            return try await recheckLookup()
+        }
         let currentness = prefixControlCurrentness(for: scopeKey)
         guard currentness.mutationDepth == 0,
               (try? Self.prefixControlRootIdentity(for: layout.workTreeRoot)) == rootIdentity
@@ -593,6 +636,14 @@ package actor GitWorkspaceStateAuthority {
               nextPendingArtifactBytes <= prefixControlCacheLimits.maximumPendingArtifactBytes
         else {
             await metadataMonitor.release(observationToken)
+            try Task.checkCancellation()
+            // Releasing a redundant watcher also suspends. A regular admission
+            // may now own this key, or a mutation may have begun. The last release itself
+            // can advance the watermark, before the uncached scan has even begun.
+            guard prefixControlCurrentness(for: scopeKey).mutationDepth == 0,
+                  (try? Self.prefixControlRootIdentity(for: layout.workTreeRoot)) == rootIdentity
+            else { throw GitPrefixControlEvidenceCacheError.invalidatedDuringCollection }
+            if hasConcurrentLookup() { return try await recheckLookup() }
             #if DEBUG
                 recorder?.recordPreparationReason(.fallback)
             #endif
@@ -679,7 +730,7 @@ package actor GitWorkspaceStateAuthority {
         waiter.resume(throwing: CancellationError())
         if pending.waiters.isEmpty {
             pendingPrefixControlAdmissions[key] = pending
-            await cancelPendingPrefixControlAdmission(key, invalidated: false)
+            cancelPendingPrefixControlAdmission(key, invalidated: false)
         } else {
             pendingPrefixControlAdmissions[key] = pending
         }
@@ -790,7 +841,8 @@ package actor GitWorkspaceStateAuthority {
         reservedResidentBytes: Int,
         collector: @escaping @Sendable () async throws -> GitPrefixControlCollectedEvidence
     ) async throws -> GitPrefixControlCollectedEvidence {
-        if let pending = pendingUncachedPrefixControlFlights[key], !pending.isCancelled {
+        if let pending = pendingUncachedPrefixControlFlights[key] {
+            guard !pending.isCancelled else { throw GitPrefixControlEvidenceCacheError.resourceAdmission }
             prefixControlCacheCoalescedWaiterCount &+= 1
             #if DEBUG
                 WorkspacePreparationInstrumentation.currentRecorder?
@@ -921,32 +973,22 @@ package actor GitWorkspaceStateAuthority {
     package func beginCollection(
         scopeKey: GitWorkspaceAuthorityScopeKey
     ) -> Result<GitWorkspaceAuthorityCaptureToken, GitWorkspaceAuthorityUnavailableReason> {
-        let record = records[scopeKey.repositoryKey] ?? Record()
+        var record = records[scopeKey.repositoryKey] ?? Record()
         guard !hasActiveMutation(for: scopeKey.repositoryKey),
               record.mutationDepth == 0
         else { return .failure(.mutationInProgress) }
         guard !record.monitorCoverageUnavailable else { return .failure(.monitorCoverageUnavailable) }
+        let publicationGeneration = record.publicationGenerationByScope[scopeKey] ?? 0
+        record.publicationGenerationByScope[scopeKey] = publicationGeneration
+        record.hasUnlapsedFullCoverageState = true
         records[scopeKey.repositoryKey] = record
         updateSynchronousState(repositoryKey: scopeKey.repositoryKey, record: record)
         return .success(GitWorkspaceAuthorityCaptureToken(
             scopeKey: scopeKey,
             invalidationGeneration: record.invalidationGeneration,
-            scopePublicationGeneration: record.publicationGenerationByScope[scopeKey] ?? 0,
+            scopePublicationGeneration: publicationGeneration,
             acceptedMetadataWatermark: metadataMonitor.acceptedWatermark(for: scopeKey.repositoryKey)
         ))
-    }
-
-    func collectAndInstall(
-        scopeKey: GitWorkspaceAuthorityScopeKey,
-        collector: @Sendable () async throws -> GitWorkspaceAuthoritySnapshot
-    ) async throws -> Result<GitWorkspaceAuthorityLease, GitWorkspaceAuthorityUnavailableReason> {
-        let token: GitWorkspaceAuthorityCaptureToken
-        switch beginCollection(scopeKey: scopeKey) {
-        case let .success(value): token = value
-        case let .failure(reason): return .failure(reason)
-        }
-        let snapshot = try await collector()
-        return install(snapshot, capturedUsing: token)
     }
 
     @discardableResult
@@ -984,6 +1026,7 @@ package actor GitWorkspaceStateAuthority {
             record.publicationGenerationByScope[scopeKey] = publicationGeneration
             record.snapshotsByScope[scopeKey] = snapshot
             record.acceptedWatermarkByScope[scopeKey] = token.acceptedMetadataWatermark
+            record.hasUnlapsedFullCoverageState = true
             records[scopeKey.repositoryKey] = record
             updateSynchronousState(repositoryKey: scopeKey.repositoryKey, record: record)
             let promotedCurrentness = PrefixControlCurrentnessKey(
@@ -1198,12 +1241,15 @@ package actor GitWorkspaceStateAuthority {
         capturedUsing lease: GitWorkspaceAuthorityLease,
         observationToken: GitWorkspaceMetadataMonitor.RetainToken
     ) async -> PreparedReusableSnapshotAdmission? {
+        let repositoryKey = observationToken.repositoryKey
+        removeExternalObservationToken(observationToken)
         guard isCurrent(lease),
               snapshot.hasValidContentAddress(),
               snapshot.compatibilityKey == WorkspaceRootSeedCompatibilityKey(authority: lease.snapshot),
               snapshot.estimatedByteCount <= reusableSnapshotCacheLimits.maximumEstimatedBytes
         else {
-            await metadataMonitor.release(observationToken)
+            let idleTokens = detachIdleAliasCoverageAndRecordLapseIfNeeded(for: repositoryKey)
+            await releaseTokens([observationToken] + idleTokens, revalidating: [repositoryKey])
             return nil
         }
 
@@ -1217,12 +1263,14 @@ package actor GitWorkspaceStateAuthority {
               reservedTotal <= reusableSnapshotCacheLimits.maximumArtifactBytes
         else {
             reusableSnapshotArtifactBudgetRejectionCount &+= 1
-            await metadataMonitor.release(observationToken)
+            let idleTokens = detachIdleAliasCoverageAndRecordLapseIfNeeded(for: repositoryKey)
+            await releaseTokens([observationToken] + idleTokens, revalidating: [repositoryKey])
             return nil
         }
 
         let prepared = PreparedReusableSnapshotAdmission(id: UUID())
         pendingReusableSnapshotArtifactBytes += snapshot.artifactByteCount
+        pendingReusableSnapshotAdmissionCountByRepository[repositoryKey, default: 0] += 1
         pendingReusableSnapshotAdmissions[prepared.id] = PendingReusableSnapshotAdmission(
             snapshot: snapshot,
             lease: lease,
@@ -1243,7 +1291,9 @@ package actor GitWorkspaceStateAuthority {
         _ prepared: PreparedReusableSnapshotAdmission
     ) async {
         guard let pending = takePendingReusableSnapshotAdmission(prepared) else { return }
-        await metadataMonitor.release(pending.observationToken)
+        let repositoryKey = pending.observationToken.repositoryKey
+        let idleTokens = detachIdleAliasCoverageAndRecordLapseIfNeeded(for: repositoryKey)
+        await releaseTokens([pending.observationToken] + idleTokens, revalidating: [repositoryKey])
     }
 
     func admitPreparedReusableSnapshot(
@@ -1253,11 +1303,13 @@ package actor GitWorkspaceStateAuthority {
         let snapshot = pending.snapshot
         let lease = pending.lease
         let observationToken = pending.observationToken
+        let repositoryKey = observationToken.repositoryKey
         guard isCurrent(lease),
               snapshot.hasValidContentAddress(),
               snapshot.compatibilityKey == WorkspaceRootSeedCompatibilityKey(authority: lease.snapshot)
         else {
-            await metadataMonitor.release(observationToken)
+            let idleTokens = detachIdleAliasCoverageAndRecordLapseIfNeeded(for: repositoryKey)
+            await releaseTokens([observationToken] + idleTokens, revalidating: [repositoryKey])
             return nil
         }
 
@@ -1269,7 +1321,8 @@ package actor GitWorkspaceStateAuthority {
                   existing.snapshot.inventoryManifest.footer == snapshot.inventoryManifest.footer,
                   existing.snapshot.hasValidContentAddress()
             else {
-                await metadataMonitor.release(observationToken)
+                let idleTokens = detachIdleAliasCoverageAndRecordLapseIfNeeded(for: repositoryKey)
+                await releaseTokens([observationToken] + idleTokens, revalidating: [repositoryKey])
                 return nil
             }
             existing.lastAccessOrdinal = reusableSnapshotAccessOrdinal
@@ -1283,36 +1336,40 @@ package actor GitWorkspaceStateAuthority {
             reusableSnapshotArtifactBytes += snapshot.artifactByteCount
         }
 
-        let previous = reusableSnapshotAliasesByScope.updateValue(
+        let previous = setReusableSnapshotAlias(
             ReusableSnapshotAlias(
                 admissionID: prepared.id,
                 lease: lease,
                 snapshotIdentity: snapshot.identity,
                 observationToken: observationToken
             ),
-            forKey: lease.scopeKey
+            for: lease.scopeKey
         )
-        let retained = await evictReusableSnapshotsIfNeeded()
+        let retained = evictReusableSnapshotsIfNeeded()
         guard retained,
               reusableSnapshotsByIdentity[snapshot.identity] != nil
         else {
             if let previous {
-                reusableSnapshotAliasesByScope[lease.scopeKey] = previous
+                _ = setReusableSnapshotAlias(previous, for: lease.scopeKey)
             } else {
-                reusableSnapshotAliasesByScope.removeValue(forKey: lease.scopeKey)
+                _ = removeReusableSnapshotAlias(for: lease.scopeKey)
             }
             if reusableSnapshotAliasesByScope.values.contains(where: { $0.snapshotIdentity == snapshot.identity }) == false {
                 removeUnaliasedReusableSnapshot(snapshot.identity)
             }
-            await metadataMonitor.release(observationToken)
+            let idleTokens = detachIdleAliasCoverageAndRecordLapseIfNeeded(for: repositoryKey)
+            await releaseTokens([observationToken] + idleTokens, revalidating: [repositoryKey])
             return nil
         }
+        var tokensToRelease: [GitWorkspaceMetadataMonitor.RetainToken] = []
         if let previous {
-            await metadataMonitor.release(previous.observationToken)
+            tokensToRelease.append(previous.observationToken)
             if previous.snapshotIdentity != snapshot.identity {
                 removeUnaliasedReusableSnapshot(previous.snapshotIdentity)
             }
         }
+        tokensToRelease.append(contentsOf: detachIdleAliasCoverageAndRecordLapseIfNeeded(for: repositoryKey))
+        await releaseTokens(tokensToRelease, revalidating: [repositoryKey])
         return ReusableSnapshotAdmissionReceipt(
             id: prepared.id,
             snapshotIdentity: snapshot.identity
@@ -1334,20 +1391,32 @@ package actor GitWorkspaceStateAuthority {
         guard let (scopeKey, alias) = reusableSnapshotAliasesByScope.first(where: { $0.value.admissionID == receipt.id }) else {
             return
         }
-        reusableSnapshotAliasesByScope.removeValue(forKey: scopeKey)
+        _ = removeReusableSnapshotAlias(for: scopeKey)
         removeUnaliasedReusableSnapshot(receipt.snapshotIdentity)
-        await metadataMonitor.release(alias.observationToken)
+        let repositoryKey = alias.observationToken.repositoryKey
+        let idleTokens = detachIdleAliasCoverageAndRecordLapseIfNeeded(for: repositoryKey)
+        await releaseTokens([alias.observationToken] + idleTokens, revalidating: [repositoryKey])
     }
 
     func revokeReusableSnapshotAdmissions(
         snapshotIdentity: WorkspaceRootReusableSnapshotIdentity
     ) async {
-        let aliases = reusableSnapshotAliasesByScope.filter { $0.value.snapshotIdentity == snapshotIdentity }
-        for (scopeKey, alias) in aliases {
-            reusableSnapshotAliasesByScope.removeValue(forKey: scopeKey)
-            await metadataMonitor.release(alias.observationToken)
+        let matchingScopes = reusableSnapshotAliasesByScope.compactMap { scopeKey, alias in
+            alias.snapshotIdentity == snapshotIdentity ? scopeKey : nil
+        }
+        var tokensToRelease: [GitWorkspaceMetadataMonitor.RetainToken] = []
+        var affectedRepositories = Set<GitWorkspaceAuthorityRepositoryKey>()
+        for scopeKey in matchingScopes {
+            if let alias = removeReusableSnapshotAlias(for: scopeKey) {
+                tokensToRelease.append(alias.observationToken)
+                affectedRepositories.insert(alias.observationToken.repositoryKey)
+            }
         }
         removeUnaliasedReusableSnapshot(snapshotIdentity)
+        for repositoryKey in affectedRepositories {
+            tokensToRelease.append(contentsOf: detachIdleAliasCoverageAndRecordLapseIfNeeded(for: repositoryKey))
+        }
+        await releaseTokens(tokensToRelease, revalidating: affectedRepositories)
     }
 
     package func currentReusableSnapshot(
@@ -1363,8 +1432,10 @@ package actor GitWorkspaceStateAuthority {
             if let alias = reusableSnapshotAliasesByScope[lease.scopeKey],
                alias.lease == lease
             {
-                reusableSnapshotAliasesByScope.removeValue(forKey: lease.scopeKey)
-                await metadataMonitor.release(alias.observationToken)
+                _ = removeReusableSnapshotAlias(for: lease.scopeKey)
+                let repositoryKey = alias.observationToken.repositoryKey
+                let idleTokens = detachIdleAliasCoverageAndRecordLapseIfNeeded(for: repositoryKey)
+                await releaseTokens([alias.observationToken] + idleTokens, revalidating: [repositoryKey])
             }
             return nil
         }
@@ -1401,7 +1472,7 @@ package actor GitWorkspaceStateAuthority {
         return entry.snapshot
     }
 
-    private func evictReusableSnapshotsIfNeeded() async -> Bool {
+    private func evictReusableSnapshotsIfNeeded() -> Bool {
         while reusableSnapshotsByIdentity.count > reusableSnapshotCacheLimits.maximumSnapshotCount
             || reusableSnapshotEstimatedBytes > reusableSnapshotCacheLimits.maximumEstimatedBytes
             || reusableSnapshotArtifactBytes > reusableSnapshotCacheLimits.maximumArtifactBytes
@@ -1438,19 +1509,6 @@ package actor GitWorkspaceStateAuthority {
         }.mapValues(\.count)
     }
 
-    private func removeReusableSnapshot(_ identity: WorkspaceRootReusableSnapshotIdentity) async {
-        guard let removed = reusableSnapshotsByIdentity.removeValue(forKey: identity) else { return }
-        reusableSnapshotEstimatedBytes = max(0, reusableSnapshotEstimatedBytes - removed.snapshot.estimatedByteCount)
-        reusableSnapshotArtifactBytes = reusableSnapshotArtifactBytes >= removed.snapshot.artifactByteCount
-            ? reusableSnapshotArtifactBytes - removed.snapshot.artifactByteCount
-            : 0
-        let aliases = reusableSnapshotAliasesByScope.filter { $0.value.snapshotIdentity == identity }
-        for (scopeKey, alias) in aliases {
-            reusableSnapshotAliasesByScope.removeValue(forKey: scopeKey)
-            await metadataMonitor.release(alias.observationToken)
-        }
-    }
-
     private func removeUnaliasedReusableSnapshot(
         _ identity: WorkspaceRootReusableSnapshotIdentity
     ) {
@@ -1470,6 +1528,14 @@ package actor GitWorkspaceStateAuthority {
         _ prepared: PreparedReusableSnapshotAdmission
     ) -> PendingReusableSnapshotAdmission? {
         guard let pending = pendingReusableSnapshotAdmissions.removeValue(forKey: prepared.id) else { return nil }
+        let repositoryKey = pending.observationToken.repositoryKey
+        if let count = pendingReusableSnapshotAdmissionCountByRepository[repositoryKey] {
+            if count <= 1 {
+                pendingReusableSnapshotAdmissionCountByRepository.removeValue(forKey: repositoryKey)
+            } else {
+                pendingReusableSnapshotAdmissionCountByRepository[repositoryKey] = count - 1
+            }
+        }
         pendingReusableSnapshotArtifactBytes = pendingReusableSnapshotArtifactBytes >= pending.reservedArtifactBytes
             ? pendingReusableSnapshotArtifactBytes - pending.reservedArtifactBytes
             : 0
@@ -1481,7 +1547,13 @@ package actor GitWorkspaceStateAuthority {
         kind: GitWorkspaceMutationKind,
         correlationID: UUID? = nil
     ) async -> GitWorkspaceMutationToken {
+        // Prefix-only callers can own a watcher or pending scan without ever
+        // retaining full metadata coverage or creating a repository record.
+        let prefixKeys = Set(prefixControlCacheEntries.keys.map(\.repositoryKey))
+            .union(pendingPrefixControlAdmissions.keys.map(\.repositoryKey))
+            .union(pendingUncachedPrefixControlFlights.keys.map(\.repositoryKey))
         let affectedKeys = Set(records.keys.filter { Self.sameCommonDirectory($0, repositoryKey) })
+            .union(prefixKeys.filter { Self.sameCommonDirectory($0, repositoryKey) })
             .union([repositoryKey])
         let token = GitWorkspaceMutationToken(
             id: UUID(),
@@ -1503,9 +1575,10 @@ package actor GitWorkspaceStateAuthority {
                 kind: .mutationBegan(kind)
             )
         }
-        await invalidatePrefixControlCache(for: affectedKeys)
-        await removeReusableSnapshotAliases(for: affectedKeys)
+        // A newly discovered linked worktree has no record yet. Fence its
+        // common directory before releasing any watcher can suspend this actor.
         activeMutations[token.id] = token
+        await invalidateEvidence(for: affectedKeys)
         return token
     }
 
@@ -1548,19 +1621,16 @@ package actor GitWorkspaceStateAuthority {
             record: record,
             kind: .metadata(kinds)
         )
-        await invalidatePrefixControlCache(for: [repositoryKey])
-        await removeReusableSnapshotAliases(for: [repositoryKey])
+        await invalidateEvidence(for: [repositoryKey])
     }
 
-    private func removeReusableSnapshotAliases(
+    private func invalidateEvidence(
         for repositoryKeys: Set<GitWorkspaceAuthorityRepositoryKey>
     ) async {
-        let aliases = reusableSnapshotAliasesByScope.filter {
-            repositoryKeys.contains($0.key.repositoryKey)
-        }
-        for (scopeKey, alias) in aliases {
-            reusableSnapshotAliasesByScope.removeValue(forKey: scopeKey)
-            await metadataMonitor.release(alias.observationToken)
+        let tokensToRelease = detachReusableSnapshotAliases(for: repositoryKeys)
+            + detachPrefixControlCache(for: repositoryKeys)
+        for token in tokensToRelease {
+            await metadataMonitor.release(token)
         }
     }
 
@@ -1570,9 +1640,24 @@ package actor GitWorkspaceStateAuthority {
     ) async throws -> GitWorkspaceMetadataMonitor.RetainToken {
         let key = GitWorkspaceAuthorityRepositoryKey(layout: layout)
         let paths = Self.metadataPaths(for: layout) + additionalAuthorityPaths
-        let token = try await metadataMonitor.retain(repositoryKey: key, paths: paths) { [weak self] kinds in
-            Task { await self?.metadataDidChange(repositoryKey: key, kinds: kinds) }
+        inFlightMetadataObservationRetainsByRepository[key, default: 0] += 1
+        #if DEBUG
+            if let hook = beforeMetadataMonitorRetainForTesting {
+                await hook(key)
+            }
+        #endif
+        let token: GitWorkspaceMetadataMonitor.RetainToken
+        do {
+            token = try await metadataMonitor.retain(repositoryKey: key, paths: paths) { [weak self] kinds in
+                Task { await self?.metadataDidChange(repositoryKey: key, kinds: kinds) }
+            }
+        } catch {
+            decrementInFlightMetadataObservationRetain(for: key)
+            await releaseIdleAliasCoverageIfNeeded(for: key)
+            throw error
         }
+        activeExternalObservationTokensByRepository[key, default: []].insert(token)
+        decrementInFlightMetadataObservationRetain(for: key)
         let acceptedWatermark = metadataMonitor.acceptedWatermark(for: key)
         let hasValidatedFullCoverage = await metadataMonitor.flushCoverageAndCheckCurrent(
             token,
@@ -1581,14 +1666,21 @@ package actor GitWorkspaceStateAuthority {
             expectedAcceptedWatermark: acceptedWatermark
         )
         var record = records[key] ?? Record()
-        if record.monitorCoverageUnavailable, hasValidatedFullCoverage {
+        let recoveredMonitorCoverage = record.monitorCoverageUnavailable && hasValidatedFullCoverage
+        if recoveredMonitorCoverage {
             record.monitorCoverageUnavailable = false
             record.invalidationGeneration &+= 1
             record.snapshotsByScope.removeAll(keepingCapacity: true)
-            await invalidatePrefixControlCache(for: [key])
+            record.acceptedWatermarkByScope.removeAll(keepingCapacity: true)
         }
+        record.hasUnlapsedFullCoverageState = true
         records[key] = record
         updateSynchronousState(repositoryKey: key, record: record)
+        if recoveredMonitorCoverage {
+            for retired in detachPrefixControlCache(for: [key]) {
+                await metadataMonitor.release(retired)
+            }
+        }
         return token
     }
 
@@ -1614,22 +1706,216 @@ package actor GitWorkspaceStateAuthority {
         _ lease: GitWorkspaceAuthorityLease,
         observationToken: GitWorkspaceMetadataMonitor.RetainToken
     ) async {
-        await metadataMonitor.release(observationToken)
-        guard var record = records[lease.repositoryKey],
-              record.publicationGenerationByScope[lease.scopeKey] == lease.authorityGeneration,
-              record.snapshotsByScope[lease.scopeKey] == lease.snapshot
-        else { return }
-        record.monitorCoverageUnavailable = true
-        record.invalidationGeneration &+= 1
-        record.snapshotsByScope.removeAll(keepingCapacity: true)
-        records[lease.repositoryKey] = record
-        updateSynchronousState(repositoryKey: lease.repositoryKey, record: record)
-        await invalidatePrefixControlCache(for: [lease.repositoryKey])
-        await removeReusableSnapshotAliases(for: [lease.repositoryKey])
+        let key = observationToken.repositoryKey
+        removeExternalObservationToken(observationToken)
+        let retiredTokens: [GitWorkspaceMetadataMonitor.RetainToken]
+        if var record = records[lease.repositoryKey],
+           record.publicationGenerationByScope[lease.scopeKey] == lease.authorityGeneration,
+           record.snapshotsByScope[lease.scopeKey] == lease.snapshot
+        {
+            record.monitorCoverageUnavailable = true
+            record.invalidationGeneration &+= 1
+            record.snapshotsByScope.removeAll(keepingCapacity: true)
+            record.acceptedWatermarkByScope.removeAll(keepingCapacity: true)
+            record.hasUnlapsedFullCoverageState = false
+            records[lease.repositoryKey] = record
+            updateSynchronousState(repositoryKey: lease.repositoryKey, record: record)
+            // A reopen may install new evidence while the old directories close.
+            // Capture only this retirement's ownership before the first await.
+            retiredTokens = detachReusableSnapshotAliases(for: [lease.repositoryKey])
+                + detachPrefixControlCache(for: [lease.repositoryKey])
+        } else {
+            retiredTokens = detachIdleAliasCoverageAndRecordLapseIfNeeded(for: key)
+        }
+        await releaseTokens([observationToken] + retiredTokens, revalidating: [key])
     }
 
     package func releaseMetadataObservation(_ token: GitWorkspaceMetadataMonitor.RetainToken) async {
-        await metadataMonitor.release(token)
+        let key = token.repositoryKey
+        removeExternalObservationToken(token)
+        // Record any full-coverage lapse before suspending on monitor teardown so an
+        // overlapped reopen during directory close cannot inherit a pre-gap lease/fence.
+        let idleTokens = detachIdleAliasCoverageAndRecordLapseIfNeeded(for: key)
+        await releaseTokens([token] + idleTokens, revalidating: [key])
+    }
+
+    private func setReusableSnapshotAlias(
+        _ alias: ReusableSnapshotAlias,
+        for scopeKey: GitWorkspaceAuthorityScopeKey
+    ) -> ReusableSnapshotAlias? {
+        reusableSnapshotAliasScopesByRepository[scopeKey.repositoryKey, default: []].insert(scopeKey)
+        return reusableSnapshotAliasesByScope.updateValue(alias, forKey: scopeKey)
+    }
+
+    private func removeReusableSnapshotAlias(
+        for scopeKey: GitWorkspaceAuthorityScopeKey
+    ) -> ReusableSnapshotAlias? {
+        guard let removed = reusableSnapshotAliasesByScope.removeValue(forKey: scopeKey) else { return nil }
+        reusableSnapshotAliasScopesByRepository[scopeKey.repositoryKey]?.remove(scopeKey)
+        if reusableSnapshotAliasScopesByRepository[scopeKey.repositoryKey]?.isEmpty == true {
+            reusableSnapshotAliasScopesByRepository.removeValue(forKey: scopeKey.repositoryKey)
+        }
+        return removed
+    }
+
+    private func removeExternalObservationToken(_ token: GitWorkspaceMetadataMonitor.RetainToken) {
+        let key = token.repositoryKey
+        activeExternalObservationTokensByRepository[key]?.remove(token)
+        if activeExternalObservationTokensByRepository[key]?.isEmpty == true {
+            activeExternalObservationTokensByRepository.removeValue(forKey: key)
+        }
+    }
+
+    private func decrementInFlightMetadataObservationRetain(
+        for repositoryKey: GitWorkspaceAuthorityRepositoryKey
+    ) {
+        guard let count = inFlightMetadataObservationRetainsByRepository[repositoryKey] else { return }
+        if count <= 1 {
+            inFlightMetadataObservationRetainsByRepository.removeValue(forKey: repositoryKey)
+        } else {
+            inFlightMetadataObservationRetainsByRepository[repositoryKey] = count - 1
+        }
+    }
+
+    private func isIdleForFullCoverage(
+        repositoryKey: GitWorkspaceAuthorityRepositoryKey
+    ) -> Bool {
+        activeExternalObservationTokensByRepository[repositoryKey]?.isEmpty != false
+            && inFlightMetadataObservationRetainsByRepository[repositoryKey, default: 0] == 0
+            && pendingReusableSnapshotAdmissionCountByRepository[repositoryKey, default: 0] == 0
+    }
+
+    private func hasInstalledFullCoverageToken(
+        for repositoryKey: GitWorkspaceAuthorityRepositoryKey
+    ) -> Bool {
+        activeExternalObservationTokensByRepository[repositoryKey]?.isEmpty == false
+            || pendingReusableSnapshotAdmissionCountByRepository[repositoryKey, default: 0] > 0
+            || reusableSnapshotAliasScopesByRepository[repositoryKey]?.isEmpty == false
+    }
+
+    private func detachReusableSnapshotAliases(
+        for repositoryKeys: Set<GitWorkspaceAuthorityRepositoryKey>
+    ) -> [GitWorkspaceMetadataMonitor.RetainToken] {
+        var tokensToRelease: [GitWorkspaceMetadataMonitor.RetainToken] = []
+        for repositoryKey in repositoryKeys {
+            guard let scopes = reusableSnapshotAliasScopesByRepository.removeValue(forKey: repositoryKey) else {
+                continue
+            }
+            for scopeKey in scopes {
+                if let alias = reusableSnapshotAliasesByScope.removeValue(forKey: scopeKey) {
+                    tokensToRelease.append(alias.observationToken)
+                }
+            }
+        }
+        return tokensToRelease
+    }
+
+    /// Synchronously detaches idle alias coverage and records a full-coverage lapse
+    /// before any suspension point. Even while a new retain is queued ahead of monitor
+    /// installation, releasing the last actually installed full-coverage token creates
+    /// a physical `.git` unwatched window and must invalidate pre-gap state first.
+    private func detachIdleAliasCoverageAndRecordLapseIfNeeded(
+        for repositoryKey: GitWorkspaceAuthorityRepositoryKey
+    ) -> [GitWorkspaceMetadataMonitor.RetainToken] {
+        let tokensToRelease = isIdleForFullCoverage(repositoryKey: repositoryKey)
+            ? detachReusableSnapshotAliases(for: [repositoryKey])
+            : []
+        if !hasInstalledFullCoverageToken(for: repositoryKey) {
+            recordFullCoverageLapseIfNeeded(for: repositoryKey)
+        }
+        return tokensToRelease
+    }
+
+    private func releaseTokens(
+        _ tokens: [GitWorkspaceMetadataMonitor.RetainToken],
+        revalidating repositoryKeys: Set<GitWorkspaceAuthorityRepositoryKey>
+    ) async {
+        for token in tokens {
+            await metadataMonitor.release(token)
+        }
+        for repositoryKey in repositoryKeys {
+            await releaseIdleAliasCoverageIfNeeded(for: repositoryKey)
+        }
+    }
+
+    /// Release alias-pinned full-coverage tokens once no real owner, in-flight
+    /// retain, or pending admission remains for this repository. Immutable
+    /// snapshots and prefix-control cache entries remain reusable.
+    private func releaseIdleAliasCoverageIfNeeded(
+        for repositoryKey: GitWorkspaceAuthorityRepositoryKey
+    ) async {
+        let tokensToRelease = detachIdleAliasCoverageAndRecordLapseIfNeeded(for: repositoryKey)
+        for token in tokensToRelease {
+            await metadataMonitor.release(token)
+        }
+    }
+
+    private func recordFullCoverageLapseIfNeeded(
+        for repositoryKey: GitWorkspaceAuthorityRepositoryKey
+    ) {
+        guard var record = records[repositoryKey], record.hasUnlapsedFullCoverageState else { return }
+        record.hasUnlapsedFullCoverageState = false
+        record.snapshotsByScope.removeAll(keepingCapacity: true)
+        record.acceptedWatermarkByScope.removeAll(keepingCapacity: true)
+        for scopeKey in Array(record.publicationGenerationByScope.keys) {
+            let previousGeneration = record.publicationGenerationByScope[scopeKey] ?? 0
+            let nextGeneration = previousGeneration &+ 1
+            record.publicationGenerationByScope[scopeKey] = nextGeneration
+            promotePrefixControlCurrentness(
+                for: scopeKey,
+                in: record,
+                fromPublicationGeneration: previousGeneration,
+                toPublicationGeneration: nextGeneration
+            )
+        }
+        records[repositoryKey] = record
+        updateSynchronousState(repositoryKey: repositoryKey, record: record)
+    }
+
+    private func promotePrefixControlCurrentness(
+        for scopeKey: GitWorkspaceAuthorityScopeKey,
+        in record: Record,
+        fromPublicationGeneration previousGeneration: UInt64,
+        toPublicationGeneration nextGeneration: UInt64
+    ) {
+        for key in prefixControlCacheEntries.keys where
+            key.repositoryKey == scopeKey.repositoryKey
+            && key.prefix == scopeKey.repositoryRelativeRootPrefix
+        {
+            guard var entry = prefixControlCacheEntries[key],
+                  entry.currentness.invalidationGeneration == record.invalidationGeneration,
+                  entry.currentness.publicationGeneration == previousGeneration,
+                  entry.currentness.mutationDepth == 0,
+                  !entry.currentness.monitorCoverageUnavailable
+            else { continue }
+            entry.currentness = PrefixControlCurrentnessKey(
+                invalidationGeneration: entry.currentness.invalidationGeneration,
+                publicationGeneration: nextGeneration,
+                acceptedWatermark: entry.currentness.acceptedWatermark,
+                mutationDepth: entry.currentness.mutationDepth,
+                monitorCoverageUnavailable: entry.currentness.monitorCoverageUnavailable
+            )
+            prefixControlCacheEntries[key] = entry
+        }
+        for key in pendingPrefixControlAdmissions.keys where
+            key.repositoryKey == scopeKey.repositoryKey
+            && key.prefix == scopeKey.repositoryRelativeRootPrefix
+        {
+            guard var pending = pendingPrefixControlAdmissions[key],
+                  pending.currentness.invalidationGeneration == record.invalidationGeneration,
+                  pending.currentness.publicationGeneration == previousGeneration,
+                  pending.currentness.mutationDepth == 0,
+                  !pending.currentness.monitorCoverageUnavailable
+            else { continue }
+            pending.currentness = PrefixControlCurrentnessKey(
+                invalidationGeneration: pending.currentness.invalidationGeneration,
+                publicationGeneration: nextGeneration,
+                acceptedWatermark: pending.currentness.acceptedWatermark,
+                mutationDepth: pending.currentness.mutationDepth,
+                monitorCoverageUnavailable: pending.currentness.monitorCoverageUnavailable
+            )
+            pendingPrefixControlAdmissions[key] = pending
+        }
     }
 
     private func takePendingPrefixControlAdmission(
@@ -1653,7 +1939,7 @@ package actor GitWorkspaceStateAuthority {
     private func cancelPendingPrefixControlAdmission(
         _ key: PrefixControlCacheKey,
         invalidated: Bool
-    ) async {
+    ) {
         guard var pending = pendingPrefixControlAdmissions[key],
               !pending.isCancelled
         else { return }
@@ -1697,30 +1983,45 @@ package actor GitWorkspaceStateAuthority {
         _ key: PrefixControlCacheKey,
         invalidated: Bool
     ) async {
-        guard let removed = prefixControlCacheEntries.removeValue(forKey: key) else { return }
+        if let token = detachPrefixControlCacheEntry(key, invalidated: invalidated) {
+            await metadataMonitor.release(token)
+        }
+    }
+
+    private func detachPrefixControlCacheEntry(
+        _ key: PrefixControlCacheKey,
+        invalidated: Bool
+    ) -> GitWorkspaceMetadataMonitor.RetainToken? {
+        guard let removed = prefixControlCacheEntries.removeValue(forKey: key) else { return nil }
         prefixControlCacheResidentBytes = max(0, prefixControlCacheResidentBytes - removed.residentBytes)
         prefixControlCacheArtifactBytes = prefixControlCacheArtifactBytes >= removed.artifactBytes
             ? prefixControlCacheArtifactBytes - removed.artifactBytes
             : 0
         if invalidated { prefixControlCacheInvalidationCount &+= 1 }
-        await metadataMonitor.release(removed.observationToken)
+        return removed.observationToken
     }
 
-    private func invalidatePrefixControlCache(
+    /// Detach all matching generations synchronously. A cancelled collector keeps
+    /// its reservation and token until its own completion releases them by ID.
+    private func detachPrefixControlCache(
         for repositoryKeys: Set<GitWorkspaceAuthorityRepositoryKey>
-    ) async {
-        let entryKeys = prefixControlCacheEntries.keys.filter {
-            repositoryKeys.contains($0.repositoryKey)
-        }
-        for key in entryKeys {
-            await removePrefixControlCacheEntry(key, invalidated: true)
-        }
-        let pendingKeys = pendingPrefixControlAdmissions.keys.filter {
-            repositoryKeys.contains($0.repositoryKey)
-        }
+    ) -> [GitWorkspaceMetadataMonitor.RetainToken] {
+        let pendingKeys = pendingPrefixControlAdmissions.keys.filter { repositoryKeys.contains($0.repositoryKey) }
         for key in pendingKeys {
-            await cancelPendingPrefixControlAdmission(key, invalidated: true)
+            cancelPendingPrefixControlAdmission(key, invalidated: true)
         }
+        let uncachedKeys = pendingUncachedPrefixControlFlights.keys.filter { repositoryKeys.contains($0.repositoryKey) }
+        for key in uncachedKeys {
+            guard var pending = pendingUncachedPrefixControlFlights[key], !pending.isCancelled else { continue }
+            pending.isCancelled = true
+            let waiters = pending.waiters
+            pending.waiters.removeAll()
+            pendingUncachedPrefixControlFlights[key] = pending
+            pending.task.cancel()
+            waiters.values.forEach { $0.resume(throwing: GitPrefixControlEvidenceCacheError.invalidatedDuringCollection) }
+        }
+        let entryKeys = prefixControlCacheEntries.keys.filter { repositoryKeys.contains($0.repositoryKey) }
+        return entryKeys.compactMap { detachPrefixControlCacheEntry($0, invalidated: true) }
     }
 
     private func evictPrefixControlCacheIfNeeded() async {
@@ -1880,6 +2181,12 @@ package actor GitWorkspaceStateAuthority {
         func metadataMonitorForTesting() -> GitWorkspaceMetadataMonitor {
             metadataMonitor
         }
+
+        func setBeforeMetadataMonitorRetainForTesting(
+            _ handler: (@Sendable (GitWorkspaceAuthorityRepositoryKey) async -> Void)?
+        ) {
+            beforeMetadataMonitorRetainForTesting = handler
+        }
     #endif
 
     private func hasActiveMutation(
@@ -1912,12 +2219,15 @@ package actor GitWorkspaceStateAuthority {
         repositoryKey: GitWorkspaceAuthorityRepositoryKey,
         record: Record
     ) {
+        let livePublicationGenerations = record.publicationGenerationByScope.filter {
+            record.snapshotsByScope[$0.key] != nil
+        }
         synchronousState.update(
             repositoryKey: repositoryKey,
             invalidationGeneration: record.invalidationGeneration,
             mutationDepth: record.mutationDepth,
             monitorCoverageUnavailable: record.monitorCoverageUnavailable,
-            publicationGenerations: record.publicationGenerationByScope
+            publicationGenerations: livePublicationGenerations
         )
     }
 

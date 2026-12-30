@@ -24,21 +24,6 @@ extension OverseerAuthorizationEngine {
         return DomainAgentSessionOperationAuthorizer.authorize(operation: operation, caller: caller, target: provenance).isAuthorized
     }
 
-    /// `manage_worktree` binding authority for a mutation naming `targetSessionID`: an administrative
-    /// principal, the target itself, its spawn parent, or an overseer whose exact endpoint holds a live
-    /// Manage grant over it; full access waives the ownership restriction for routed Agent callers.
-    func authorizesWorktreeBinding(
-        caller: DomainAgentSessionCallerIdentity,
-        targetSessionID: UUID,
-        spawnParentSessionID: () async -> UUID?,
-        callerHoldsManageGrant: () async -> Bool
-    ) async -> Bool {
-        if authorizesWorktreeBindingWithoutLink(caller: caller, targetSessionID: targetSessionID, spawnParentSessionID: nil) { return true }
-        guard case let .agentSession(callerSessionID) = caller else { return false }
-        if await spawnParentSessionID() == callerSessionID { return true }
-        return await callerHoldsManageGrant()
-    }
-
     /// Synchronous commit fence for authority independent of a link. Provenance is immutable;
     /// full access is deliberately read live, even if it short-circuited entry admission.
     func authorizesWorktreeBindingWithoutLink(
@@ -73,19 +58,44 @@ extension OverseerAuthorizationEngine {
 
     /// A child target is linkable by `observerSessionID` when full access waives `linkRequired`, or a
     /// live exact-session scope with current link consent covers it.
-    func permitsChildLinkTarget(observerSessionID: UUID, targetSessionID: UUID, at date: Date = Date()) -> Bool {
-        if waives(.linkRequired) { return true }
+    func permitsChildLinkTarget(
+        observerSessionID: UUID, targetSessionID: UUID, at date: Date = Date(), readOnly: Bool = false
+    ) -> Bool {
+        if readOnly ? waivesReadOnly(.linkRequired) : waives(.linkRequired) { return true }
         guard let scopes else { return false }
-        return scopes.liveScopes(grantedTo: observerSessionID).contains {
+        let live = readOnly ? scopes.liveScopesReadOnly(grantedTo: observerSessionID, at: date) : scopes.liveScopes(grantedTo: observerSessionID)
+        return live.contains {
             $0.grant.kind == .session(targetSessionID: targetSessionID)
                 && scopes.linkConsent.permits(scopeID: $0.id, observer: observerSessionID, target: targetSessionID, at: date)
         }
     }
 
+    /// Full-access withdrawal must be visible before the ordinary reconciliation callback runs.
+    /// This presentation check does not expire or revoke any authority.
+    func permitsLinkSourceForPresentation(scopeID: UUID?) -> Bool {
+        guard let scopeID else { return true }
+        guard let record = scopes?.liveScopeReadOnly(id: scopeID) else { return false }
+        return !record.grant.unrestricted || waivesReadOnly(.scopeCoverage)
+    }
+
+    /// The lane admission decision, including whether full access waived the creator quota.
+    struct LaneAdmissionDecision: Equatable {
+        let admitted: Bool
+        let quotaWaived: Bool
+    }
+
     /// One more lane for a creator that already has `admittedLaneCount` (`creatorLaneQuota`, waived by
     /// full access). The in-flight lane-task bound in the bridge is operational capacity and stays.
+    func laneAdmissionDecision(admittedLaneCount: Int) -> LaneAdmissionDecision {
+        let quotaWaived = waives(.creatorLaneQuota)
+        return LaneAdmissionDecision(
+            admitted: quotaWaived || admittedLaneCount < AgentSessionLanePolicy.agentSessionLaneMaximumCount,
+            quotaWaived: quotaWaived
+        )
+    }
+
     func admitsAdditionalLane(admittedLaneCount: Int) -> Bool {
-        waives(.creatorLaneQuota) || admittedLaneCount < AgentSessionLanePolicy.agentSessionLaneMaximumCount
+        laneAdmissionDecision(admittedLaneCount: admittedLaneCount).admitted
     }
 
     /// A linked-basis lane creator must still hold an active link, unless full access waives it.

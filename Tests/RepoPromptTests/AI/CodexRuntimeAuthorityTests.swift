@@ -86,6 +86,33 @@ final class CodexRuntimeAuthorityTests: XCTestCase {
         }
     }
 
+    func testVoiceAndSessionOverridesDisableModelSelectedSubagents() throws {
+        let host = CodexAppServerAppLaunchHost(
+            computerUseRuntimeUnavailableMessage: { _ in nil },
+            processEnvironmentBuilder: { _ in fatalError("Unexpected environment lookup") },
+            runtimeStatePreparer: { _ in XCTFail("Unexpected state preparation") },
+            launchSnapshot: .init(selection: .bundled),
+            workspaceVoiceOnly: true
+        )
+        let runtime = CodexRuntimeAuthority.Runtime(
+            executableURL: temporaryDirectory.appendingPathComponent("codex"),
+            version: CodexRuntimeAuthority.bundledVersion,
+            source: .bundled(target: "aarch64-apple-darwin"),
+            statePaths: .init(codexHome: temporaryDirectory, sqliteHome: temporaryDirectory)
+        )
+        let voice = try host.baseProcessArguments(
+            runtime: runtime, provisionsRepoPromptMCP: false, featurePolicy: .defaultDisabled, reasoningSummary: nil
+        )
+        let policy = CodexOverrides.ToolPolicy(toolOutputTokenLimit: 1000, multiAgentEnabled: false)
+        let session = CodexOverrides.appServerConfigMap(toolPolicy: policy)
+        for key in ["agents.enabled", "features.multi_agent_v2"] {
+            XCTAssertTrue(voice.contains("\(key)=false"))
+            XCTAssertEqual(session[key] as? Bool, false)
+        }
+        XCTAssertTrue(voice.contains("features.shell_tool=false"))
+        XCTAssertTrue(voice.contains("realtime.type=\"conversational\""))
+    }
+
     func testPersistedCommandRecoveryReadsCompressedRolloutUsingEitherPath() throws {
         let plain = temporaryDirectory.appendingPathComponent("rollout-fixture.jsonl")
         let compressed = plain.appendingPathExtension("zst")
@@ -97,7 +124,7 @@ final class CodexRuntimeAuthorityTests: XCTestCase {
         try frame.write(to: compressed)
 
         for path in [plain.path, compressed.path] {
-            let signals = CodexNativeSessionController.loadPersistedCommandSignals(fromRolloutPath: path)
+            let signals = CodexRolloutSignals.loadPersistedCommandSignals(fromRolloutPath: path)
             XCTAssertEqual(signals.outstandingBlockingNativeToolNameByCallID, ["fixture-call": "wait_agent"])
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: plain.path), "Reading must not materialize JSONL")
@@ -593,6 +620,53 @@ final class CodexRuntimeAuthorityTests: XCTestCase {
         XCTAssertEqual(resolution.status, .available)
         XCTAssertEqual(resolution.resolvedCommand, codex.path)
         XCTAssertEqual(resolution.runtime?.version, .init(major: 0, minor: 156, patch: 0))
+    }
+
+    func testVersionProbeRefusesOutputWhileAnotherWriterStillOwnsThePipe() throws {
+        let output = Pipe()
+        let reader = output.fileHandleForReading
+        let writer = output.fileHandleForWriting
+        defer { try? writer.close() }
+        try writer.write(contentsOf: Data("codex-cli 0.156.0\n".utf8))
+        let finished = expectation(description: "No wait for inherited writer")
+        DispatchQueue.global().async {
+            XCTAssertNil(CodexExternalVersionProbe.readCompletedOutput(reader))
+            finished.fulfill()
+        }
+        wait(for: [finished], timeout: 5)
+    }
+
+    func testVersionProbeRequiresCompleteBoundedOutput() throws {
+        func read(limit: Int) throws -> String? {
+            let output = Pipe()
+            try output.fileHandleForWriting.write(contentsOf: Data("0.156.0".utf8))
+            try output.fileHandleForWriting.close()
+            return CodexExternalVersionProbe.readCompletedOutput(output.fileHandleForReading, limit: limit)
+        }
+        XCTAssertEqual(try read(limit: 7), "0.156.0")
+        XCTAssertNil(try read(limit: 6))
+    }
+
+    func testVersionProbeRejectsAReportedVersionWhenTheExecutableTimesOut() throws {
+        let executable = temporaryDirectory.appendingPathComponent("codex-timeout")
+        let marker = temporaryDirectory.appendingPathComponent("started")
+        try makeExecutable(at: executable, content: """
+        #!/bin/sh
+        echo $$ > "$STARTED"
+        echo 'codex-cli 0.156.0'
+        exec /bin/sleep 30
+
+        """)
+        let start = ContinuousClock.now
+        let result = ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+            CodexExternalVersionProbe.readExternalVersion(
+                executableURL: executable, environment: ["STARTED": marker.path], timeout: 2
+            )
+        }
+        XCTAssertNil(result)
+        XCTAssertLessThan(start.duration(to: .now), .seconds(15))
+        let pid = try XCTUnwrap(Int32(String(contentsOf: marker, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+        XCTAssertTrue(ProcessTermination.childIsTerminalOrAlreadyReaped(pid))
     }
 
     func testVersionProbeCacheSeparatesCapturedPATHForSameExecutableMetadata() throws {

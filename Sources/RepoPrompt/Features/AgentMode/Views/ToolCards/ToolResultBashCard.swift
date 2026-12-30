@@ -2,6 +2,10 @@ import Foundation
 import SwiftUI
 
 struct BashResultCard: View {
+    #if DEBUG
+        @MainActor static var outputProbe: ((UUID, String?) -> Void)?
+    #endif
+
     let item: AgentChatItem
     @AgentTranscriptDisclosure("BashResultCard") private var isExpanded = false
 
@@ -35,16 +39,18 @@ struct BashResultCard: View {
 
     private func isExpandable(for parsedResult: BashToolResultParser.ParsedResult) -> Bool {
         let output = parsedResult.output?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if parsedResult.isSummaryOnly, output?.isEmpty != false {
-            return false
-        }
+        let command = parsedResult.command?.trimmingCharacters(in: .whitespacesAndNewlines)
         if parsedResult.isRunning { return true }
-        return output?.isEmpty == false
+        if output?.isEmpty == false { return true }
+        return command?.isEmpty == false
     }
 
     var body: some View {
         let liveExecution = liveBashExecutionByItemID[item.id]
         let parsedResult = liveExecution?.parsedResult ?? BashToolResultParser.parse(raw: item.toolResultJSON, argsJSON: item.toolArgsJSON)
+        #if DEBUG
+            let _ = Self.outputProbe?(item.id, parsedResult.output)
+        #endif
         ToolCardContainer(
             iconName: toolIcon(for: item.toolName),
             iconColor: ToolCardAccentResolver.color(for: item.toolName),
@@ -58,10 +64,19 @@ struct BashResultCard: View {
             debugBashPhase: parsedResult.isRunning ? .live : .completed,
             isExpanded: $isExpanded
         ) {
-            BashTerminalOutputView(
-                output: parsedResult.output,
-                isRunning: parsedResult.isRunning
-            )
+            VStack(alignment: .leading, spacing: 6) {
+                if let command = parsedResult.command?.trimmingCharacters(in: .whitespacesAndNewlines), !command.isEmpty {
+                    Text("$ \(command)")
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                BashTerminalOutputView(
+                    output: parsedResult.output,
+                    isRunning: parsedResult.isRunning
+                )
+            }
         }
     }
 }

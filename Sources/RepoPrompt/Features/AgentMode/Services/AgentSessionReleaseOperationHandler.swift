@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// Read + unlink access to oversight links. Unlink always goes through the bridge's
@@ -45,7 +46,7 @@ final class BridgeAgentSessionLinkReleaser: AgentSessionLinkReleasing {
 final class AgentSessionReleaseOperationHandler: AgentSessionAdministrationOperationHandler {
     let operations: Set<DomainAgentSessionTargetOperation> = [.adminRelease, .adminRetire]
 
-    private let backend: any AgentSessionOrganizingBackend
+    private let backend: any AgentSessionOrganizingReadBackend & AgentSessionOrganizingLifecycleBackend
     private let links: any AgentSessionLinkReleasing
     private let isLeaseCurrent: @MainActor (DomainDelegationScopeLease) -> Bool
     /// Whether a session is a member of the scope (and every ancestor of an attenuated scope).
@@ -54,7 +55,7 @@ final class AgentSessionReleaseOperationHandler: AgentSessionAdministrationOpera
     private let holdsControl: @MainActor (DomainDelegationScopeRecord) -> Bool
 
     init(
-        backend: any AgentSessionOrganizingBackend,
+        backend: any AgentSessionOrganizingReadBackend & AgentSessionOrganizingLifecycleBackend,
         links: any AgentSessionLinkReleasing,
         isLeaseCurrent: @escaping @MainActor (DomainDelegationScopeLease) -> Bool,
         isMember: @escaping @MainActor (UUID, DomainDelegationScopeRecord) -> Bool,

@@ -27,15 +27,17 @@
 //
 
 import Foundation
+import Observation
 
 @MainActor
-final class AgentPermissionsScopeRouter: ObservableObject {
+@Observable
+final class AgentPermissionsScopeRouter {
     static let shared = AgentPermissionsScopeRouter()
 
     /// Scope requested by a deep-link caller. Consumed (cleared) by the Agent
     /// Permissions settings view on `onAppear`, so a stale request never
     /// applies to a later, unrelated opening of the tab.
-    @Published private(set) var pendingScope: AgentPermissionSettingsScope?
+    private(set) var pendingScope: AgentPermissionSettingsScope?
 
     private init() {}
 
@@ -50,11 +52,5 @@ final class AgentPermissionsScopeRouter: ObservableObject {
         let scope = pendingScope
         pendingScope = nil
         return scope
-    }
-
-    /// Drop any pending scope without applying it. Call from the caller side
-    /// if a flow that set a scope is cancelled before the settings tab opens.
-    func clearPendingScope() {
-        pendingScope = nil
     }
 }

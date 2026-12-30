@@ -104,7 +104,8 @@ package enum AIProviderCompletionOutcome: Equatable {
 }
 
 /// Native transport proof for a completed Claude `/compact` input, never ordinary usage.
-package struct ClaudeCompactEvidence {
+// swiftformat:disable:next redundantSendable
+package struct ClaudeCompactEvidence: Sendable {
     package let conversationID: String
     package let turnID: UUID
     package let postTokens: Int
@@ -116,20 +117,26 @@ package struct ClaudeCompactEvidence {
     }
 }
 
-/// Updated `AIStreamResult` to include optional `reasoning`, token counts, and tool metadata.
-package struct AIStreamResult {
+/// Provider events cross from the producer to the host's off-actor stream consumer.
+// swiftformat:disable:next redundantSendable
+package struct AIStreamResult: Sendable {
     /// Standard type strings for stream results
     package static let lifecycleType = "lifecycle"
     /// Transport-level activity with no semantic assistant payload.
     package static let transportActivityType = "transport_activity"
     /// Provider-reported terminal state that preserves partial output without declaring success.
     package static let incompleteType = "message_incomplete"
+    /// Count-only facts about a stream that reached end-of-file without a completion
+    /// marker. Carries no assistant payload and is not a terminal outcome.
+    package static let streamEndDiagnosticsType = "stream_end_diagnostics"
 
     package let type: String // e.g. "content", "message_stop", "tool_call", "tool_result", "final_content", "lifecycle", "transport_activity"
     package let text: String? // normal content (like streaming tokens)
     package let reasoning: String? // optional reasoning content
     package let promptTokens: Int? // token usage
     package let completionTokens: Int? // token usage
+    package let cacheReadTokens: Int?
+    package let cacheCreationTokens: Int?
     package let cost: Double?
 
     // Tool-specific metadata (for type: "tool_call" or "tool_result")
@@ -158,6 +165,8 @@ package struct AIStreamResult {
     package let claudeCompactEvidence: ClaudeCompactEvidence?
     /// Optional provider conversation cleanup handle, used for best-effort Oracle cleanup.
     package let cleanupHandle: ProviderConversationCleanupHandle?
+    /// Present only on `streamEndDiagnosticsType` results.
+    package let streamEndDiagnostics: ProviderStreamEndDiagnostics?
 
     package init(
         type: String,
@@ -165,6 +174,8 @@ package struct AIStreamResult {
         reasoning: String? = nil,
         promptTokens: Int? = nil,
         completionTokens: Int? = nil,
+        cacheReadTokens: Int? = nil,
+        cacheCreationTokens: Int? = nil,
         cost: Double? = nil,
         toolName: String? = nil,
         toolArgs: String? = nil,
@@ -180,13 +191,16 @@ package struct AIStreamResult {
         contextUsedTokens: Int? = nil,
         contentMessageID: String? = nil,
         claudeCompactEvidence: ClaudeCompactEvidence? = nil,
-        cleanupHandle: ProviderConversationCleanupHandle? = nil
+        cleanupHandle: ProviderConversationCleanupHandle? = nil,
+        streamEndDiagnostics: ProviderStreamEndDiagnostics? = nil
     ) {
         self.type = type
         self.text = text
         self.reasoning = reasoning
         self.promptTokens = promptTokens
         self.completionTokens = completionTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheCreationTokens = cacheCreationTokens
         self.cost = cost
         self.toolName = toolName
         self.toolArgs = toolArgs
@@ -203,6 +217,11 @@ package struct AIStreamResult {
         self.contentMessageID = contentMessageID
         self.claudeCompactEvidence = claudeCompactEvidence
         self.cleanupHandle = cleanupHandle
+        self.streamEndDiagnostics = streamEndDiagnostics
+    }
+
+    package static func streamEnd(_ diagnostics: ProviderStreamEndDiagnostics) -> AIStreamResult {
+        AIStreamResult(type: streamEndDiagnosticsType, text: nil, streamEndDiagnostics: diagnostics)
     }
 }
 
@@ -211,6 +230,8 @@ package struct AICompletionResult {
     package let text: String
     package let promptTokens: Int?
     package let completionTokens: Int?
+    package let cacheReadTokens: Int?
+    package let cacheCreationTokens: Int?
     package let cost: Double?
     package let completionOutcome: AIProviderCompletionOutcome
 
@@ -218,12 +239,16 @@ package struct AICompletionResult {
         text: String,
         promptTokens: Int? = nil,
         completionTokens: Int? = nil,
+        cacheReadTokens: Int? = nil,
+        cacheCreationTokens: Int? = nil,
         cost: Double? = nil,
         completionOutcome: AIProviderCompletionOutcome = .completed
     ) {
         self.text = text
         self.promptTokens = promptTokens
         self.completionTokens = completionTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheCreationTokens = cacheCreationTokens
         self.cost = cost
         self.completionOutcome = completionOutcome
     }
@@ -231,17 +256,37 @@ package struct AICompletionResult {
 
 /// Groups all token-usage info so we can extend it later.
 public struct ChatTokenInfo: Codable, Equatable, Sendable {
+    package var hasUsage: Bool {
+        promptTokens != nil || completionTokens != nil || cacheReadTokens != nil || cacheCreationTokens != nil || cost != nil
+    }
+
+    package func updating(with result: AIStreamResult) -> Self {
+        Self(
+            promptTokens: result.promptTokens ?? promptTokens,
+            completionTokens: result.completionTokens ?? completionTokens,
+            cacheReadTokens: result.cacheReadTokens ?? cacheReadTokens,
+            cacheCreationTokens: result.cacheCreationTokens ?? cacheCreationTokens,
+            cost: result.cost ?? cost
+        )
+    }
+
     public let promptTokens: Int?
     public let completionTokens: Int?
+    public let cacheReadTokens: Int?
+    public let cacheCreationTokens: Int?
     public let cost: Double?
 
     public init(
         promptTokens: Int? = nil,
         completionTokens: Int? = nil,
+        cacheReadTokens: Int? = nil,
+        cacheCreationTokens: Int? = nil,
         cost: Double? = nil
     ) {
         self.promptTokens = promptTokens
         self.completionTokens = completionTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheCreationTokens = cacheCreationTokens
         self.cost = cost
     }
 }
@@ -259,6 +304,8 @@ public struct ChatStreamOutput: Sendable {
     public let terminalOutcome: ChatStreamTerminalOutcome?
     public let cleanupHandle: ProviderConversationCleanupHandle?
     public let isTransportActivity: Bool
+    /// How a stream without a completion marker ended; never set alongside content.
+    public let streamEndDiagnostics: ProviderStreamEndDiagnostics?
 
     public var isFinal: Bool {
         terminalOutcome == .completed
@@ -270,7 +317,8 @@ public struct ChatStreamOutput: Sendable {
         tokens: ChatTokenInfo,
         terminalOutcome: ChatStreamTerminalOutcome? = nil,
         cleanupHandle: ProviderConversationCleanupHandle? = nil,
-        isTransportActivity: Bool = false
+        isTransportActivity: Bool = false,
+        streamEndDiagnostics: ProviderStreamEndDiagnostics? = nil
     ) {
         self.text = text
         self.reasoning = reasoning
@@ -278,5 +326,6 @@ public struct ChatStreamOutput: Sendable {
         self.terminalOutcome = terminalOutcome
         self.cleanupHandle = cleanupHandle
         self.isTransportActivity = isTransportActivity
+        self.streamEndDiagnostics = streamEndDiagnostics
     }
 }

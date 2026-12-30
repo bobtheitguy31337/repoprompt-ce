@@ -4,19 +4,23 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import codecs
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import contextlib
 import hashlib
 import json
+import math
 import os
 import re
-import math
 import selectors
+import shutil
 import signal
-import time
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Optional, Sequence, TextIO
@@ -26,6 +30,12 @@ from swift_imports import sources_import_module
 from ci_test_coverage import listed_tests, listing_digest, verify_execution
 from ci_admission import build_identity
 import ci_process_session as process_session
+from build_speed_flags import (
+    fast_bin_path,
+    fast_debug_build_args,
+    fast_dev_build_enabled,
+    module_scratch_path,
+)
 
 XCTEST_BUNDLE_GLOB = "*.xctest"
 SANDBOX_MARKER_NAME = ".issue944-test-sandbox"
@@ -67,13 +77,19 @@ def list_suite_methods(
     *,
     skip_build: bool = False,
 ) -> dict[str, tuple[str, ...]]:
-    result = subprocess.run(
-        [swift_binary, "test", "list", *(["--skip-build"] if skip_build else [])],
-        check=True,
-        capture_output=True,
-        cwd=cwd,
-        text=True,
-    )
+    if not skip_build:
+        subprocess.run([swift_binary, "build", "--build-tests"], check=True, cwd=cwd)
+    # Listing can initialize the test bundle just like running it. Only compilation
+    # may use the developer environment; do not retry discovery outside this home.
+    with tempfile.TemporaryDirectory(prefix="rpce-discovery-") as directory:
+        result = subprocess.run(
+            [swift_binary, "test", "list", "--skip-build"],
+            check=True,
+            capture_output=True,
+            cwd=cwd,
+            text=True,
+            env=isolated_suite_environment(Path(directory), "discovery"),
+        )
     return parse_suite_methods(result.stdout)
 
 
@@ -113,7 +129,7 @@ SLOW_SUITE_ESTIMATES = (
     ('RepoPromptTests.MCPExportWatchdogIntegrationTests', 59961, 44),
     ('RepoPromptTests.SessionAdminInventoryReadTests', 271613, 76),
     ('RepoPromptTests.SessionAdminWorktreeRecoveryTests', 265402, 36),
-    ('RepoPromptTests.VCSServiceSharedWorktreeListingTests', 34639, 22),
+    ('RepoPromptVCSTests.VCSServiceSharedWorktreeListingTests', 34639, 22),
     ('RepoPromptTests.WorkspaceRootCatalogDeltaTests', 262369, 6),
     ('RepoPromptTests.WorktreeBindingProviderRegressionTests', 132446, 33),
     ('RepoPromptWorkspaceContextTests.WorkspaceCodemapGraphIncrementalIndexOwningTests', 32280, 8),
@@ -204,17 +220,22 @@ def discover_test_bundles(
     if prebuilt_bin_path is not None:
         bin_path = prebuilt_bin_path
     else:
-        try:
-            result = subprocess.run(
-                [swift_binary, "build", *scratch_path_args(scratch_path), "--show-bin-path"],
-                check=True,
-                capture_output=True,
-                cwd=cwd,
-                text=True,
-            )
-        except (OSError, subprocess.CalledProcessError):
-            return {}
-        bin_path = Path(result.stdout.strip())
+        # Measurement and CI artifacts must follow SwiftPM's own product resolution.
+        fast_dir = fast_bin_path(cwd) if cwd is not None and scratch_path is None and fast_dev_build_enabled() else None
+        if fast_dir is not None and any(fast_dir.glob(XCTEST_BUNDLE_GLOB)):
+            bin_path = fast_dir
+        else:
+            try:
+                result = subprocess.run(
+                    [swift_binary, "build", *scratch_path_args(scratch_path), "--show-bin-path"],
+                    check=True,
+                    capture_output=True,
+                    cwd=cwd,
+                    text=True,
+                )
+            except (OSError, subprocess.CalledProcessError):
+                return {}
+            bin_path = Path(result.stdout.strip())
     if not bin_path.is_dir():
         return {}
     return {
@@ -316,6 +337,184 @@ def command_for_suite(
 
 
 INHERITED_STORAGE_PREFERENCE_ENV = "REPOPROMPT_TEST_INHERITED_STORAGE_PREFERENCE"
+USERDEFAULTS_SUITE_ENV = "REPOPROMPT_TEST_USERDEFAULTS_SUITE"
+USERDEFAULTS_DYLIB_ENV = "REPOPROMPT_TEST_USERDEFAULTS_DYLIB"
+MAX_FAILED_TRANSCRIPT_LINES = 200
+
+_USERDEFAULTS_SANDBOX_SHIM_SOURCE = r"""
+#import <Foundation/Foundation.h>
+#import <objc/runtime.h>
+#import <stdlib.h>
+#import <string.h>
+#import <sysexits.h>
+#import <unistd.h>
+
+static NSUserDefaults *gIsolatedDefaults = nil;
+static NSString *gIsolatedSuiteName = nil;
+
+static NSUserDefaults *rpce_isolatedStandardUserDefaults(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    return gIsolatedDefaults;
+}
+
+static void rpce_strip_self_from_dyld_insert(const char *self_path) {
+    const char *current = getenv("DYLD_INSERT_LIBRARIES");
+    if (!current || !*current) {
+        return;
+    }
+    if (!self_path || strcmp(current, self_path) == 0) {
+        unsetenv("DYLD_INSERT_LIBRARIES");
+        return;
+    }
+    NSString *target = [NSString stringWithUTF8String:self_path];
+    NSArray<NSString *> *parts = [[NSString stringWithUTF8String:current] componentsSeparatedByString:@":"];
+    NSMutableArray<NSString *> *kept = [NSMutableArray array];
+    for (NSString *part in parts) {
+        if (part.length > 0 && ![part isEqualToString:target]) {
+            [kept addObject:part];
+        }
+    }
+    if (kept.count == 0) {
+        unsetenv("DYLD_INSERT_LIBRARIES");
+    } else {
+        setenv("DYLD_INSERT_LIBRARIES", [[kept componentsJoinedByString:@":"] UTF8String], 1);
+    }
+}
+
+__attribute__((destructor))
+static void rpce_cleanup_isolated_user_defaults(void) {
+    @autoreleasepool {
+        if (gIsolatedDefaults && gIsolatedSuiteName) {
+            [gIsolatedDefaults removePersistentDomainForName:gIsolatedSuiteName];
+        }
+    }
+}
+
+__attribute__((constructor))
+static void rpce_install_isolated_user_defaults(void) {
+    @autoreleasepool {
+        const char *suite = getenv("REPOPROMPT_TEST_USERDEFAULTS_SUITE");
+        NSString *suiteName = suite && *suite ? [NSString stringWithUTF8String:suite] : nil;
+        const char *self_path = getenv("REPOPROMPT_TEST_USERDEFAULTS_DYLIB");
+        rpce_strip_self_from_dyld_insert(self_path);
+        unsetenv("REPOPROMPT_TEST_USERDEFAULTS_SUITE");
+        unsetenv("REPOPROMPT_TEST_USERDEFAULTS_DYLIB");
+        if (!suiteName.length) {
+            _exit(EX_CONFIG);
+        }
+        Class host = [NSUserDefaults class];
+        // The app and MCP test bundles can load into this same process. Publish
+        // only a verified destination so their constructors reuse this object.
+        const void *key = (const void *)sel_registerName("rp_test_isolated_standard_defaults");
+        @synchronized (host) {
+            NSUserDefaults *installed = objc_getAssociatedObject(host, key);
+            if (installed) {
+                if (installed != [NSUserDefaults standardUserDefaults]) {
+                    _exit(EX_CONFIG);
+                }
+                return;
+            }
+            NSUserDefaults *isolated = [[NSUserDefaults alloc] initWithSuiteName:suiteName];
+            Method original = class_getClassMethod(host, @selector(standardUserDefaults));
+            if (!isolated || !original) {
+                _exit(EX_CONFIG);
+            }
+            gIsolatedSuiteName = suiteName;
+            gIsolatedDefaults = isolated;
+            method_setImplementation(original, (IMP)rpce_isolatedStandardUserDefaults);
+            NSString *probe = NSUUID.UUID.UUIDString;
+            [isolated setObject:probe forKey:probe];
+            BOOL verified = [[[isolated persistentDomainForName:suiteName] objectForKey:probe] isEqual:probe];
+            [isolated removeObjectForKey:probe];
+            if (!verified || [NSUserDefaults standardUserDefaults] != isolated) {
+                _exit(EX_CONFIG);
+            }
+            objc_setAssociatedObject(host, key, isolated, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+}
+""".lstrip()
+
+
+_MACHO_MAGICS = frozenset(
+    (
+        b"\xfe\xed\xfa\xce",  # MH_MAGIC
+        b"\xfe\xed\xfa\xcf",  # MH_MAGIC_64
+        b"\xce\xfa\xed\xfe",  # MH_CIGAM
+        b"\xcf\xfa\xed\xfe",  # MH_CIGAM_64
+        b"\xca\xfe\xba\xbe",  # FAT_MAGIC
+        b"\xbe\xba\xfe\xca",  # FAT_CIGAM
+    )
+)
+
+
+def _is_macho_binary(executable: str) -> bool:
+    """Whether `executable` resolves directly to a Mach-O binary rather than a `#!` script."""
+    resolved = Path(executable)
+    if not resolved.is_file():
+        found = shutil.which(executable)
+        if not found:
+            return False
+        resolved = Path(found)
+    try:
+        with resolved.open("rb") as handle:
+            return handle.read(4) in _MACHO_MAGICS
+    except OSError:
+        return False
+
+
+def compile_userdefaults_sandbox_dylib(
+    sandbox_root: Path,
+    run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> Path | None:
+    """Compile a test-only macOS DYLD_INSERT_LIBRARIES shim isolating UserDefaults.standard per suite.
+
+    macOS cfprefsd shares the xctest tool's domain (`com.apple.dt.xctest.tool`) across all
+    concurrent xctest processes regardless of HOME/CFFIXED_USER_HOME. Injecting this shim redirects
+    `+[NSUserDefaults standardUserDefaults]` to a private per-suite domain while preserving
+    NSArgumentDomain (`-XCTest`) and immediately strips itself from DYLD_INSERT_LIBRARIES so child
+    processes never inherit it.
+    """
+    if sys.platform != "darwin":
+        return None
+    sandbox_root.mkdir(parents=True, exist_ok=True)
+    source = sandbox_root / "rpce_userdefaults_sandbox.m"
+    dylib = sandbox_root / "rpce_userdefaults_sandbox.dylib"
+    source.write_text(_USERDEFAULTS_SANDBOX_SHIM_SOURCE, encoding="utf-8")
+    try:
+        run(
+            [
+                "xcrun", "clang", "-dynamiclib", "-fobjc-arc",
+                "-framework", "Foundation",
+                "-o", str(dylib), str(source),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        details = getattr(error, "stderr", "") or str(error)
+        raise RuntimeError(f"failed to compile UserDefaults isolation shim: {details.strip()}") from error
+    return dylib
+
+
+def cleanup_userdefaults_suite(
+    suite_name: str | None,
+    run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> None:
+    """Best-effort cleanup for an isolated macOS defaults domain after a crashed/killed suite."""
+    if sys.platform != "darwin" or not suite_name:
+        return
+    try:
+        run(
+            ["defaults", "delete", suite_name],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except OSError:
+        pass
 
 
 def read_inherited_storage_preference(
@@ -345,6 +544,8 @@ def isolated_suite_environment(
     suite: str,
     base_environment: Mapping[str, str] | None = None,
     inherited_storage_preference: Callable[[], str | None] | None = None,
+    userdefaults_dylib: Path | None = None,
+    userdefaults_suite: str | None = None,
 ) -> dict[str, str]:
     digest = hashlib.sha256(suite.encode("utf-8")).hexdigest()[:16]
     suite_root = sandbox_root / digest
@@ -372,6 +573,13 @@ def isolated_suite_environment(
             "NSUnbufferedIO": "YES",
         }
     )
+    if userdefaults_dylib is not None:
+        suite_domain = userdefaults_suite or f"com.repoprompt.ce.test-sandbox.{uuid.uuid4().hex[:12]}.{digest}"
+        existing_insert = environment.get("DYLD_INSERT_LIBRARIES", "")
+        dylib_str = str(userdefaults_dylib)
+        environment["DYLD_INSERT_LIBRARIES"] = f"{dylib_str}:{existing_insert}" if existing_insert else dylib_str
+        environment[USERDEFAULTS_DYLIB_ENV] = dylib_str
+        environment[USERDEFAULTS_SUITE_ENV] = suite_domain
     # Looked up at call time so the runner's own unit tests can stub the defaults read.
     inherited = (inherited_storage_preference or read_inherited_storage_preference)()
     environment.pop(INHERITED_STORAGE_PREFERENCE_ENV, None)
@@ -505,6 +713,14 @@ def flatten_listed_tests(document: Mapping[str, object]) -> list[str]:
     return sorted(set(specifiers))
 
 
+# The bundle constructor refuses unsafe launches with EX_CONFIG. Never retry that refusal.
+PREFLIGHT_REFUSED = 78
+
+
+class PreflightRefused(Exception):
+    pass
+
+
 def helper_bundle_lister(helper: Path) -> BundleTestLister:
     def list_tests(bundle: Path, environment: Mapping[str, str]) -> Optional[list[str]]:
         with tempfile.TemporaryDirectory(prefix="rpce-test-list-") as directory:
@@ -514,13 +730,69 @@ def helper_bundle_lister(helper: Path) -> BundleTestLister:
                     [str(helper), str(bundle), str(output)],
                     check=True,
                     capture_output=True,
+                    text=True,
                     env=dict(environment),
                 )
                 return flatten_listed_tests(json.loads(output.read_text(encoding="utf-8")))
-            except (OSError, subprocess.CalledProcessError, ValueError):
+            except subprocess.CalledProcessError as error:
+                details = ((error.stderr or "") + "\n" + (error.stdout or "")).strip()
+                if error.returncode == PREFLIGHT_REFUSED:
+                    raise PreflightRefused(details) from error
+                if details:
+                    print(f"swiftpm-xctest-helper failed for {bundle} (exit {error.returncode}):\n{details}",
+                          file=sys.stderr, flush=True)
+                return None
+            except (OSError, ValueError) as error:
+                print(f"swiftpm-xctest-helper failed for {bundle}: {error}", file=sys.stderr, flush=True)
                 return None
 
     return list_tests
+
+
+def module_runtime_environment(
+    bundle: Path,
+    base: Mapping[str, str],
+    root: Path | None = None,
+    scratch_path: Path | None = None,
+) -> dict[str, str]:
+    """Expose swiftbuild-emitted and vendored/artifact dynamic frameworks to xctest tools."""
+    search_dirs: list[Path] = []
+
+    def add_dir(path: Path) -> None:
+        if path.is_dir() and path not in search_dirs:
+            search_dirs.append(path)
+
+    add_dir(bundle.parent)
+    add_dir(bundle.parent / "PackageFrameworks")
+    if root is not None:
+        # The same framework may exist in multiple engines or measurement builds.
+        # Only load artifacts from the scratch path used to compile this bundle.
+        scratch_root = root / (scratch_path or Path(".build"))
+        for base_dir in (root / "Vendor", scratch_root / "artifacts"):
+            if not base_dir.is_dir():
+                continue
+            for framework in sorted(base_dir.rglob("*.framework")):
+                parent_name = framework.parent.name
+                if not parent_name.startswith("macos") or "maccatalyst" in parent_name:
+                    continue
+                binary = framework / framework.stem
+                if binary.is_file():
+                    try:
+                        with binary.open("rb") as stream:
+                            if stream.read(8) == b"!<arch>\n":
+                                continue
+                    except OSError:
+                        continue
+                add_dir(framework.parent)
+    if not search_dirs:
+        return dict(base)
+    environment = dict(base)
+    for key in ("DYLD_FRAMEWORK_PATH", "DYLD_LIBRARY_PATH"):
+        entries = [str(path) for path in search_dirs]
+        if environment.get(key):
+            entries.append(environment[key])
+        environment[key] = ":".join(entries)
+    return environment
 
 
 def is_portable_filter(test_filter: str) -> bool:
@@ -592,6 +864,88 @@ def select_xctest_specifiers(specifiers: Sequence[str], test_filter: str | None)
     return selectors
 
 
+def _candidate_target_bundles(
+    discovered: Mapping[str, Path],
+    test_filter: str | None,
+) -> list[tuple[str, Path]]:
+    """Narrow per-target `.xctest` bundles when the filter names explicit target(s)."""
+    items = sorted(discovered.items())
+    if not test_filter:
+        return items
+    # A SwiftPM filter is an unanchored regex. Only a literal target qualifier at
+    # the start of every alternative proves that other bundles cannot match.
+    targets = set()
+    for branch in test_filter.split("|"):
+        match = re.match(r"^\^([A-Za-z_][A-Za-z_0-9]*Tests)\\\.(?![?*{])", branch)
+        if not match or match.group(1) not in discovered:
+            return items
+        targets.add(match.group(1))
+    return [(name, path) for name, path in items if name in targets]
+
+
+def direct_xctest_bundle_invocations(
+    *,
+    swift_binary: str,
+    cwd: Path | None,
+    test_filter: str | None,
+    environment: Mapping[str, str],
+    lister: BundleTestLister | None = None,
+    bundle_discovery: Optional[Callable[[str, Path | None], Mapping[str, Path]]] = None,
+    xctest_binary: Optional[Callable[[], tuple[str, ...]]] = None,
+    scratch_path: Path | None = None,
+) -> list[tuple[Path, list[str], tuple[str, ...]]] | None:
+    """Resolve one or more direct `(bundle, selectors, argv)` invocations, or None to fall back.
+
+    Supports both legacy native aggregate bundles (`*PackageTests.xctest`) and Swift 6.4+
+    Swift Build per-target bundles (`<Target>Tests.xctest`) so local runs never fall back to
+    `swift test --skip-build` (which re-evaluates all package manifests under the sandboxed HOME).
+    """
+    root = cwd or Path.cwd()
+    if package_uses_swift_testing(root):
+        return None
+    if test_filter and not is_portable_filter(test_filter):
+        return None
+    if bundle_discovery is None:
+        discovered = discover_test_bundles(swift_binary, cwd, scratch_path)
+    else:
+        discovered = bundle_discovery(swift_binary, cwd)
+    if not discovered:
+        return None
+    if lister is None:
+        helper = xctest_helper_path(swift_binary)
+        if helper is None:
+            return None
+        lister = helper_bundle_lister(helper)
+    binary = (xctest_binary or xctest_binary_path)()
+
+    package_bundle = package_test_bundle(discovered)
+    if package_bundle is not None:
+        specifiers = lister(package_bundle, environment)
+        if specifiers is None:
+            return None
+        selectors = select_xctest_specifiers(specifiers, test_filter)
+        if selectors is None:
+            return None
+        if not selectors:
+            return []
+        return [(package_bundle, selectors, (*binary, "-XCTest", ",".join(selectors), str(package_bundle)))]
+
+    invocations: list[tuple[Path, list[str], tuple[str, ...]]] = []
+    product_environments: dict[Path, dict[str, str]] = {}
+    for _name, bundle in _candidate_target_bundles(discovered, test_filter):
+        if bundle.parent not in product_environments:
+            product_environments[bundle.parent] = module_runtime_environment(bundle, environment, root, scratch_path)
+        specifiers = lister(bundle, product_environments[bundle.parent])
+        if specifiers is None:
+            return None
+        selectors = select_xctest_specifiers(specifiers, test_filter)
+        if selectors is None:
+            return None
+        if selectors:
+            invocations.append((bundle, selectors, (*binary, "-XCTest", ",".join(selectors), str(bundle))))
+    return invocations
+
+
 def direct_xctest_command(
     *,
     swift_binary: str,
@@ -603,37 +957,60 @@ def direct_xctest_command(
     xctest_binary: Optional[Callable[[], tuple[str, ...]]] = None,
     scratch_path: Path | None = None,
 ) -> tuple[str, ...] | None:
-    """Build the direct xctest invocation, or None when SwiftPM must run the tests.
-
-    Running the built bundle directly avoids re-evaluating every package manifest under the
-    sandboxed environment (the manifest cache is environment keyed) and the build re-plan that
-    alternating `swift build` / `swift test` otherwise forces on the next job.
-    """
-    root = cwd or Path.cwd()
-    if package_uses_swift_testing(root):
+    """Build a single direct xctest invocation, or None when SwiftPM or multi-bundle execution is needed."""
+    invocations = direct_xctest_bundle_invocations(
+        swift_binary=swift_binary,
+        cwd=cwd,
+        test_filter=test_filter,
+        environment=environment,
+        lister=lister,
+        bundle_discovery=bundle_discovery,
+        xctest_binary=xctest_binary,
+        scratch_path=scratch_path,
+    )
+    if invocations is None:
         return None
-    if bundle_discovery is None:
-        discovered = discover_test_bundles(swift_binary, cwd, scratch_path)
-    else:
-        discovered = bundle_discovery(swift_binary, cwd)
-    bundle = package_test_bundle(discovered) if discovered else None
-    if bundle is None:
-        return None
-    if lister is None:
-        helper = xctest_helper_path(swift_binary)
-        if helper is None:
-            return None
-        lister = helper_bundle_lister(helper)
-    specifiers = lister(bundle, environment)
-    if specifiers is None:
-        return None
-    selectors = select_xctest_specifiers(specifiers, test_filter)
-    if selectors is None:
-        return None
-    if not selectors:
+    if not invocations:
         return ()
-    binary = (xctest_binary or xctest_binary_path)()
-    return (*binary, "-XCTest", ",".join(selectors), str(bundle))
+    if len(invocations) == 1:
+        return invocations[0][2]
+    return None
+
+
+def _expand_parallel_suites(specifiers: Sequence[str], selectors: Sequence[str]) -> list[str]:
+    if list(selectors) == ["All"]:
+        return sorted({specifier.split("/", 1)[0] for specifier in specifiers})
+    return list(selectors)
+
+
+def _run_local_bundle_selectors(
+    *,
+    bundle: Path,
+    selectors: Sequence[str],
+    specifiers: Sequence[str],
+    swift_binary: str,
+    cwd: Path | None,
+    base_environment: Mapping[str, str],
+    sandbox_root: Path,
+    binary: tuple[str, ...],
+    executor: CommandExecutor,
+    jobs: int,
+) -> int:
+    xctest_env = {**base_environment, "SWIFT_TESTING_ENABLED": "0"}
+    expanded = _expand_parallel_suites(specifiers, selectors)
+    if jobs > 1 and len(expanded) > 1:
+        return run_selected_suites(
+            expanded,
+            swift_binary=swift_binary,
+            cwd=cwd,
+            bundle_selection=BundleSelection(package_bundle=bundle, target_bundles={}, xctest_binary=binary),
+            sandbox_root=sandbox_root,
+            executor=executor,
+            jobs=jobs,
+            base_environment=xctest_env,
+        )
+    command = (*binary, "-XCTest", ",".join(selectors), str(bundle))
+    return executor(command, cwd, xctest_env)
 
 
 def run_local_tests(
@@ -646,6 +1023,7 @@ def run_local_tests(
     direct_command: Callable[..., tuple[str, ...] | None] = direct_xctest_command,
     scratch_path: Path | None = None,
     build_args: Sequence[str] = (),
+    jobs: int = 1,
 ) -> int:
     """Build the package tests, then run the selection in a sandbox.
 
@@ -655,13 +1033,18 @@ def run_local_tests(
     if build_args and scratch_path is None:
         print("::error::extra build arguments require a separate scratch path")
         return 2
-    swiftpm_args = (*scratch_path_args(scratch_path), *build_args)
     # Consume conductor's private receipt before any SwiftPM subprocess: manifest
     # caching keys on the environment, so a unique attempt path must not reach it.
     receipt = os.environ.pop("REPOPROMPT_CONDUCTOR_TEST_BUILD_RECEIPT", None)
     # Keep compilation and its caches outside the disposable runtime home.
     environment = dict(os.environ)
-    status = executor((swift_binary, "build", "--build-tests", *swiftpm_args), cwd, environment)
+    fast_args = (
+        tuple(fast_debug_build_args(config="debug", env=environment, measurement_build=scratch_path is not None))
+        if scratch_path is None and not build_args
+        else ()
+    )
+    swiftpm_args = (*scratch_path_args(scratch_path), *build_args)
+    status = executor((swift_binary, "build", "--build-tests", *swiftpm_args, *fast_args), cwd, environment)
     if status != 0:
         return status
     # Conductor must not interpret assertion/runtime failures as a corrupt seed.
@@ -671,17 +1054,75 @@ def run_local_tests(
         # behavior, but must not replace the actual test result with an I/O error.
         with contextlib.suppress(OSError):
             Path(receipt).touch()
+    root = cwd or Path.cwd()
     with tempfile.TemporaryDirectory(prefix="rpce-local-tests-") as directory:
-        environment = isolated_suite_environment(Path(directory), "local", environment)
+        sandbox_root = Path(directory)
+        run_env = isolated_suite_environment(sandbox_root, "local", environment)
         command: tuple[str, ...] | None = None
+        multi_invocations: list[tuple[Path, list[str], tuple[str, ...]]] | None = None
         if test_product is None:
-            command = direct_command(
-                swift_binary=swift_binary, cwd=cwd, test_filter=test_filter, environment=environment,
-                scratch_path=scratch_path,
-            )
+            try:
+                if direct_command is direct_xctest_command:
+                    multi_invocations = direct_xctest_bundle_invocations(
+                        swift_binary=swift_binary, cwd=cwd, test_filter=test_filter,
+                        environment=run_env, scratch_path=scratch_path,
+                    )
+                    if multi_invocations is not None:
+                        if not multi_invocations:
+                            command = ()
+                        elif len(multi_invocations) == 1:
+                            command = multi_invocations[0][2]
+                            run_env = module_runtime_environment(multi_invocations[0][0], run_env, root, scratch_path)
+                else:
+                    command = direct_command(
+                        swift_binary=swift_binary, cwd=cwd, test_filter=test_filter, environment=run_env,
+                        scratch_path=scratch_path,
+                    )
+            except PreflightRefused as error:
+                print(f'::error::Test discovery refused: {error}', file=sys.stderr)
+                return PREFLIGHT_REFUSED
         if command == ():
             print("No matching test cases were run")
             return 1 if os.environ.get('CI') == 'true' and executor is execute_command else 0
+        if (
+            multi_invocations is not None
+            and len(multi_invocations) > 1
+            and os.environ.get('CI') != 'true'
+        ):
+            if jobs > 1:
+                all_suites = [sel for _bundle, selectors, _argv in multi_invocations for sel in selectors]
+                target_bundles = {bundle.stem: bundle for bundle, _sels, _argv in multi_invocations}
+                if all(sel != "All" for sel in all_suites) and len(all_suites) > 1:
+                    merged_env = dict(run_env)
+                    product_bundles = {bundle.parent: bundle for bundle, _, _ in multi_invocations}
+                    for bundle in product_bundles.values():
+                        merged_env = module_runtime_environment(bundle, merged_env, root, scratch_path)
+                    merged_env["SWIFT_TESTING_ENABLED"] = "0"
+                    return run_selected_suites(
+                        all_suites,
+                        swift_binary=swift_binary,
+                        cwd=cwd,
+                        bundle_selection=BundleSelection(
+                            package_bundle=None,
+                            target_bundles=target_bundles,
+                            xctest_binary=xctest_binary_path(),
+                        ),
+                        sandbox_root=sandbox_root,
+                        executor=executor,
+                        jobs=jobs,
+                        base_environment=merged_env,
+                    )
+            first_failure = 0
+            sequential_environments: dict[Path, dict[str, str]] = {}
+            for bundle, _selectors, argv in multi_invocations:
+                if bundle.parent not in sequential_environments:
+                    sequential_environments[bundle.parent] = {
+                        **module_runtime_environment(bundle, run_env, root, scratch_path), "SWIFT_TESTING_ENABLED": "0"
+                    }
+                rc = executor(argv, cwd, sequential_environments[bundle.parent])
+                if rc != 0 and first_failure == 0:
+                    first_failure = rc
+            return first_failure
         if command is None:
             command = (swift_binary, "test", "--skip-build", *swiftpm_args)
             if test_product:
@@ -703,7 +1144,7 @@ def run_local_tests(
                     expected = [method for method in expected if re.search(test_filter, method)]
                 if not expected:
                     raise ValueError('CI filter selected zero tests')
-                status, transcript = execute_logged(command, cwd, environment,
+                status, transcript = execute_logged(command, cwd, run_env,
                                                     (cwd or Path.cwd()) / '.build/ci-test-results/local.log')
                 verify_execution(expected, transcript, status)
                 print(f'Filtered coverage: assigned={len(expected)}, executed={len(expected)}', flush=True)
@@ -711,25 +1152,62 @@ def run_local_tests(
             except (ValueError, subprocess.CalledProcessError) as error:
                 print(f'::error::CI local test execution: {error}')
                 return 1
-        return executor(command, cwd, environment)
+        return executor(command, cwd, run_env)
 
 
 MODULE_TEST_TARGET_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_]*Tests$")
-MODULE_SCRATCH_PATH = Path(".build/swiftbuild")
 
 
-def module_build_command(swift_binary: str, module: str) -> tuple[str, ...]:
-    return (
-        swift_binary, "build", "--build-system", "swiftbuild",
-        "--scratch-path", str(MODULE_SCRATCH_PATH), "--product", module,
+def module_build_command(
+    swift_binary: str,
+    module: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    scratch_path: Path | None | object = ...,
+) -> tuple[str, ...]:
+    effective_env = env if env is not None else os.environ
+    resolved_scratch = (
+        module_scratch_path(swift_binary, effective_env)
+        if scratch_path is ...
+        else scratch_path
     )
+    fast_args = tuple(fast_debug_build_args(config="debug", env=effective_env))
+    args: list[str] = [swift_binary, "build", "--build-system", "swiftbuild"]
+    if resolved_scratch is not None:
+        args.extend(["--scratch-path", str(resolved_scratch)])
+    args.extend(["--product", module, *fast_args])
+    return tuple(args)
 
 
-def module_bundle_path(swift_binary: str, cwd: Path | None, module: str) -> Path | None:
+def module_bundle_path(
+    swift_binary: str,
+    cwd: Path | None,
+    module: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    scratch_path: Path | None | object = ...,
+) -> Path | None:
+    effective_env = env if env is not None else os.environ
+    resolved_scratch = (
+        module_scratch_path(swift_binary, effective_env)
+        if scratch_path is ...
+        else scratch_path
+    )
+    fast_dir = (
+        fast_bin_path(cwd, scratch_path=resolved_scratch, swiftbuild=True)
+        if fast_dev_build_enabled(env=effective_env) else None
+    )
+    if fast_dir is not None:
+        candidate = fast_dir / f"{module}.xctest"
+        if candidate.is_dir():
+            return candidate
+    cmd = [swift_binary, "build", "--build-system", "swiftbuild"]
+    if resolved_scratch is not None:
+        cmd.extend(["--scratch-path", str(resolved_scratch)])
+    cmd.append("--show-bin-path")
     try:
         result = subprocess.run(
-            [swift_binary, "build", "--build-system", "swiftbuild",
-             "--scratch-path", str(MODULE_SCRATCH_PATH), "--show-bin-path"],
+            cmd,
             check=True, capture_output=True, cwd=cwd, text=True,
         )
     except (OSError, subprocess.CalledProcessError):
@@ -752,6 +1230,7 @@ def run_module_tests(
     xctest_binary: Optional[Callable[[], tuple[str, ...]]] = None,
     testing_helper: Optional[Callable[[str], Path | None]] = None,
     testing_environment: Optional[Callable[[Mapping[str, str]], dict[str, str] | None]] = None,
+    jobs: int = 1,
 ) -> int:
     """Build only one test target's dependency closure and run its bundle directly.
 
@@ -781,22 +1260,37 @@ def run_module_tests(
               "from SwiftPM's; use a plain name or alternation, or run without --module")
         return 2
     environment = dict(os.environ)
-    status = executor(module_build_command(swift_binary, module), cwd, environment)
+    resolved_scratch = module_scratch_path(swift_binary, environment)
+    status = executor(
+        module_build_command(swift_binary, module, env=environment, scratch_path=resolved_scratch),
+        cwd,
+        environment,
+    )
     if status != 0:
         return status
-    bundle = bundle_locator(swift_binary, cwd, module)
+    bundle = (
+        module_bundle_path(swift_binary, cwd, module, env=environment, scratch_path=resolved_scratch)
+        if bundle_locator is module_bundle_path else bundle_locator(swift_binary, cwd, module)
+    )
     if bundle is None:
-        print(f"::error::built bundle for {module} was not found under {MODULE_SCRATCH_PATH}")
+        scratch_label = resolved_scratch if resolved_scratch is not None else Path(".build")
+        print(f"::error::built bundle for {module} was not found under {scratch_label}")
         return 2
     with tempfile.TemporaryDirectory(prefix="rpce-module-tests-") as directory:
-        environment = isolated_suite_environment(Path(directory), module, environment)
+        sandbox_root = Path(directory)
+        run_env = isolated_suite_environment(sandbox_root, module, environment)
+        run_env = module_runtime_environment(bundle, run_env, cwd or Path.cwd(), resolved_scratch)
         if lister is None:
             helper = xctest_helper_path(swift_binary)
             if helper is None:
                 print("::error::swiftpm-xctest-helper is unavailable; cannot list module tests")
                 return 2
             lister = helper_bundle_lister(helper)
-        specifiers = lister(bundle, environment)
+        try:
+            specifiers = lister(bundle, run_env)
+        except PreflightRefused as error:
+            print(f'::error::Test discovery refused: {error}', file=sys.stderr)
+            return PREFLIGHT_REFUSED
         if specifiers is None:
             print(f"::error::could not list tests in {bundle}")
             return 2
@@ -808,7 +1302,7 @@ def run_module_tests(
         if selectors:
             binary = (xctest_binary or xctest_binary_path)()
             # As `swift test` does: otherwise xctest also hosts the Swift Testing tests, running them twice.
-            xctest_environment = {**environment, "SWIFT_TESTING_ENABLED": "0"}
+            xctest_environment = {**run_env, "SWIFT_TESTING_ENABLED": "0"}
             command = (*binary, "-XCTest", ",".join(selectors), str(bundle))
             if os.environ.get('CI') == 'true' and executor is execute_command:
                 expected = [s for s in specifiers if not test_filter or re.search(test_filter, s)]
@@ -820,14 +1314,27 @@ def run_module_tests(
                     print(f'::error::{module}: {error}')
                     return xctest_status or 1
                 print(f'Module coverage: {module} assigned={len(expected)}, executed={len(expected)}', flush=True)
+            elif jobs > 1:
+                xctest_status = _run_local_bundle_selectors(
+                    bundle=bundle,
+                    selectors=selectors,
+                    specifiers=specifiers,
+                    swift_binary=swift_binary,
+                    cwd=cwd,
+                    base_environment=run_env,
+                    sandbox_root=sandbox_root,
+                    binary=binary,
+                    executor=executor,
+                    jobs=jobs,
+                )
             else:
                 xctest_status = executor(command, cwd, xctest_environment)
         elif testing_helper_binary is None:
             print("No matching test cases were run")
             return 1 if os.environ.get('CI') == 'true' else 0
-        if testing_helper_binary is None:
+        if xctest_status == PREFLIGHT_REFUSED or testing_helper_binary is None:
             return xctest_status
-        testing_env = (testing_environment or developer_library_environment)(environment)
+        testing_env = (testing_environment or developer_library_environment)(run_env)
         if testing_env is None:
             print("::error::could not resolve the platform Developer frameworks for Swift Testing")
             return 2
@@ -849,7 +1356,18 @@ def suite_timeout_seconds(environment: Mapping[str, str]) -> float:
     return seconds
 
 
-def execute_logged(command, cwd, environment, log_path: Path) -> tuple[int, str]:
+def execute_logged(
+    command,
+    cwd,
+    environment,
+    log_path: Path,
+    *,
+    stream_output: bool = True,
+    install_sigterm: bool = True,
+    cancel_event: threading.Event | None = None,
+    active_processes: set[subprocess.Popen] | None = None,
+    active_lock: threading.Lock | None = None,
+) -> tuple[int, str]:
     """Capture output under a wall deadline, including silent/partial-line hangs.
 
     Each suite owns a process session. Timeout is a failing attempt (124), never a retry
@@ -866,7 +1384,8 @@ def execute_logged(command, cwd, environment, log_path: Path) -> tuple[int, str]
             chunks.append(text)
             log.write(text)
             log.flush()
-            print(text, end='', flush=True)
+            if stream_output:
+                print(text, end='', flush=True)
             pending_line += text
             while '\n' in pending_line:
                 line, pending_line = pending_line.split('\n', 1)
@@ -875,6 +1394,8 @@ def execute_logged(command, cwd, environment, log_path: Path) -> tuple[int, str]
 
         log.write('$ ' + ' '.join(command) + '\n')
         log.flush()
+        if cancel_event is not None and cancel_event.is_set():
+            return 143, ''
         try:
             process = subprocess.Popen(list(command), cwd=cwd, env=dict(environment),
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -882,16 +1403,31 @@ def execute_logged(command, cwd, environment, log_path: Path) -> tuple[int, str]
         except OSError as error:
             emit(str(error) + '\n')
             return 127, ''.join(chunks)
+        if active_processes is not None and active_lock is not None:
+            with active_lock:
+                active_processes.add(process)
         assert process.stdout is not None
         deadline = time.monotonic() + seconds
         timed_out = False
         session_stopped = False
 
+        def cancellation_guard():
+            return (process_session.defer_cancellation_during_cleanup()
+                    if install_sigterm else contextlib.nullcontext())
+
+        def leader_running():
+            # After pipe EOF a live child still needs polling. A signal exception
+            # inside Popen.poll() can strand the waitpid lock needed by cleanup.
+            with cancellation_guard():
+                return process.poll() is None
+
         def stop_session():
             nonlocal session_stopped
             if not session_stopped:
-                process_session.terminate_session(process, escalation=((signal.SIGKILL, 1),))
-                session_stopped = True
+                with cancellation_guard():
+                    process_session.terminate_session(process, escalation=((signal.SIGKILL, 1),))
+                    process.wait(timeout=5)
+                    session_stopped = True
 
         decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
 
@@ -899,13 +1435,17 @@ def execute_logged(command, cwd, environment, log_path: Path) -> tuple[int, str]
             # SIGTERM's default action bypasses finally; unwind to kill the detached suite.
             raise SystemExit(128 + signum)
 
-        previous_sigterm = signal.getsignal(signal.SIGTERM)
+        previous_sigterm = signal.getsignal(signal.SIGTERM) if install_sigterm else None
         try:
-            signal.signal(signal.SIGTERM, terminate_runner)
+            if install_sigterm:
+                signal.signal(signal.SIGTERM, terminate_runner)
             with process.stdout, selectors.DefaultSelector() as selector:
                 os.set_blocking(process.stdout.fileno(), False)
                 selector.register(process.stdout, selectors.EVENT_READ)
-                while selector.get_map() or process.poll() is None:
+                while selector.get_map() or leader_running():
+                    if cancel_event is not None and cancel_event.is_set():
+                        stop_session()
+                        break
                     now = time.monotonic()
                     if now >= deadline:
                         if not timed_out:
@@ -940,11 +1480,13 @@ def execute_logged(command, cwd, environment, log_path: Path) -> tuple[int, str]
             return (124 if timed_out else status), ''.join(chunks)
         finally:
             try:
-                with process_session.defer_cancellation_during_cleanup():
-                    stop_session()
-                    process.wait(timeout=5)
+                stop_session()
             finally:
-                signal.signal(signal.SIGTERM, previous_sigterm)
+                if active_processes is not None and active_lock is not None:
+                    with active_lock:
+                        active_processes.discard(process)
+                if install_sigterm and previous_sigterm is not None:
+                    signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 def run_selected_suites(
@@ -960,7 +1502,12 @@ def run_selected_suites(
     receipt_path: Path | None = None,
     shard_count: int = 1,
     shard_index: int = 1,
+    jobs: int = 1,
+    base_environment: Mapping[str, str] | None = None,
 ) -> int:
+    if jobs < 1:
+        print('::error::--jobs must be >= 1', file=output)
+        return 2
     executed = []
     skipped = []
     failures = []
@@ -969,38 +1516,169 @@ def run_selected_suites(
         return 2
     if receipt_path is not None:
         receipt_path.unlink(missing_ok=True)  # Never reuse a receipt from an interrupted attempt.
-    for suite in suites:
-        command = command_for_suite(
-            suite,
-            swift_binary=swift_binary,
-            bundle_selection=bundle_selection,
-        )
-        environment = isolated_suite_environment(sandbox_root, suite)
+        receipt_path.with_suffix('.log').unlink(missing_ok=True)
+
+    def record_suite_result(suite: str, sandbox_dir: str, return_code: int, transcript: str | None) -> None:
         print(f"::group::{suite}", file=output, flush=True)
-        print(f"sandbox={environment['REPOPROMPT_TEST_SANDBOX_ROOT']}", file=output)
-        if suite_methods is None:
-            return_code = executor(command, cwd, environment)
-        else:
-            environment['SWIFT_TESTING_ENABLED'] = '0'
-            return_code, transcript = execute_logged(command, cwd, environment, receipt_path.with_suffix('.log'))
+        print(f"sandbox={sandbox_dir}", file=output)
+        verification_error: str | None = None
+        if suite_methods is not None and transcript is not None:
             try:
                 result = verify_execution(list(suite_methods[suite]), transcript, return_code)
             except ValueError as error:
-                print(f'::error::{suite}: {error}', file=output, flush=True)
+                verification_error = str(error)
                 return_code = return_code or 1
             else:
                 executed.extend(result['executed'])
                 skipped.extend(result['skipped'])
+        if return_code != 0 and transcript:
+            lines = transcript.splitlines()
+            if len(lines) > MAX_FAILED_TRANSCRIPT_LINES:
+                omitted = len(lines) - MAX_FAILED_TRANSCRIPT_LINES
+                print(f"... ({omitted} earlier lines omitted; see full shard log artifact) ...", file=output)
+                lines = lines[-MAX_FAILED_TRANSCRIPT_LINES:]
+            print("\n".join(lines), file=output, flush=True)
+        if verification_error is not None:
+            print(f'::error::{suite}: {verification_error}', file=output, flush=True)
         print("::endgroup::", file=output, flush=True)
+        if return_code != 0:
+            print(
+                f"::error::{suite} failed with exit status {return_code}",
+                file=output,
+                flush=True,
+            )
+            failures.append((suite, return_code))
 
-        if return_code == 0:
-            continue
-        print(
-            f"::error::{suite} failed with exit status {return_code}",
-            file=output,
-            flush=True,
+    if jobs == 1 or len(suites) <= 1:
+        for suite in suites:
+            command = command_for_suite(
+                suite,
+                swift_binary=swift_binary,
+                bundle_selection=bundle_selection,
+            )
+            environment = isolated_suite_environment(sandbox_root, suite, base_environment=base_environment)
+            if suite_methods is None:
+                print(f"::group::{suite}", file=output, flush=True)
+                print(f"sandbox={environment['REPOPROMPT_TEST_SANDBOX_ROOT']}", file=output)
+                return_code = executor(command, cwd, environment)
+                print("::endgroup::", file=output, flush=True)
+                if return_code != 0:
+                    print(f"::error::{suite} failed with exit status {return_code}", file=output, flush=True)
+                    failures.append((suite, return_code))
+            else:
+                environment['SWIFT_TESTING_ENABLED'] = '0'
+                print(f"::group::{suite}", file=output, flush=True)
+                print(f"sandbox={environment['REPOPROMPT_TEST_SANDBOX_ROOT']}", file=output)
+                return_code, transcript = execute_logged(command, cwd, environment, receipt_path.with_suffix('.log'))
+                try:
+                    result = verify_execution(list(suite_methods[suite]), transcript, return_code)
+                except ValueError as error:
+                    print(f'::error::{suite}: {error}', file=output, flush=True)
+                    return_code = return_code or 1
+                else:
+                    executed.extend(result['executed'])
+                    skipped.extend(result['skipped'])
+                print("::endgroup::", file=output, flush=True)
+                if return_code != 0:
+                    print(f"::error::{suite} failed with exit status {return_code}", file=output, flush=True)
+                    failures.append((suite, return_code))
+    else:
+        userdefaults_dylib: Path | None = None
+        if sys.platform == "darwin":
+            try:
+                userdefaults_dylib = compile_userdefaults_sandbox_dylib(sandbox_root)
+            except RuntimeError as error:
+                print(f"::error::{error}", file=output, flush=True)
+                return 2
+        run_token = uuid.uuid4().hex[:12]
+        # Schedule largest suites first (LPT) so slow integration suites start at t=0.
+        ordered = (
+            sorted(suites, key=lambda s: (-len(suite_methods[s]), s))
+            if suite_methods is not None
+            else list(suites)
         )
-        failures.append((suite, return_code))
+        cancel_event = threading.Event()
+        active_processes: set[subprocess.Popen] = set()
+        active_lock = threading.Lock()
+        in_main_thread = threading.current_thread() is threading.main_thread()
+        previous_sigterm = signal.getsignal(signal.SIGTERM) if in_main_thread else None
+
+        def stop_active_suites():
+            cancel_event.set()
+            with active_lock:
+                procs = list(active_processes)
+            for proc in procs:
+                process_session.terminate_session(proc, escalation=((signal.SIGKILL, 1),))
+
+        def handle_sigterm(signum, _frame):
+            # Keep repeated signals out of both the active set and child wait locks.
+            with process_session.defer_cancellation_during_cleanup():
+                stop_active_suites()
+                raise SystemExit(128 + signum)
+
+        def run_one(suite: str) -> tuple[str, str, int, str | None, Path | None]:
+            command = command_for_suite(
+                suite,
+                swift_binary=swift_binary,
+                bundle_selection=bundle_selection,
+            )
+            inject_dylib = userdefaults_dylib if (userdefaults_dylib is not None and _is_macho_binary(command[0])) else None
+            digest = hashlib.sha256(suite.encode("utf-8")).hexdigest()[:16]
+            suite_domain = f"com.repoprompt.ce.test-sandbox.{run_token}.{digest}" if inject_dylib is not None else None
+            environment = isolated_suite_environment(
+                sandbox_root,
+                suite,
+                base_environment=base_environment,
+                userdefaults_dylib=inject_dylib,
+                userdefaults_suite=suite_domain,
+            )
+            sandbox_dir = environment['REPOPROMPT_TEST_SANDBOX_ROOT']
+            if suite_methods is None and executor is not execute_command:
+                try:
+                    if cancel_event.is_set():
+                        return suite, sandbox_dir, 128 + signal.SIGTERM, None, None
+                    return_code = executor(command, cwd, environment)
+                finally:
+                    cleanup_userdefaults_suite(suite_domain)
+                return suite, sandbox_dir, return_code, None, None
+            environment['SWIFT_TESTING_ENABLED'] = '0'
+            per_suite_log = Path(sandbox_dir) / 'suite.log'
+            return_code = 1
+            try:
+                return_code, transcript = execute_logged(
+                    command, cwd, environment, per_suite_log,
+                    stream_output=suite_methods is None, install_sigterm=False,
+                    cancel_event=cancel_event,
+                    active_processes=active_processes, active_lock=active_lock,
+                )
+            finally:
+                if return_code != 0 or suite_methods is None:
+                    cleanup_userdefaults_suite(suite_domain)
+            return suite, sandbox_dir, return_code, transcript if suite_methods is not None else None, per_suite_log
+
+        if in_main_thread:
+            signal.signal(signal.SIGTERM, handle_sigterm)
+        try:
+            combined_log = receipt_path.with_suffix('.log') if receipt_path is not None else None
+            if combined_log is not None:
+                combined_log.parent.mkdir(parents=True, exist_ok=True)
+            with ThreadPoolExecutor(max_workers=jobs) as pool:
+                futures = [pool.submit(run_one, suite) for suite in ordered]
+                for future in as_completed(futures):
+                    suite, sandbox_dir, return_code, transcript, per_suite_log = future.result()
+                    if combined_log is not None and per_suite_log is not None and per_suite_log.is_file():
+                        with combined_log.open('a', encoding='utf-8') as out_log:
+                            out_log.write(per_suite_log.read_text(encoding='utf-8', errors='replace'))
+                    record_suite_result(suite, sandbox_dir, return_code, transcript)
+        finally:
+            try:
+                guard = (process_session.defer_cancellation_during_cleanup()
+                         if in_main_thread else contextlib.nullcontext())
+                with guard:
+                    stop_active_suites()
+            finally:
+                if in_main_thread and previous_sigterm is not None:
+                    signal.signal(signal.SIGTERM, previous_sigterm)
     if failures:
         print(f'::error::Shard {shard_index}/{shard_count}: {len(failures)} of {len(suites)} suites failed; '
               'all assigned suites were attempted once, no success receipt was published',
@@ -1063,12 +1741,20 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument("--cwd", type=Path, default=None)
     parser.add_argument("--shard-count", type=int, default=1)
     parser.add_argument("--shard-index", type=int, default=1)
+    parser.add_argument("--jobs", type=int, help="Concurrent isolated suite workers per shard")
     parser.add_argument("--scratch-path", type=Path, help="Measurement builds: SwiftPM scratch path for --local")
     parser.add_argument(
         "--build-arg", dest="build_args", action="append", default=[],
         help="Measurement builds: extra SwiftPM build argument (use --build-arg=VALUE); requires --scratch-path",
     )
     args = parser.parse_args(argv)
+    if args.jobs is None:
+        raw_jobs = os.environ.get("REPOPROMPT_LOCAL_TEST_JOBS", "").strip() if args.local else ""
+        if raw_jobs and not raw_jobs.isdecimal():
+            parser.error("REPOPROMPT_LOCAL_TEST_JOBS must be a positive integer")
+        args.jobs = int(raw_jobs or "1")
+    if args.jobs < 1:
+        parser.error("--jobs must be >= 1")
     if args.local and args.skip_build:
         parser.error("--local cannot be combined with --skip-build")
     if args.local and (args.shard_count != 1 or args.shard_index != 1):
@@ -1090,12 +1776,14 @@ def main(argv: Sequence[str]) -> int:
         return run_module_tests(
             swift_binary=args.swift_binary, cwd=args.cwd,
             module=args.module, test_filter=args.test_filter,
+            jobs=args.jobs,
         )
     if args.local:
         return run_local_tests(
             swift_binary=args.swift_binary, cwd=args.cwd,
             test_filter=args.test_filter, test_product=args.test_product,
             scratch_path=args.scratch_path, build_args=tuple(args.build_args),
+            jobs=args.jobs,
         )
     prebuilt_bin_path = None
     if args.skip_build:
@@ -1170,6 +1858,7 @@ def main(argv: Sequence[str]) -> int:
             suite_methods=suite_methods,
             receipt_path=(args.cwd or Path.cwd()) / f'.build/ci-test-results/shard-{args.shard_index}.json',
             shard_count=args.shard_count, shard_index=args.shard_index,
+            jobs=args.jobs,
         )
 
 

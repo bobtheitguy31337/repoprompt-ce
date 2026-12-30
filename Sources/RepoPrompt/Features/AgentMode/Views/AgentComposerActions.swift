@@ -2,6 +2,7 @@ import Foundation
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
 import RepoPromptWorkspaceContext
 
 @MainActor
@@ -43,6 +44,7 @@ extension AgentComposerActions {
         // Composer props carry the source session identity in submitTarget, so replacing
         // an idle session also invalidates the equatable view's retained actions.
         let cursorSession = active ? agentModeVM.activeSession : exactSession
+        let queueBinding = cursorSession?.persistentSessionBindingIdentity
         let attachmentAdmission: @MainActor (UUID) -> Bool = { [weak agentModeVM, weak composerUI] tabID in
             guard let agentModeVM, let composerUI, isCurrent() else { return false }
             return !composerUI.hasPendingSubmission(tabID: tabID)
@@ -54,6 +56,32 @@ extension AgentComposerActions {
                 if !active { return false }
                 return agentModeVM.prepareRepromptForComposerSend(target: target, text: text)
             },
+            queueMessage: { target, rawDraftSnapshot, onlyForFollowUp in
+                let tabID = target.tabID
+                guard isCurrent(), let cursorSession, cursorSession === agentModeVM.sessions[tabID],
+                      !composerUI.hasPendingSubmission(tabID: tabID),
+                      cursorSession.persistentSessionBindingIdentity == queueBinding,
+                      agentModeVM.makeComposerSubmitTarget(tabID: tabID, session: cursorSession) == target,
+                      cursorSession.draftText.utf8.elementsEqual(rawDraftSnapshot.utf8)
+                else {
+                    return .refused(message: AgentModeViewModel.staleComposerSubmitTargetMessage)
+                }
+                // Only the regular Send claim can adopt the original command classification.
+                if agentModeVM.repromptOperations[tabID] != nil
+                    || agentModeVM.repromptUIStore.recoveries[tabID]?.draftAtInvalidation.utf8.elementsEqual(rawDraftSnapshot.utf8) == true
+                {
+                    return onlyForFollowUp ? .notEligible : .refused(message: "Use Send for a prepared rewrite.")
+                }
+                return agentModeVM.enqueueComposerMessage(tabID: tabID, rawDraftSnapshot: rawDraftSnapshot, onlyForFollowUp: onlyForFollowUp)
+            },
+            cancelQueuedMessage: { tabID, id in
+                guard isCurrent() else { return false }
+                return agentModeVM.cancelQueuedComposerMessage(tabID: tabID, id: id)
+            },
+            promoteQueuedMessage: { tabID, id in
+                guard isCurrent() else { return .blocked(message: AgentModeViewModel.staleComposerSubmitTargetMessage) }
+                return agentModeVM.promoteQueuedComposerMessageToSteer(tabID: tabID, id: id)
+            },
             toggleComputerUse: { tabID, identity in guard isCurrent() else { return }
                 if !active, agentModeVM.currentTabID != tabID { openInWorkspace()
                     return
@@ -62,6 +90,7 @@ extension AgentComposerActions {
             },
             storeDraft: { tabID, text, sequence in
                 guard isCurrent() else { return }
+                guard sequence >= (agentModeVM.draftRuntime.ledger.tabs[tabID]?.replacementSequence ?? 0) else { return }
                 // A departing current-tab editor can deliver a delayed draft write after selection
                 // changes. It no longer has edit authority over a running rewrite's draft.
                 if active, tabID != agentModeVM.currentTabID, agentModeVM.repromptOperations[tabID]?.phase.isBusy == true {
@@ -72,19 +101,9 @@ extension AgentComposerActions {
             loadDraft: { tabID in guard isCurrent() else { return .init(text: "", restorationSequence: 0) }
                 return agentModeVM.draftRuntime.loadSnapshot(tabID: tabID)
             },
-            claimSubmit: { attempt in
+            send: { attempt, text in
                 guard isCurrent() else { return .rejected(.missingSession) }
-                return agentModeVM.claimComposerSubmitForImmediatePresentation(attempt, requireActiveTabOwnership: active, presentationStore: composerUI)
-            },
-            executeSubmit: { claim, text in
-                defer { if composerUI !== agentModeVM.ui.composer { composerUI.pendingSubmissions[claim.attempt.id] = nil } }
-                // A successful claim is already canonical authority. Always let its executor
-                // settle/release it, even after UI navigation/close; do not leak an unentered claim.
-                if active { return await agentModeVM.executePresentedComposerSubmitAttempt(text: text, claim: claim) }
-                let result = await agentModeVM.executeComposerSubmitAttempt(text: text, claim: claim, createAndActivateSessionTab: { nil })
-                agentModeVM.finishPresentedComposerSubmitAttempt(claim, result: result)
-                guard isCurrent() else { return .blocked(message: "Delivery uncertain: the session owner changed. Open the session to confirm before resending.") }
-                return result
+                return agentModeVM.enqueuePresentedComposerInput(attempt, text: text, active: active, presentationStore: composerUI)
             },
             cancelRun: { target in guard isCurrent() else { return }
                 _ = await agentModeVM.cancelAgentRun(target: target)
@@ -95,21 +114,24 @@ extension AgentComposerActions {
             cancelRouting: { tabID in guard isCurrent() else { return }
                 await agentModeVM.cancelFreshTaskRouting(tabID: tabID)
             },
-            attachFiles: { tabID, urls in
-                guard attachmentAdmission(tabID) else { return }
-                if let reason = agentModeVM.imageAttachmentBlockReason(tabID: tabID) {
-                    agentModeVM.reportImageAttachmentBlocked(reason, tabID: tabID)
-                    return
-                }
-                await agentModeVM.attachFiles(tabID: tabID, urls: urls, admission: {
-                    attachmentAdmission(tabID) && agentModeVM.imageAttachmentBlockReason(tabID: tabID) == nil
-                }).value
+            beginAttachmentPaste: { tabID in
+                guard agentModeVM.sessions[tabID] === exactSession, attachmentAdmission(tabID) else { return nil }
+                return exactSession?.beginDraftAttachmentIntake()
             },
-            reportAttachmentFailures: { tabID, failures in
-                guard attachmentAdmission(tabID) else { return }
-                agentModeVM.reportAttachmentFailures(tabID: tabID, failures)
+            prepareFileAttachment: { tabID in
+                guard tabID == currentTabID, agentModeVM.sessions[tabID] === exactSession,
+                      let intake = agentModeVM.prepareAttachmentIntake(tabID: tabID, allowCreatingSession: active, admission: { attachmentAdmission(tabID) })
+                else { return nil }
+                return { urls in await intake(urls, []) }
             },
-            removePendingAttachment: { tabID, attachmentID in guard isCurrent() else { return }
+            acknowledgeAttachmentNotice: { notice in
+                guard isCurrent(), let exactSession else { return }
+                agentModeVM.acknowledgeAttachmentNotice(notice, session: exactSession)
+            },
+            removePendingAttachment: { tabID, attachmentID in
+                guard tabID == currentTabID, attachmentAdmission(tabID), let exactSession,
+                      agentModeVM.sessions[tabID] === exactSession, agentModeVM.allowsAttachmentIntake(exactSession)
+                else { return }
                 agentModeVM.removePendingFileAttachment(tabID: tabID, attachmentID: attachmentID)
             },
             commitTaggedFile: { tabID, suggestion, displayName in guard isCurrent() else { return }
@@ -129,6 +151,10 @@ extension AgentComposerActions {
             },
             slashSkillSuggestions: { query in guard isCurrent() else { return [] }
                 return await agentModeVM.slashSkillSuggestions(for: query, tabID: active ? nil : currentTabID)
+            },
+            modelMentionCandidates: { agent in
+                guard isCurrent() else { return [] }
+                return agentModeVM.modelMentionCandidates(selectedAgent: agent)
             },
             modelOptions: { agent, includeClaudeEffortVariants in
                 agentModeVM.modelOptions(for: agent, includeClaudeEffortVariants: includeClaudeEffortVariants)
@@ -169,7 +195,7 @@ extension AgentComposerActions {
                 isCurrent() && agentModeVM.canMutateCursorComposerModel(expectedSession: cursorSession, expectedTabID: tabID)
             },
             setAutoEditEnabled: { enabled in guard isCurrent() else { return }
-                if active { agentModeVM.setAutoEditEnabled(enabled) } else if let session = exactSession { _ = agentModeVM.runtimeSessionStore.interactions(routeID: windowID, approvalStore: agentModeVM.applyEditsApprovalStore).setAutoEditEnabled(enabled, for: session) }
+                if active { agentModeVM.setAutoEditEnabled(enabled) } else if let session = exactSession { _ = agentModeVM.interactionRuntime.setAutoEditEnabled(enabled, for: session) }
             },
             setProviderPermissionLevel: { id in guard isCurrent() else { return }
                 agentModeVM.setProviderPermissionLevel(id)
@@ -199,7 +225,7 @@ extension AgentComposerActions {
     /// An unbound human draft has no claimable session yet. Only its explicit Submit callback may
     /// allocate a writer; editor/options/attachments otherwise remain local or provider-global.
     static func draft(
-        props: AgentComposerProps, donor: AgentModeViewModel?, isCurrent: @escaping () -> Bool,
+        composerUI: AgentComposerUIStore, donor: AgentModeViewModel?, isCurrent: @escaping () -> Bool,
         store: @escaping (String) -> Void, load: @escaping () -> String,
         configure: @escaping (String?, String?, String?, [ACPModelParameterSelection]) -> Void,
         autoEdit: @escaping (Bool) -> Void, attach: @escaping ([URL]) -> Void, remove: @escaping (UUID) -> Void,
@@ -212,22 +238,29 @@ extension AgentComposerActions {
             submitDraft: send, sendTitle: sendTitle, presentationIdentity: presentationIdentity,
             storeDraft: { _, text, _ in if isCurrent() { store(text) } },
             loadDraft: { _ in .init(text: load(), restorationSequence: 0) },
-            claimSubmit: { _ in .rejected(.missingSession) },
-            executeSubmit: { _, _ in .blocked(message: "Choose a project and use Open & Send to create this human session.") },
+            send: { _, _ in .rejected(.missingSession) },
             cancelRun: { _ in notify("No session is running for this draft.") },
             cancelBackground: { _ in notify("No background work belongs to this unbound draft.") },
             cancelRouting: { _ in notify("No routing operation belongs to this draft.") },
-            attachFiles: { _, urls in if isCurrent() { attach(urls) } },
-            reportAttachmentFailures: { _, failures in notify(failures.map(\.reason).joined(separator: "\n")) },
+            prepareFileAttachment: { _ in
+                guard isCurrent() else { return nil }
+                return { urls in if isCurrent() { attach(urls) } }
+            },
             removePendingAttachment: { _, id in if isCurrent() { remove(id) } },
             commitTaggedFile: { _, _, _ in open() }, removeTaggedFile: { _, _ in open() },
             agentWorkspaceLookupContext: { _ in .visibleWorkspace },
             slashSkillSuggestions: { _ in [] }, // Never queried by the unbound draft's plain editor.
+            modelMentionCandidates: { agent in
+                guard isCurrent() else { return [] }
+                return donor?.modelMentionCandidates(selectedAgent: agent) ?? []
+            },
             modelOptions: { agent, variants in donor?.modelOptions(for: agent, includeClaudeEffortVariants: variants) ?? AgentModelCatalog.options(for: agent, includeClaudeEffortVariants: variants) },
             canSelectAgentInCurrentChat: { _ in true },
             selectAgentModel: { agent, raw in if isCurrent() { configure(agent.rawValue, raw, nil, []) } },
             reasoningEffortOptionsForCurrentSelection: {
-                donor?.codexCoordinator.reasoningEffortOptions(forModelRaw: props.selectedModelRaw, agentKind: props.selectedAgent)
+                guard isCurrent() else { return [] }
+                let props = composerUI.props
+                return donor?.codexCoordinator.reasoningEffortOptions(forModelRaw: props.selectedModelRaw, agentKind: props.selectedAgent)
                     ?? AgentModelCatalog.options(for: props.selectedAgent).first(where: { $0.rawValue == props.selectedModelRaw })?.supportedReasoningEfforts ?? []
             },
             selectReasoningEffort: { effort in if isCurrent() { configure(nil, nil, effort?.rawValue, []) } },

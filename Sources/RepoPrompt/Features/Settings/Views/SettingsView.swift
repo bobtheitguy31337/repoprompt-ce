@@ -1,4 +1,5 @@
 import AppKit
+import RepoPromptDesignSystem
 import SwiftUI
 
 /// Sidebar vibrancy wrapper so the Settings search bar area blends with the
@@ -252,7 +253,7 @@ struct SettingsView: View {
         case .workspaces:
             [.manageWorkspaces, .managePresets]
         case .general:
-            [.appearance, .notifications, .licenseUpdates, .keyboardShortcuts, .advanced, .telemetry, .remote]
+            [.appearance, .notifications, .licenseUpdates, .keyboardShortcuts, .advanced, .experimental, .telemetry, .remote]
         case .copyChat:
             // `.copyPresets` and `.chatPresets` are intentionally omitted from the
             // sidebar – they now resolve to the unified Workflow Presets surface.
@@ -294,7 +295,6 @@ struct SettingsView: View {
                 .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .licenseUpdates:
             LicenseUpdatesSettingsView(
-                windowState: windowState,
                 closeAction: closeAction
             )
             .transition(.opacity.animation(.easeInOut(duration: 0.15)))
@@ -320,15 +320,24 @@ struct SettingsView: View {
             AdvancedSettingsView(
                 fileManager: fileManager,
                 promptViewModel: promptViewModel,
-                windowState: windowState
+                windowID: windowState.windowID
             )
             .transition(.opacity.animation(.easeInOut(duration: 0.15)))
+        case .experimental:
+            ExperimentalSettingsView()
         case .telemetry:
             TelemetrySettingsView()
                 .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .remote:
-            RemoteSettingsView(gateway: WindowStatesManager.shared.remoteGatewayController)
+            if let runtimeHost = SettingsProviderRuntimeAccess.gateway {
+                RemoteSettingsView(
+                    gateway: runtimeHost.remoteGatewayController,
+                    onAppearConfigure: {
+                        runtimeHost.configureRemoteGateway()
+                    }
+                )
                 .transition(.opacity.animation(.easeInOut(duration: 0.15)))
+            }
         case .notifications:
             NotificationSettingsView()
                 .transition(.opacity.animation(.easeInOut(duration: 0.15)))
@@ -372,8 +381,7 @@ struct SettingsView: View {
             .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .manageWorkspaces:
             ManageWorkspacesView(isPresented: .constant(true), showCloseButton: false)
-                .environmentObject(windowState.workspaceManager)
-                .environmentObject(WindowStatesManager.shared)
+                .environment(windowState.workspaceManager)
                 .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .managePresets:
             if let activeWorkspace = windowState.workspaceManager.activeWorkspace {
@@ -382,7 +390,7 @@ struct SettingsView: View {
                     showCloseButton: false,
                     workspace: activeWorkspace
                 )
-                .environmentObject(windowState.workspaceManager)
+                .environment(windowState.workspaceManager)
                 .transition(.opacity.animation(.easeInOut(duration: 0.15)))
             } else {
                 VStack {
@@ -481,7 +489,8 @@ struct SettingsView: View {
             securePermissions: securePermissions,
             diagnostics: diagnostics,
             onProviderPreferenceChanged: { [weak agentModeVM] providerID in
-                guard let agentModeVM else { return }
+                guard let agentModeVM,
+                      providerID != .antigravity || agentModeVM.providerBindingService.preferences.securePermissions == nil else { return }
                 agentModeVM.providerPreferenceDidChange(providerID, bumpProviderBindingRevision: false)
             },
             claudeEffortLevelProvider: { [weak agentModeVM] in
@@ -536,9 +545,9 @@ struct SettingsDetailViewport<Content: View>: View {
 }
 
 private struct SettingsObservingContent<Content: View>: View {
-    @ObservedObject private var fileManager: WorkspaceFilesViewModel
-    @ObservedObject private var promptViewModel: PromptViewModel
-    @ObservedObject private var apiSettingsViewModel: APISettingsViewModel
+    private let fileManager: WorkspaceFilesViewModel
+    private let promptViewModel: PromptViewModel
+    private let apiSettingsViewModel: APISettingsViewModel
     private let content: () -> Content
 
     init(
@@ -547,9 +556,9 @@ private struct SettingsObservingContent<Content: View>: View {
         apiSettingsViewModel: APISettingsViewModel,
         @ViewBuilder content: @escaping () -> Content
     ) {
-        _fileManager = ObservedObject(wrappedValue: fileManager)
-        _promptViewModel = ObservedObject(wrappedValue: promptViewModel)
-        _apiSettingsViewModel = ObservedObject(wrappedValue: apiSettingsViewModel)
+        self.fileManager = fileManager
+        self.promptViewModel = promptViewModel
+        self.apiSettingsViewModel = apiSettingsViewModel
         self.content = content
     }
 
@@ -592,6 +601,7 @@ enum SettingsTab: String, CaseIterable {
     case permissions // Workspace approvals (RepoPrompt-mutating operations)
     case keyboardShortcuts
     case advanced
+    case experimental
     case telemetry
     case remote
     case notifications
@@ -624,6 +634,7 @@ enum SettingsTab: String, CaseIterable {
         case .permissions: "Workspace Approvals"
         case .keyboardShortcuts: "Keyboard Shortcuts"
         case .advanced: "Advanced"
+        case .experimental: "Experimental"
         case .telemetry: "Telemetry"
         case .remote: "Remote"
         case .notifications: "Notifications"
@@ -658,6 +669,7 @@ enum SettingsTab: String, CaseIterable {
         case .permissions: "shield.checkered"
         case .keyboardShortcuts: "keyboard"
         case .advanced: "gearshape.2"
+        case .experimental: "flask"
         case .telemetry: "lock.shield"
         case .remote: "antenna.radiowaves.left.and.right"
         case .notifications: "bell.badge"
@@ -708,7 +720,7 @@ enum SettingsTab: String, CaseIterable {
             .workspaces
 
         // General
-        case .appearance, .notifications, .licenseUpdates, .keyboardShortcuts, .advanced, .telemetry, .remote:
+        case .appearance, .notifications, .licenseUpdates, .keyboardShortcuts, .advanced, .experimental, .telemetry, .remote:
             .general
 
         // Copy & Chat workflows
@@ -811,6 +823,8 @@ enum SettingsTab: String, CaseIterable {
                 "global codemap",
                 "get_code_structure"
             ]
+        case .experimental:
+            ["toolbar buttons", "interview", "re-prompt", "reprompt", "model router", "auto effort", "code maps", "computer use", "command center", "@-mention", "mention menu"]
         case .telemetry:
             ["telemetry", "privacy", "crash", "diagnostics", "sentry"]
         case .remote:
@@ -820,6 +834,8 @@ enum SettingsTab: String, CaseIterable {
                 "phone",
                 "mobile",
                 "pairing",
+                "devices",
+                "nickname",
                 "qr code",
                 "bonjour",
                 "local network",
@@ -956,6 +972,7 @@ enum SettingsTab: String, CaseIterable {
                 "codex",
                 "claude cli",
                 "codex cli",
+                "context window",
                 "claude max",
                 "sourcegraph",
                 "cli tools",
@@ -1207,6 +1224,12 @@ enum SettingsTab: String, CaseIterable {
                 "agent decisions",
                 "model router",
                 "router",
+                "usage",
+                "usage balancing",
+                "balancing",
+                "quota",
+                "antigravity",
+                "agy",
                 "jev",
                 "typesafe",
                 "automatic model selection",

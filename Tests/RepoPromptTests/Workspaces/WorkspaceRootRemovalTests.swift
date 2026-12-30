@@ -3,6 +3,7 @@ import Foundation
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 @testable import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 import XCTest
 
 #if DEBUG
@@ -12,6 +13,100 @@ import XCTest
         private final class OverlaySaveSchedule {
             var additionStarted = false
             var oldSaveObserved = false
+        }
+
+        func testRelocateMissingFolderPreservesWorkspaceAndRootOrder() async throws {
+            try await WorkspaceAuthorityRootTestFixture.withFixture { fixture in
+                let before = try await fixture.capturePassive()
+                let old = fixture.rootPaths[0]
+                let moved = old + "-moved"
+                try FileManager.default.moveItem(atPath: old, toPath: moved)
+                try await fixture.perform("relocate first root") {
+                    try await fixture.manager.relocateFolder(old, to: URL(fileURLWithPath: moved), workspaceID: before.model.id)
+                }
+                let after = try await fixture.capturePassive()
+                // The retained root stays loaded. The relocated root is loaded after it,
+                // while the workspace and visible shells keep the user's original order.
+                assertPassiveConvergence(
+                    after, paths: [moved, fixture.rootPaths[1]],
+                    primaryLoadOrder: [fixture.rootPaths[1], moved]
+                )
+                XCTAssertEqual(after.disk.id, before.disk.id)
+                XCTAssertEqual(after.disk.name, before.disk.name)
+                XCTAssertEqual(after.disk.composeTabs.map(\.id), before.disk.composeTabs.map(\.id))
+            }
+        }
+
+        func testRelocateTwoMissingActiveFoldersOneAtATime() async throws {
+            for siblingBecameFile in [false, true] {
+                try await WorkspaceAuthorityRootTestFixture.withFixture { fixture in
+                    let paths = fixture.rootPaths
+                    let moved = paths.map { $0 + "-moved" }
+                    for (old, new) in zip(paths, moved) {
+                        try FileManager.default.moveItem(atPath: old, toPath: new)
+                    }
+                    if siblingBecameFile {
+                        try Data().write(to: URL(fileURLWithPath: paths[1]))
+                    }
+                    for index in paths.indices {
+                        try await fixture.perform("relocate missing root") {
+                            try await fixture.manager.relocateFolder(
+                                paths[index], to: URL(fileURLWithPath: moved[index]), workspaceID: fixture.workspace.id
+                            )
+                        }
+                        let saved = try await fixture.capturePassive()
+                        let expected = paths.indices.map { $0 <= index ? moved[$0] : paths[$0] }
+                        XCTAssertEqual(saved.model.repoPaths, expected)
+                        XCTAssertEqual(saved.disk.repoPaths, expected)
+                    }
+                    let restored = try await fixture.capturePassive()
+                    assertPassiveConvergence(restored, paths: moved)
+                }
+            }
+        }
+
+        func testRelocateOnlyInactiveFolderPreservesActiveRoots() async throws {
+            try await WorkspaceAuthorityRootTestFixture.withFixture { fixture in
+                let old = fixture.rootPaths[0] + "-inactive"
+                let moved = old + "-moved"
+                try FileManager.default.createDirectory(atPath: old, withIntermediateDirectories: true)
+                let inactive = try await fixture.createAdditionalWorkspace(name: "Moved", repoPaths: [old])
+                try FileManager.default.moveItem(atPath: old, toPath: moved)
+                try await fixture.manager.relocateFolder(old, to: URL(fileURLWithPath: moved), workspaceID: inactive.id)
+                let saved = try XCTUnwrap(fixture.manager.workspace(withID: inactive.id))
+                let bytes = try Data(contentsOf: fixture.manager.workspaceFileURL(for: saved))
+                XCTAssertEqual(try JSONDecoder().decode(WorkspaceModel.self, from: bytes).repoPaths, [moved])
+                let active = try await fixture.capturePassive()
+                assertPassiveConvergence(active, paths: fixture.rootPaths)
+            }
+        }
+
+        func testRelocateFolderRejectsMissingFileAndDuplicateDestinationsWithoutSaving() async throws {
+            try await WorkspaceAuthorityRootTestFixture.withFixture { fixture in
+                let before = try await fixture.capturePassive()
+                let old = fixture.rootPaths[0]
+                let sibling = fixture.rootPaths[1]
+                try FileManager.default.moveItem(atPath: old, toPath: old + "-moved")
+                let alias = old + "-alias"
+                try FileManager.default.createSymbolicLink(atPath: alias, withDestinationPath: sibling)
+                let nested = sibling + "/nested"
+                try FileManager.default.createDirectory(atPath: nested, withIntermediateDirectories: true)
+                do {
+                    try await fixture.manager.relocateFolder(old, to: URL(fileURLWithPath: nested), workspaceID: before.model.id)
+                    XCTFail("Accepted an overlapping root")
+                } catch WorkspaceManagerViewModel.AddFolderError.nestedWithinExisting {}
+                for path in [old + "-missing", sibling + "/README.md", sibling, alias] {
+                    do {
+                        try await fixture.manager.relocateFolder(old, to: URL(fileURLWithPath: path), workspaceID: before.model.id)
+                        XCTFail("Accepted an invalid replacement: \(path)")
+                    } catch let error as WorkspaceManagerViewModel.RelocationError {
+                        XCTAssertEqual(error, path == sibling || path == alias ? .duplicateFolder : .invalidFolder)
+                    }
+                }
+                let after = try await fixture.capturePassive()
+                XCTAssertEqual(after.model.repoPaths, before.model.repoPaths)
+                XCTAssertEqual(after.disk.repoPaths, before.disk.repoPaths)
+            }
         }
 
         func testPassiveCheckpointDetectsOmittedActionReconciliationBeforeSeparateAdmissionRepairsIt() async throws {
@@ -264,6 +359,169 @@ import XCTest
             }
         }
 
+        func testOpeningFolderCannotUseWorkspaceWithRemovalInProgress() async throws {
+            try await WorkspaceAuthorityRootTestFixture.withFixture { fixture in
+                let manager = try XCTUnwrap(fixture.manager)
+                let before = try await fixture.capturePassive()
+                let removed = fixture.rootPaths[0]
+                let remaining = [fixture.rootPaths[1]]
+                var checked = false
+                manager.rootEditDidApplyHandlerForTesting = { id, source in
+                    guard id == before.model.id, source == .rootRemove else { return }
+                    XCTAssertEqual(manager.qualifiedDomainWorkspaceDescendant(before.canonical)?.repoPaths, remaining)
+                    do {
+                        _ = try await manager.resolveOrCreatePersistentWorkspaceWithProvenance(
+                            fromFolderURL: URL(fileURLWithPath: removed, isDirectory: true)
+                        )
+                        XCTFail("The local workspace no longer contains the requested root")
+                    } catch PersistentFolderOpenError.authorityConflictUnresolved {
+                        checked = true
+                    } catch { XCTFail("Unexpected resolution error: \(error)") }
+                    XCTAssertEqual(manager.workspace(withID: id)?.repoPaths, remaining)
+                }
+                defer { manager.rootEditDidApplyHandlerForTesting = nil }
+                await manager.removeFolder(removed, from: before.model)
+                XCTAssertTrue(checked)
+                let latest = await fixture.runtime.workspaceStore.canonicalWorkspaceSnapshot(before.model.id)
+                XCTAssertEqual(latest?.document.metadata.repoPaths, remaining)
+            }
+        }
+
+        func testReplayedFolderCreationReportsCommitEvenIfCallerCancelledAfterAcceptance() async throws {
+            try await WorkspaceAuthorityRootTestFixture.withFixture(configuration: { [$0[0]] }) { fixture in
+                let manager = try XCTUnwrap(fixture.manager)
+                fixture.bridge.stop()
+                let folder = URL(fileURLWithPath: fixture.rootPaths[1], isDirectory: true)
+                let reports = manager.domainProjectionReportGeneration
+                var acceptedID: UUID?
+                fixture.commandWillExecute = { envelope in
+                    guard case .resolveOrCreateWorkspaceForExactRoot = envelope.command else { return }
+                    // Simulate a lost response. The client will receive the real authority's
+                    // deduplicated receipt for this exact operation while already cancelled.
+                    let receipt = await fixture.runtime.workspaceStore.execute(envelope)
+                    XCTAssertEqual(receipt.disposition, .applied)
+                    XCTAssertEqual(receipt.exactRootResolution, .created)
+                    acceptedID = receipt.workspace?.document.workspaceID
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
+                var resolution: PersistentFolderOpenResolutionDetails?
+                let open = fixture.startOwnedTask {
+                    do {
+                        resolution = try await manager.resolveOrCreatePersistentWorkspaceWithProvenance(fromFolderURL: folder)
+                    } catch { XCTFail("Lost the committed workspace on cancellation: \(error)") }
+                }
+                await open.value
+                XCTAssertTrue(open.isCancelled)
+                let id = try XCTUnwrap(acceptedID)
+                XCTAssertEqual(manager.domainProjectionReportGeneration, reports)
+                XCTAssertEqual(manager.workspaces.count(where: { $0.id == id }), 1)
+                XCTAssertEqual(resolution?.workspace.id, id)
+                XCTAssertEqual(resolution?.creationCommitted, true)
+            }
+        }
+
+        func testHiddenWorkspaceCreatedDuringResolutionReportsPartialSuccess() async throws {
+            try await WorkspaceAuthorityRootTestFixture.withFixture(configuration: { [$0[0]] }) { fixture in
+                let manager = try XCTUnwrap(fixture.manager)
+                fixture.bridge.stop()
+                let initialID = manager.activeWorkspaceID
+                let folder = URL(fileURLWithPath: fixture.rootPaths[1], isDirectory: true)
+                let root = WorkspaceRootSetKey(paths: [folder.path])
+                var acceptedID: UUID?
+                fixture.commandWillExecute = { envelope in
+                    guard case .resolveOrCreateWorkspaceForExactRoot = envelope.command else { return }
+                    // Hide the committed row before the client gets its deduplicated receipt.
+                    let receipt = await fixture.runtime.workspaceStore.execute(envelope)
+                    XCTAssertEqual(receipt.disposition, .applied)
+                    XCTAssertEqual(receipt.exactRootResolution, .created)
+                    do {
+                        let document = try XCTUnwrap(receipt.workspace?.document)
+                        acceptedID = document.workspaceID
+                        var row = try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(document)
+                        row.isHiddenInMenus = true
+                        manager.workspaces.append(row)
+                    } catch {
+                        XCTFail("Could not publish the committed workspace: \(error)")
+                    }
+                }
+                var results: [AppCommandExecutionResult] = []
+                let lifetime = AppCommandLifetime(
+                    command: AppCommand(
+                        workspaceName: nil, fileList: [], promptText: nil, folderPath: folder.path,
+                        newPrompt: nil, focus: nil, ephemeral: nil, persist: nil
+                    ),
+                    folderRoute: .unresolved(expectedRoot: root),
+                    windowID: 1,
+                    completion: { results.append($0) }
+                )
+                XCTAssertTrue(lifetime.beginExecution(in: 1))
+                do {
+                    _ = try await lifetime.resolvePersistentFolder(expectedRoot: root) {
+                        try await manager.resolveOrCreatePersistentWorkspaceWithProvenance(fromFolderURL: folder)
+                    }
+                    XCTFail("The newly hidden workspace must not be activated")
+                } catch PersistentFolderOpenError.authorityConflictUnresolved {
+                    lifetime.finish(.failed(lifetime.unresolvedFolderConflictFailure), in: 1)
+                }
+                let id = try XCTUnwrap(acceptedID)
+                XCTAssertEqual(results, [.partialSuccess(workspaceID: id, reason: .failed(.workspaceUnavailable))])
+                XCTAssertTrue(try XCTUnwrap(manager.workspace(withID: id)).isHiddenInMenus)
+                XCTAssertEqual(manager.activeWorkspaceID, initialID)
+            }
+        }
+
+        func testRootEditStopsWhenHealthChangesAtSameRevisionDuringPreparation() async throws {
+            try await WorkspaceAuthorityRootTestFixture.withFixture(configuration: { [$0[0]] }) { fixture in
+                let manager = try XCTUnwrap(fixture.manager)
+                let before = try await fixture.capturePassive()
+                let original = before.canonical
+                let id = before.model.id
+                manager.setWorkspaceSavePreparationDidFinishHandlerForTesting { preparingID, _, _ in
+                    guard preparingID == id else { return }
+                    await MainActor.run {
+                        manager.applyDomainAuthorityBaseline(
+                            workspaceID: id, revisions: original.revisions,
+                            digest: original.document.contentDigest,
+                            health: .degradedReadOnly(reason: "external_workspace_decode_failed"),
+                            catalogRevision: manager.domainWorkspaceCatalogRevision
+                        )
+                    }
+                }
+                defer { manager.setWorkspaceSavePreparationDidFinishHandlerForTesting(nil) }
+                do {
+                    try await manager.addFolder(URL(fileURLWithPath: fixture.rootPaths[1]), to: fixture.workspace)
+                    XCTFail("A newer read-only observation must stop the prepared write")
+                } catch let failure as WorkspaceRootReadinessFailure {
+                    XCTAssertEqual(failure.reason, .rootsChanging)
+                }
+                let after = await fixture.runtime.workspaceStore.canonicalWorkspaceSnapshot(id)
+                XCTAssertEqual(after?.revisions, original.revisions)
+                XCTAssertEqual(after?.document.contentDigest, original.document.contentDigest)
+                XCTAssertEqual(manager.workspace(withID: id)?.repoPaths, before.model.repoPaths)
+            }
+        }
+
+        func testCanonicalRootRefreshStillRunsAfterCallerCancellation() async throws {
+            try await WorkspaceAuthorityRootTestFixture.withFixture { fixture in
+                let before = try await fixture.capturePassive()
+                let manager = try XCTUnwrap(fixture.manager)
+                let id = before.model.id
+                let reports = manager.domainProjectionReportGeneration
+                manager.canonicalRootStateByWorkspaceID.removeValue(forKey: id)
+                // The edit task must reconcile an already committed working document,
+                // even when its caller cancelled before receiving the save response.
+                let refresh = Task { @MainActor in
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    await manager.refreshCanonicalRootState(workspaceID: id)
+                }
+                await refresh.value
+                XCTAssertEqual(manager.domainProjectionReportGeneration, reports)
+                let observed = try XCTUnwrap(manager.canonicalRootStateByWorkspaceID[id])
+                XCTAssertEqual(observed.repoPaths, before.canonical.document.metadata.repoPaths)
+                XCTAssertEqual(observed.revisions, before.canonical.revisions)
+            }
+        }
+
         func testCancelledAddAfterWorkingCommitAdoptsCanonicalRootsAndReportsCancellation() async throws {
             try await WorkspaceAuthorityRootTestFixture.withFixture(configuration: { [$0[0]] }) { fixture in
                 let before = try await fixture.capturePassive()
@@ -285,9 +543,11 @@ import XCTest
                     done.fulfill()
                 }
                 try await fixture.awaitGateEvent(entered)
+                let reports = fixture.manager.domainProjectionReportGeneration
                 add.cancel()
                 gate.release()
                 try await fixture.awaitGateEvent(done)
+                XCTAssertEqual(fixture.manager.domainProjectionReportGeneration, reports)
                 // A new independent consumer can await the accepted working root flight.
                 _ = try await fixture.manager.readyPrimaryRootSnapshot(workspaceID: fixture.workspace.id, expectedRepoPaths: fixture.rootPaths)
                 // Observe the operation checkpoint before independent resolver validation replaces its cached result.
@@ -534,7 +794,7 @@ import XCTest
                 let removal = fixture.startOwnedTask { await fixture.manager.removeActiveWorkspaceRoot(path: fixture.rootPaths[1]) }
                 try await fixture.awaitGateEvent(assigned)
                 var metadataPublications: [[String]] = []
-                let publicationObserver = fixture.manager.$workspaces.sink { models in
+                let publicationObserver = fixture.manager.events.workspacesChanges.sink { models in
                     if let model = models.first(where: { $0.id == fixture.workspace.id }) { metadataPublications.append(model.repoPaths) }
                 }
                 var metadata = before.model
@@ -719,12 +979,8 @@ import XCTest
             }
         }
 
-        func testFinalRootUsesActiveFallbackButUnmatchedRequestDoesNotSwitch() async throws {
+        func testFinalRootExitsToEmptyWindowButUnmatchedRequestDoesNotSwitch() async throws {
             try await WorkspaceAuthorityRootTestFixture.withFixture(configuration: { [$0[0]] }) { fixture in
-                let fallback = try await fixture.createAdditionalWorkspace(
-                    name: "Default", repoPaths: [], isSystemWorkspace: true
-                )
-                XCTAssertTrue(fallback.isSystemWorkspace, "Final-root fallback uses the System Default, not a user namesake")
                 let before = try await fixture.capturePassive()
                 try await fixture.perform("unmatched final-root removal returned") {
                     await fixture.manager.removeActiveWorkspaceRoot(path: fixture.rootPaths[1])
@@ -738,15 +994,15 @@ import XCTest
                 XCTAssertEqual(unmatched.primaryRoots, before.primaryRoots)
                 XCTAssertEqual(unmatched.diskBytes, before.diskBytes)
                 XCTAssertEqual(unmatched.rootNotificationCount, before.rootNotificationCount)
-                try await fixture.perform("final-root fallback completed") {
+                try await fixture.perform("final-root exit completed") {
                     await fixture.manager.removeActiveWorkspaceRoot(path: fixture.rootPaths[0])
                 }
                 try await fixture.settle()
-                XCTAssertEqual(fixture.manager.activeWorkspaceID, fallback.id)
+                XCTAssertNil(fixture.manager.activeWorkspaceID)
                 XCTAssertEqual(fixture.manager.workspace(withID: fixture.workspace.id)?.repoPaths, [fixture.rootPaths[0]])
                 let disk = try JSONDecoder().decode(WorkspaceModel.self, from: Data(contentsOf: fixture.workspaceURL))
                 XCTAssertEqual(disk.repoPaths, [fixture.rootPaths[0]], "Final removal does not persist empty configuration")
-                XCTAssertEqual(fixture.files.visibleRootShellProjections.map(\.fullPath), fallback.repoPaths)
+                XCTAssertTrue(fixture.files.visibleRootShellProjections.isEmpty)
             }
         }
 
@@ -812,7 +1068,7 @@ import XCTest
                 fixture.manager.setSnapshotsSuspended(true, forTabID: tabID)
                 defer { fixture.manager.setSnapshotsSuspended(false, forTabID: tabID) }
                 let schedule = SaveSchedule(fixture: fixture)
-                let selectionObserver = fixture.files.$selectedFiles.dropFirst().sink { _ in
+                let selectionObserver = fixture.files.events.selectedFilesChanges.dropFirst().sink { _ in
                     schedule.record("selection-emission")
                 }
                 defer { selectionObserver.cancel() }
@@ -1038,7 +1294,7 @@ import XCTest
                         selectionCommitted.fulfill()
                     }
                 }
-                let selectionObserver = fixture.files.$selectedFiles.dropFirst().sink { _ in schedule.record("selection-emission") }
+                let selectionObserver = fixture.files.events.selectedFilesChanges.dropFirst().sink { _ in schedule.record("selection-emission") }
                 defer {
                     fixture.manager.selectionObservationDidFinish = nil
                     selectionObserver.cancel()
@@ -1228,13 +1484,14 @@ import XCTest
 
         private func assertPassiveConvergence(
             _ capture: WorkspaceAuthorityRootTestFixture.Capture, paths: [String],
+            primaryLoadOrder: [String]? = nil,
             file: StaticString = #filePath, line: UInt = #line
         ) {
             XCTAssertEqual(capture.model.repoPaths, paths, "manager roots", file: file, line: line)
             let working = try? JSONDecoder().decode(WorkspaceModel.self, from: capture.canonical.document.documentBytes)
             XCTAssertEqual(working?.repoPaths, paths, "canonical working roots", file: file, line: line)
             XCTAssertEqual(capture.disk.repoPaths, paths, "saved disk roots", file: file, line: line)
-            XCTAssertEqual(capture.primaryRoots.map(\.standardizedFullPath), paths, "primary store roots", file: file, line: line)
+            XCTAssertEqual(capture.primaryRoots.map(\.standardizedFullPath), primaryLoadOrder ?? paths, "primary store roots", file: file, line: line)
             XCTAssertEqual(capture.shellPaths, paths, "visible shell order", file: file, line: line)
             XCTAssertEqual(capture.readinessObservation.requestedRoots.map(\.standardizedFullPath), paths, "passive ordered coverage", file: file, line: line)
             XCTAssertEqual(capture.shellIDs, capture.readinessObservation.requestedRoots.map(\.id), "passive exact shell/store IDs", file: file, line: line)

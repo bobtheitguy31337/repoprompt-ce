@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptCodexProvider
@@ -385,29 +386,135 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
             testWorkspacePath: NSTemporaryDirectory(),
             codexControllerFactory: { _, _, _, _, _, _ in LifecycleNoopCodexController(recorder: LifecycleRecorder()) }
         )
+        viewModel.streamRuntime.claudeReasoningExtractionEnabled = true
+        viewModel.streamRuntime.claudeReasoningStatusMinIntervalNanos = 0
         let session = AgentTabSession(tabID: UUID())
         session.selectedAgent = .claudeCode
         // Exercise immediate updates to an already visible reasoning status, without a timer.
         _ = session.setRunningStatus("Thinking", source: .reasoning)
         let deltas = ["First line\nInvest", "igating the ", "parser."]
         for delta in deltas {
-            XCTAssertTrue(viewModel.streamRuntime.test_applyClaudeReasoningStatusDelta(delta, session: session))
+            XCTAssertTrue(viewModel.streamRuntime.applyClaudeReasoningStatusDelta(delta, session: session))
         }
         let fullBlock = deltas.joined()
         XCTAssertEqual(session.claudeReasoningStatusBuffer, fullBlock)
         XCTAssertEqual(session.runningStatusText, "Investigating the parser.")
 
         // The translator can emit the complete multiline thinking block after its chunks.
-        XCTAssertFalse(viewModel.streamRuntime.test_applyClaudeReasoningStatusDelta(fullBlock, session: session))
+        XCTAssertFalse(viewModel.streamRuntime.applyClaudeReasoningStatusDelta(fullBlock, session: session))
         XCTAssertEqual(session.runningStatusText, "Investigating the parser.")
 
         let oversizedDelta = String(repeating: "🧠", count: 4000) + "\nLatest "
-        XCTAssertTrue(viewModel.streamRuntime.test_applyClaudeReasoningStatusDelta(oversizedDelta, session: session))
+        XCTAssertTrue(viewModel.streamRuntime.applyClaudeReasoningStatusDelta(oversizedDelta, session: session))
         XCTAssertEqual(session.claudeReasoningStatusBuffer.count, 4000)
-        XCTAssertTrue(viewModel.streamRuntime.test_applyClaudeReasoningStatusDelta("bounded line", session: session))
+        XCTAssertTrue(viewModel.streamRuntime.applyClaudeReasoningStatusDelta("bounded line", session: session))
         XCTAssertEqual(session.claudeReasoningStatusBuffer, String((oversizedDelta + "bounded line").suffix(4000)))
         XCTAssertEqual(session.claudeReasoningStatusBuffer.count, 4000)
         XCTAssertEqual(session.runningStatusText, "Latest bounded line")
+        XCTAssertNil(session.claudeReasoningStatusFlushTask)
+    }
+
+    func testClaudeReasoningStatusThrottlesRapidUpdatesWhileAlreadyVisible() async throws {
+        let f = Fixture()
+        let runtime = f.scope.stream
+        let session = f.session
+        session.selectedAgent = .claudeCode
+        _ = session.setRunningStatus("Thinking", source: .reasoning)
+
+        var refreshes = 0
+        let attachment = f.scope.presentation.attach(
+            session,
+            presenter: TestAgentSessionPresenter(
+                refresh: { _, _, _ in refreshes += 1 }
+            )
+        )
+        defer { f.scope.presentation.detach(attachment) }
+
+        var nowNanos: UInt64 = 1_000_000_000
+        runtime.claudeReasoningStatusNowNanos = { nowNanos }
+        let gate = TestReleaseFence(name: "claude reasoning throttle")
+        defer { gate.release() }
+        runtime.claudeReasoningStatusFlushDelay = { delay in
+            XCTAssertEqual(delay, 115_000_000)
+            await gate.enterAndWait()
+        }
+        runtime.claudeReasoningExtractionEnabled = true
+        let owner = try XCTUnwrap(session.activeRunOwnership)
+        let runID = try XCTUnwrap(session.runID)
+        func dispatch(_ text: String) async {
+            await runtime.handleStreamResult(
+                .init(type: "reasoning", text: text), session: session, runID: runID, runAttemptID: owner.attemptID
+            )
+        }
+
+        await dispatch("Step 0")
+        XCTAssertEqual(refreshes, 1)
+        XCTAssertEqual(session.runningStatusText, "Step 0")
+        XCTAssertNil(session.claudeReasoningStatusFlushTask)
+
+        for i in 1 ..< 20 {
+            nowNanos += 5_000_000
+            await dispatch("\nStep \(i)")
+        }
+        XCTAssertEqual(refreshes, 1)
+        let flushTask = try XCTUnwrap(session.claudeReasoningStatusFlushTask)
+        guard await gate.waitUntilEntered() else {
+            return XCTFail("Expected coalesced reasoning flush task to wait on delay gate")
+        }
+
+        nowNanos += 120_000_000
+        gate.release()
+        await flushTask.value
+
+        XCTAssertEqual(refreshes, 2)
+        XCTAssertEqual(session.runningStatusText, "Step 19")
+        XCTAssertNil(session.claudeReasoningStatusFlushTask)
+    }
+
+    func testClearingReasoningDuringThrottleCannotPublishOrSuppressTheNextPreview() async throws {
+        let f = Fixture()
+        let runtime = f.scope.stream
+        let session = f.session
+        session.selectedAgent = .claudeCode
+        runtime.claudeReasoningExtractionEnabled = true
+        runtime.claudeReasoningStatusNowNanos = { 123 }
+        let gate = TestReleaseFence(name: "cancel pending preview")
+        defer { gate.release() }
+        runtime.claudeReasoningStatusFlushDelay = { _ in await gate.enterAndWait() }
+        _ = session.setRunningStatus("Thinking", source: .reasoning)
+        XCTAssertTrue(runtime.applyClaudeReasoningStatusDelta("First", session: session))
+        XCTAssertFalse(runtime.applyClaudeReasoningStatusDelta("\nStale", session: session))
+        let stale = try XCTUnwrap(session.claudeReasoningStatusFlushTask)
+        guard await gate.waitUntilEntered() else { return XCTFail("Preview was never scheduled") }
+        session.clearClaudeReasoningStatus()
+        _ = session.setRunningStatus("Thinking", source: .reasoning)
+        XCTAssertTrue(runtime.applyClaudeReasoningStatusDelta("Next", session: session))
+        gate.release()
+        await stale.value
+        XCTAssertEqual(session.runningStatusText, "Next")
+        XCTAssertEqual(session.claudeReasoningStatusBuffer, "Next")
+        XCTAssertNil(session.claudeReasoningStatusFlushTask)
+    }
+
+    func testReasoningPreviewCannotCrossAnInPlaceBindingTransition() async throws {
+        let f = Fixture()
+        let session = f.session
+        let runtime = f.scope.stream
+        session.selectedAgent = .claudeCode
+        runtime.claudeReasoningExtractionEnabled = true
+        let gate = TestReleaseFence(name: "retired preview")
+        defer { gate.release() }
+        runtime.claudeReasoningStatusFlushDelay = { _ in await gate.enterAndWait() }
+        _ = session.setRunningStatus("Working", source: .transport)
+        XCTAssertFalse(runtime.applyClaudeReasoningStatusDelta("Retired", session: session))
+        let pending = try XCTUnwrap(session.claudeReasoningStatusFlushTask)
+        guard await gate.waitUntilEntered() else { return XCTFail("Preview was never scheduled") }
+        let generation = session.beginPersistentBindingTransition()
+        session.finishPersistentBindingTransition(generation: generation)
+        gate.release()
+        await pending.value
+        XCTAssertEqual(session.runningStatusText, "Working")
+        XCTAssertTrue(session.claudeReasoningStatusBuffer.isEmpty)
         XCTAssertNil(session.claudeReasoningStatusFlushTask)
     }
 
@@ -415,7 +522,7 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
         let f = Fixture()
         let runtime = f.scope.stream
         var refreshes = 0
-        let attachment = f.scope.presentation.attach(f.session, sink: .init(activityChanged: { _, _ in }, refresh: { _, _, _ in refreshes += 1 }, turnComplete: { _ in }, turnFailed: { _, _ in }))
+        let attachment = f.scope.presentation.attach(f.session, presenter: TestAgentSessionPresenter(refresh: { _, _, _ in refreshes += 1 }))
         f.scope.presentation.detach(attachment)
         let owner = try XCTUnwrap(f.session.activeRunOwnership)
         let runID = try XCTUnwrap(f.session.runID)
@@ -431,6 +538,88 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
         XCTAssertEqual(refreshes, 0)
         XCTAssertEqual(f.session.activeRunOwnership, owner)
         XCTAssertEqual(f.session.runState, .running)
+    }
+
+    func testStreamResultDoesNotOverwritePriorAttemptOrParallelInvocation() async throws {
+        let f = Fixture()
+        let runID = try XCTUnwrap(f.session.runID)
+        let reused = UUID()
+        let sibling = UUID()
+        let old = AgentChatItem.toolResult(
+            name: "fixture_tool", invocationID: reused, resultJSON: "earlier", sequenceIndex: f.session.nextSequenceIndex
+        )
+        f.session.appendItem(old)
+        let owner = f.session.beginRunAttempt(source: "tool successor")
+        let pending = AgentChatItem.toolCall(
+            name: "fixture_tool", invocationID: sibling, argsJSON: "{}", sequenceIndex: f.session.nextSequenceIndex
+        )
+        f.session.appendItem(pending)
+
+        func complete(_ id: UUID, _ output: String) async {
+            await f.scope.stream.handleStreamResult(
+                .init(type: "tool_result", text: nil, toolName: "fixture_tool", toolInvocationID: id, toolResultJSON: output, toolArgsJSON: "{}"),
+                session: f.session, runID: runID, runAttemptID: owner.attemptID
+            )
+        }
+
+        await complete(reused, "new result")
+        XCTAssertEqual(f.session.items.map(\.kind), [.toolResult, .toolCall, .toolResult])
+        XCTAssertEqual(f.session.items.map(\.toolInvocationID), [reused, sibling, reused])
+        XCTAssertEqual(f.session.items.first?.toolResultJSON, "earlier")
+        XCTAssertEqual(f.session.items.last?.toolArgsJSON, "{}")
+
+        await complete(UUID(), "result without a start")
+        XCTAssertEqual(f.session.items.first(where: { $0.id == pending.id })?.kind, .toolCall)
+        await complete(sibling, "sibling result")
+        XCTAssertEqual(f.session.items.map(\.toolResultJSON), ["earlier", "sibling result", "new result", "result without a start"])
+    }
+
+    func testStreamResultCanSupplyMissingIDOrOmitTheCallIDInTheCurrentAttempt() async throws {
+        let f = Fixture()
+        let owner = try XCTUnwrap(f.session.activeRunOwnership)
+        let runID = try XCTUnwrap(f.session.runID)
+        let hooks = f.scope.stream.makeRunHooks()
+        let first = UUID()
+        let second = UUID()
+        let pairs: [(UUID?, UUID?)] = [(nil, first), (second, nil)]
+        for (start, end) in pairs {
+            await hooks.handleHeadlessStreamResult(
+                .init(type: "tool_call", text: nil, toolName: "fixture_tool", toolInvocationID: start, toolArgsJSON: "{}"),
+                f.session, runID, owner.attemptID
+            )
+            await hooks.handleHeadlessStreamResult(
+                .init(type: "tool_result", text: nil, toolName: "fixture_tool", toolInvocationID: end, toolResultJSON: "finished"),
+                f.session, runID, owner.attemptID
+            )
+        }
+        XCTAssertEqual(f.session.items.map(\.toolInvocationID), [first, second])
+        XCTAssertEqual(f.session.items.map(\.toolResultJSON), ["finished", "finished"])
+        XCTAssertEqual(f.session.items.map(\.toolArgsJSON), ["{}", "{}"])
+    }
+
+    func testFinalOnlyResponseSkipsSystemRowsWithinItsAttemptButNeverReplacesAPreviousReply() async throws {
+        let f = Fixture()
+        let runID = try XCTUnwrap(f.session.runID)
+        let previous = try XCTUnwrap(f.session.activeRunOwnership)
+        func finish(_ text: String, attemptID: UUID) async {
+            await f.scope.stream.handleStreamResult(
+                .init(type: "final_content", text: text), session: f.session, runID: runID, runAttemptID: attemptID
+            )
+        }
+        await finish("earlier reply", attemptID: previous.attemptID)
+        let earlierID = try XCTUnwrap(f.session.items.first?.id)
+        let current = f.session.beginRunAttempt(source: "final-only successor")
+        f.session.appendItem(.init(kind: .system, text: "telemetry", sequenceIndex: f.session.nextSequenceIndex))
+        await finish("new reply", attemptID: current.attemptID)
+        XCTAssertEqual(f.session.items.map(\.text), ["earlier reply", "telemetry", "new reply"])
+        let newID = try XCTUnwrap(f.session.items.last?.id)
+        XCTAssertNotEqual(newID, earlierID)
+
+        f.session.appendItem(.init(kind: .system, text: "status", sequenceIndex: f.session.nextSequenceIndex))
+        await finish("corrected reply", attemptID: current.attemptID)
+        let replies = f.session.items.filter { $0.kind == .assistant }
+        XCTAssertEqual(replies.map(\.id), [earlierID, newID])
+        XCTAssertEqual(replies.map(\.text), ["earlier reply", "corrected reply"])
     }
 
     func testStaleAttemptAndReboundIncarnationCannotApplyStreamEvents() async throws {
@@ -453,7 +642,7 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
             weak let scope = fixture?.scope
             let gate = TestReleaseFence(name: "runtime assistant delta")
             defer { gate.release() }
-            runtime.assistantFlushDelay = { await gate.enterAndWait() }
+            runtime.backgroundAssistantFlushDelay = { await gate.enterAndWait() }
             runtime.enqueueAssistantDelta("buffered without a view model", session: session)
             let task = try XCTUnwrap(session.assistantDeltaFlushTask)
             guard await gate.waitUntilEntered() else { return }
@@ -478,7 +667,7 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
         successor.isDirty = true
         f.scope.replaceSessions([successor.tabID: successor])
         var successorRefreshes = 0
-        _ = f.scope.presentation.attach(successor, sink: .init(activityChanged: { _, _ in }, refresh: { _, _, _ in successorRefreshes += 1 }, turnComplete: { _ in }, turnFailed: { _, _ in }))
+        _ = f.scope.presentation.attach(successor, presenter: TestAgentSessionPresenter(refresh: { _, _, _ in successorRefreshes += 1 }))
         hooks.requestUIRefresh(f.session, true)
         hooks.scheduleSave(f.session)
         XCTAssertEqual(successorRefreshes, 0)
@@ -496,8 +685,7 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
         let f = Fixture()
         var assistantPublications: [(Int, UInt64)] = []
         var derivedPublications = 0
-        _ = f.scope.presentation.attach(f.session, sink: .init(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in },
+        _ = f.scope.presentation.attach(f.session, presenter: TestAgentSessionPresenter(
             assistantDelta: { [weak expected = f.session] session, revision, generation in
                 XCTAssertTrue(session === expected)
                 assistantPublications.append((revision, generation))
@@ -1174,6 +1362,31 @@ final class AgentSessionMCPRuntimeTests: XCTestCase {
         await AgentRunSessionStore.cleanup(registration: f.registration)
     }
 
+    func testReplayingCommittedTerminalDoesNotRewindANewerMCPTurn() async throws {
+        let f = try await makeFixture()
+        let revision = try f.revision()
+        let runtime = f.scope.mcp
+        let original = await runtime.publishTerminalCommit(revision, successorKind: .relatedFollowUp, for: f.session)
+        let successor = try XCTUnwrap(original.successorEpoch)
+        guard case let .accepted(current) = await AgentRunSessionStore.beginEpoch(
+            registration: f.registration, activationID: f.epoch.activationID,
+            expectedCurrentEpoch: successor, transitionKind: .steering
+        ) else { return XCTFail("Expected a later steering turn") }
+        var context = try XCTUnwrap(f.session.mcpControlContext)
+        context.currentEpoch = current
+        context.preparedEpoch = nil
+        f.session.mcpControlContext = context
+        f.session.mcpControlCleanupTask?.cancel()
+        f.session.mcpControlCleanupTask = nil
+
+        let replay = await runtime.publishTerminalCommit(revision, successorKind: .relatedFollowUp, for: f.session)
+        XCTAssertEqual(replay, original, "The domain store still acknowledges the original commit")
+        let domainEpoch = await AgentRunSessionStore.currentEpoch(for: f.registration)
+        XCTAssertEqual(domainEpoch, current)
+        XCTAssertEqual(f.session.mcpControlContext, context)
+        XCTAssertNil(f.session.mcpControlCleanupTask)
+    }
+
     func testRemovedScopeObjectStillPublishesOwnedTerminalWithoutTouchingReplacement() async throws {
         let f = try await makeFixture()
         let revision = try f.revision()
@@ -1205,38 +1418,120 @@ final class AgentSessionMCPRuntimeTests: XCTestCase {
             let release = TestReleaseFence(name: "barrier domain publication")
             defer { release.release() }
             f.scope.mcp.test_afterDomainTerminalPublication = { await release.enterAndWait() }
-            let hooks = AgentRunTerminalSessionBinding.Hooks(
-                flushPendingAssistantDelta: {}, finalizeStreamingItems: {}, finalizePendingToolCalls: { _ in },
-                finalizeNonCodexTurnUsage: {}, cancelPendingInteractions: { _ in }, finalizeAttachments: { _, _ in },
-                setAgentRunInactive: {}, prepareTerminalPublication: {},
-                makeTerminalPublicationEnvelope: { owner, state, runID, failure in
-                    f.scope.mcp.makeTerminalPublicationEnvelope(for: session, ownership: owner, terminalState: state, providerRunID: runID, failureReason: failure)
-                },
-                updateBindings: {}, notifyAgentTurnComplete: {}, scheduleSave: {},
-                publishTerminalCommit: { revision, successor in
-                    await f.scope.mcp.publishTerminalCommit(revision, successorKind: successor, for: session)
-                },
-                permitsTerminalSuccessor: { revision, result in
-                    f.scope.sessions[session.tabID] === session
-                        && fence.permitsTerminalSuccessor(of: session, revision: revision, publication: result)
-                },
-                startFollowUpRun: { _ in starts += 1 }
-            )
-            let binding = AgentRunTerminalSessionBinding(
-                tabID: session.tabID, lifecycle: session.runLifecycle, hooks: hooks,
-                validatesOwnership: { owner, runID in session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID) },
-                providerDrainGeneration: { 0 }, terminalTurnID: { nil },
-                queuedFollowUp: { session.pendingInstructions.first?.providerText },
-                setFollowUpPending: { session.mcpFollowUpRunPending = $0 },
-                removeFirstQueuedFollowUp: { session.pendingInstructions.isEmpty ? nil : session.pendingInstructions.removeFirst() },
-                appendError: { _ in },
-                finishActiveState: { owner, state, source in
+            final class PublicationFenceBinding: AgentRunTerminalSessionBinding {
+                let session: AgentTabSession
+                let scope: AgentSessionRuntimeStore.Scope
+                let fence: AgentRunStartStopFence
+                let onStartFollowUp: () -> Void
+                var terminalObservations: (any AgentRunTerminalObservationDelegate)?
+
+                init(
+                    session: AgentTabSession,
+                    scope: AgentSessionRuntimeStore.Scope,
+                    fence: AgentRunStartStopFence,
+                    onStartFollowUp: @escaping () -> Void
+                ) {
+                    self.session = session
+                    self.scope = scope
+                    self.fence = fence
+                    self.onStartFollowUp = onStartFollowUp
+                }
+
+                var tabID: UUID {
+                    session.tabID
+                }
+
+                var lifecycle: AgentRunAttemptLifecycle {
+                    session.runLifecycle
+                }
+
+                func validatesOwnership(_ owner: AgentRunOwnership, expectedRunID: UUID?) -> Bool {
+                    session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: expectedRunID)
+                }
+
+                var providerDrainGeneration: UInt64 {
+                    0
+                }
+
+                var terminalTurnID: UUID? {
+                    nil
+                }
+
+                var queuedFollowUp: AgentRunPendingInstruction? {
+                    session.pendingInstructions.first
+                }
+
+                func setFollowUpPending(_ pending: Bool) {
+                    session.mcpFollowUpRunPending = pending
+                }
+
+                func removeFirstQueuedFollowUp() -> AgentRunPendingInstruction? {
+                    session.pendingInstructions.isEmpty ? nil : session.pendingInstructions.removeFirst()
+                }
+
+                func appendError(_: String) {}
+                func finishActiveState(ownership owner: AgentRunOwnership, terminalState state: AgentSessionRunState, source: String) {
                     _ = session.endRunAttempt(ifCurrent: owner, source: source)
                     session.runState = state
-                },
-                retainProcessRunIdentity: { _, _ in }, sourceItemsRevision: { session.sourceItemsRevision },
-                assistantDeltaFlushGeneration: { session.assistantDeltaFlushGeneration }, latestFailureText: { nil }
-            )
+                }
+
+                func retainProcessRunIdentity(_: UUID, terminalTurnID _: UUID) {}
+                var sourceItemsRevision: Int {
+                    session.sourceItemsRevision
+                }
+
+                var assistantDeltaFlushGeneration: UInt64 {
+                    session.assistantDeltaFlushGeneration
+                }
+
+                var latestFailureText: String? {
+                    nil
+                }
+
+                func flushPendingAssistantDelta() {}
+                func finalizeStreamingItems() {}
+                func finalizePendingToolCalls(_: AgentSessionRunState) {}
+                func finalizeNonCodexTurnUsage() {}
+                func cancelPendingInteractions(reviewReason _: String) {}
+                func finalizeAttachments(reservationID _: UUID?, disposition _: DomainAgentRunAttachmentTurnDisposition) {}
+                func setAgentRunInactive() {}
+                func prepareTerminalPublication() {}
+                func makeTerminalPublicationEnvelope(
+                    ownership owner: AgentRunOwnership,
+                    terminalState state: AgentSessionRunState,
+                    expectedRunID runID: UUID?,
+                    failureReason failure: DomainAgentRunSnapshot.FailureReason?
+                ) -> AgentRunTerminalPublicationEnvelope? {
+                    scope.mcp.makeTerminalPublicationEnvelope(
+                        for: session, ownership: owner, terminalState: state, providerRunID: runID, failureReason: failure
+                    )
+                }
+
+                func updateBindings() {}
+                func notifyAgentTurnComplete() {}
+                func scheduleSave() {}
+                func publishTerminalCommit(
+                    revision: AgentRunTerminalCommitRevision,
+                    successorKind successor: AgentRunEpochTransitionKind?
+                ) async -> AgentRunTerminalPublicationResult {
+                    await scope.mcp.publishTerminalCommit(revision, successorKind: successor, for: session)
+                }
+
+                func permitsTerminalSuccessor(
+                    revision: AgentRunTerminalCommitRevision,
+                    publicationResult result: AgentRunTerminalPublicationResult
+                ) -> Bool {
+                    scope.sessions[session.tabID] === session
+                        && fence.permitsTerminalSuccessor(of: session, revision: revision, publication: result)
+                }
+
+                func startFollowUpRun(_: AgentRunPendingInstruction) {
+                    onStartFollowUp()
+                }
+            }
+            let binding = PublicationFenceBinding(session: session, scope: f.scope, fence: fence) {
+                starts += 1
+            }
             let successor: AgentRunTerminalCommitBarrier.ProviderSuccessor? = providerSpecific ? .init(
                 id: UUID(), transitionKind: .relatedFollowUp,
                 consumeAfterPublication: { _, _ in consumedProviderSuccessors += 1
@@ -1314,6 +1609,47 @@ final class AgentSessionMCPRuntimeTests: XCTestCase {
 
 @MainActor
 final class AgentSessionInteractionRuntimeTests: XCTestCase {
+    func testCancelledClaudeInterruptLeavesLaterApprovalsAnswerable() async {
+        let session = AgentTabSession(tabID: UUID())
+        func approval(_ id: String) -> AgentApprovalRequest {
+            AgentApprovalRequest(
+                requestID: .claudeControl(id), method: "permission", kind: .commandExecution,
+                threadID: "thread", turnID: "turn", itemID: id
+            )
+        }
+        let first = approval("first"), second = approval("second")
+        session.enqueuePendingApproval(first)
+        session.enqueuePendingApproval(second)
+        session.runState = .waitingForApproval
+        let started = expectation(description: "First provider cancel suspended")
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        let interrupt = Task { @MainActor in
+            var submitted: [String] = []
+            let finished = await ClaudeAgentModeCoordinator.cancelApprovalsForInterrupt(
+                session: session, listener: nil, isCurrent: { !Task.isCancelled }, changed: {},
+                cancel: { id in
+                    submitted.append(id)
+                    if id == "first" {
+                        started.fulfill()
+                        for await _ in gate {
+                            break
+                        }
+                    }
+                }
+            )
+            return (finished, submitted)
+        }
+        await fulfillment(of: [started], timeout: 5)
+        interrupt.cancel()
+        release.finish()
+        let (finished, submitted) = await interrupt.value
+        XCTAssertFalse(finished)
+        XCTAssertEqual(submitted, ["first"])
+        XCTAssertEqual(session.pendingApprovals, [second])
+        XCTAssertEqual(session.pendingApproval, second)
+        XCTAssertEqual(session.removePendingApproval(id: second.id), second)
+    }
+
     private func questionSession(in scope: AgentSessionRuntimeStore.Scope, tabID: UUID = UUID()) -> AgentTabSession {
         let session = AgentTabSession(tabID: tabID)
         session.installPersistentSessionBinding(.init(tabID: tabID, sessionID: UUID(), workspaceID: UUID()))
@@ -1340,8 +1676,7 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
     private func observeQuestionInstallation(
         scope: AgentSessionRuntimeStore.Scope, session: AgentTabSession, installed: XCTestExpectation
     ) -> AgentSessionPresentationRuntime.Attachment {
-        scope.presentation.attach(session, sink: .init(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in },
+        scope.presentation.attach(session, presenter: TestAgentSessionPresenter(
             binding: { session in
                 if session.pendingAskUser != nil {
                     XCTAssertNotNil(session.askUserContinuation, "Publication must not precede its response/cancellation capability")
@@ -1776,9 +2111,9 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
             let generation = session.pendingAskUserTimeoutGeneration
             var bindings = 0
             var interactions = 0
-            let repaint = scope.presentation.attach(session, sink: .init(
-                activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in },
-                binding: { _ in bindings += 1 }, interaction: { _ in interactions += 1 }
+            let repaint = scope.presentation.attach(session, presenter: TestAgentSessionPresenter(
+                binding: { _ in bindings += 1 },
+                interaction: { _ in interactions += 1 }
             ))
             if mutation == "reacquire" {
                 scope.replaceSessions([:])
@@ -2646,12 +2981,11 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
         let runtime = scope.interactions(routeID: 42, approvalStore: store)
         let subscribed = expectation(description: "Initial approval projection")
         var refreshes = 0
-        let attachment = scope.presentation.attach(session, sink: .init(
-            activityChanged: { _, _ in },
-            refresh: { _, _, _ in refreshes += 1
+        let attachment = scope.presentation.attach(session, presenter: TestAgentSessionPresenter(
+            refresh: { _, _, _ in
+                refreshes += 1
                 if refreshes == 1 { subscribed.fulfill() }
-            },
-            turnComplete: { _ in }, turnFailed: { _, _ in }
+            }
         ))
         runtime.ensureApprovalSync(for: session)
         await fulfillment(of: [subscribed], timeout: 5)
@@ -2703,13 +3037,12 @@ final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
         XCTAssertTrue(session.isDirty)
 
         var scopes: [AgentSessionPresentationRefreshScope] = []
-        let attachment = scope.presentation.attach(session, sink: .init(
+        let attachment = scope.presentation.attach(session, presenter: TestAgentSessionPresenter(
             activityChanged: { _, _ in XCTFail("Attaching a presenter must not restart the turn") },
             refresh: { actual, _, refreshScope in
                 XCTAssertTrue(actual === session)
                 scopes.append(refreshScope)
-            },
-            turnComplete: { _ in }, turnFailed: { _, _ in }
+            }
         ))
         await coordinator.test_handleCodexNativeEvent(.tokenUsage(.init(modelContextWindow: 200_000, lastTotalTokens: 2400, totalTotalTokens: 3600)), session: session)
         XCTAssertEqual(scopes, [.runtimeMetrics])
@@ -2720,6 +3053,35 @@ final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
         XCTAssertEqual(session.runState, .running)
         XCTAssertEqual(scopes, [.runtimeMetrics], "Detached presentation receives no later metrics")
         await session.codexController?.shutdown()
+    }
+
+    func testQueuedApprovalMatchingNewTurnReplacesStaleHead() {
+        let scope = AgentSessionRuntimeStore().makeScope()
+        let coordinator = makeCoordinator(scope: scope)
+        let session = AgentTabSession(tabID: UUID())
+        func approval(_ turnID: String, receipt: Int) -> AgentApprovalRequest {
+            AgentApprovalRequest(
+                requestID: .codex(.fixture(.int(receipt))),
+                method: "item/commandExecution/requestApproval",
+                kind: .commandExecution,
+                threadID: "thread",
+                turnID: turnID,
+                itemID: "item-\(receipt)"
+            )
+        }
+        let staleHead = approval("turn-old", receipt: 1)
+        let matchingNonHead = approval("turn-new", receipt: 2)
+        session.enqueuePendingApproval(staleHead)
+        session.enqueuePendingApproval(matchingNonHead)
+
+        coordinator.clearStaleCodexPendingInteractionsForNewTurn("turn-new", session: session)
+        XCTAssertEqual(session.pendingApprovals, [matchingNonHead])
+        XCTAssertEqual(session.pendingApproval, matchingNonHead)
+        XCTAssertNil(session.removePendingApproval(id: staleHead.id))
+        XCTAssertEqual(session.pendingApproval, matchingNonHead)
+
+        coordinator.clearStaleCodexPendingInteractionsForNewTurn("turn-unrelated", session: session)
+        XCTAssertTrue(session.pendingApprovals.isEmpty)
     }
 
     func testProductionAttachmentPublishesNativeEffectsButRejectsRecycledTab() async {
@@ -2950,7 +3312,7 @@ final class AgentProviderResponseCommandTests: XCTestCase {
         func install(on session: AgentTabSession, receipt: CodexServerRequestReceipt = .fixture(.int(1)), id: UUID? = UUID()) -> UUID {
             switch self {
             case .approval:
-                session.pendingApproval = .init(id: id, requestID: .codex(receipt), method: "item/commandExecution/requestApproval", kind: .commandExecution, threadID: "thread", turnID: "turn", itemID: "item")
+                session.enqueuePendingApproval(.init(id: id, requestID: .codex(receipt), method: "item/commandExecution/requestApproval", kind: .commandExecution, threadID: "thread", turnID: "turn", itemID: "item"))
             case .permissions:
                 session.pendingPermissionsRequest = .init(id: id, receipt: receipt, method: "item/permissions/requestApproval", threadID: "thread", turnID: "turn", itemID: "item", cwd: "/tmp", permissionsJSON: "{}")
             case .elicitation:

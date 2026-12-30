@@ -1,6 +1,6 @@
 import Foundation
 
-package enum DomainCommandOrigin: Codable, Equatable, Sendable {
+package enum DomainCommandOrigin: Codable, Equatable {
     case appPresentation(windowID: Int)
     case appMCP(connectionID: UUID?)
     case standalone
@@ -18,13 +18,68 @@ private extension DomainCommandOrigin {
     }
 }
 
-package enum DomainWorkspaceCommand: Codable, Equatable, Sendable {
+package enum DomainWorkspaceMetadataPatchField<Value: Codable & Equatable & Sendable>: Codable, Equatable {
+    case unchanged
+    case set(Value)
+}
+
+/// Atomic metadata patch applied directly to the latest canonical workspace document under
+/// the authority mutation gate, without touching compose tabs, stashed tabs, prompts, or slices.
+package struct DomainWorkspaceMetadataPatch: Codable, Equatable {
+    package var name: DomainWorkspaceMetadataPatchField<String>
+    package var color: DomainWorkspaceMetadataPatchField<String?>
+    package var isHiddenInMenus: DomainWorkspaceMetadataPatchField<Bool>
+    package var isSavedWorkspace: DomainWorkspaceMetadataPatchField<Bool?>
+    package var lastUsed: DomainWorkspaceMetadataPatchField<Date>
+    package var dateModified: DomainWorkspaceMetadataPatchField<Date>
+    package var repoPaths: DomainWorkspaceMetadataPatchField<[String]>
+
+    package var rejectSystemWorkspace: Bool
+    package var rejectConsolidatedRecoveryCopy: Bool
+    package var expectedCompatibleNames: [String]?
+    package var expectedCompatibleColors: [String?]?
+    package var expectedConsolidatedIntoWorkspaceID: DomainWorkspaceMetadataPatchField<UUID?>
+    package var preserveNewerDateModified: Bool
+
+    package init(
+        name: DomainWorkspaceMetadataPatchField<String> = .unchanged,
+        color: DomainWorkspaceMetadataPatchField<String?> = .unchanged,
+        isHiddenInMenus: DomainWorkspaceMetadataPatchField<Bool> = .unchanged,
+        isSavedWorkspace: DomainWorkspaceMetadataPatchField<Bool?> = .unchanged,
+        lastUsed: DomainWorkspaceMetadataPatchField<Date> = .unchanged,
+        dateModified: DomainWorkspaceMetadataPatchField<Date> = .unchanged,
+        repoPaths: DomainWorkspaceMetadataPatchField<[String]> = .unchanged,
+        rejectSystemWorkspace: Bool = false,
+        rejectConsolidatedRecoveryCopy: Bool = false,
+        expectedCompatibleNames: [String]? = nil,
+        expectedCompatibleColors: [String?]? = nil,
+        expectedConsolidatedIntoWorkspaceID: DomainWorkspaceMetadataPatchField<UUID?> = .unchanged,
+        preserveNewerDateModified: Bool = true
+    ) {
+        self.name = name
+        self.color = color
+        self.isHiddenInMenus = isHiddenInMenus
+        self.isSavedWorkspace = isSavedWorkspace
+        self.lastUsed = lastUsed
+        self.dateModified = dateModified
+        self.repoPaths = repoPaths
+        self.rejectSystemWorkspace = rejectSystemWorkspace
+        self.rejectConsolidatedRecoveryCopy = rejectConsolidatedRecoveryCopy
+        self.expectedCompatibleNames = expectedCompatibleNames
+        self.expectedCompatibleColors = expectedCompatibleColors
+        self.expectedConsolidatedIntoWorkspaceID = expectedConsolidatedIntoWorkspaceID
+        self.preserveNewerDateModified = preserveNewerDateModified
+    }
+}
+
+package enum DomainWorkspaceCommand: Codable, Equatable {
     case createWorkspace(DomainWorkspaceDocument)
     case resolveOrCreateWorkspaceForExactRoot(
         document: DomainWorkspaceDocument,
         canonicalRootPath: String
     )
     case replaceWorkingDocument(DomainWorkspaceDocument)
+    case updateWorkspaceMetadata(workspaceID: UUID, patch: DomainWorkspaceMetadataPatch)
     case saveWorkspaceDocument(workspaceID: UUID)
     case deleteWorkspace(workspaceID: UUID)
     case resolveExternalConflict(
@@ -36,14 +91,16 @@ package enum DomainWorkspaceCommand: Codable, Equatable, Sendable {
 
 /// Opt-in command behavior for mutations that must never replay their captured bytes over a
 /// concurrent durable winner.
-package enum DomainWorkspaceConflictRecoveryPolicy: String, Codable, Equatable, Sendable {
+package enum DomainWorkspaceConflictRecoveryPolicy: String, Codable, Equatable {
     case failClosed
 }
 
-package struct DomainWorkspaceCommandEnvelope: Codable, Equatable, Sendable {
+package struct DomainWorkspaceCommandEnvelope: Codable, Equatable {
     package let operationID: UUID
     package let expectedCatalogRevision: UInt64?
     package let expectedWorkspaceRevision: UInt64?
+    /// Binds a tool-only save to the original working receipt, even across suspension.
+    package let expectedAgentToolOperationID: UUID?
     package let expectedContextRevision: UInt64?
     package let conflictRecoveryPolicy: DomainWorkspaceConflictRecoveryPolicy?
     package let origin: DomainCommandOrigin
@@ -53,6 +110,7 @@ package struct DomainWorkspaceCommandEnvelope: Codable, Equatable, Sendable {
         operationID: UUID,
         expectedCatalogRevision: UInt64? = nil,
         expectedWorkspaceRevision: UInt64? = nil,
+        expectedAgentToolOperationID: UUID? = nil,
         expectedContextRevision: UInt64? = nil,
         conflictRecoveryPolicy: DomainWorkspaceConflictRecoveryPolicy? = nil,
         origin: DomainCommandOrigin,
@@ -61,6 +119,7 @@ package struct DomainWorkspaceCommandEnvelope: Codable, Equatable, Sendable {
         self.operationID = operationID
         self.expectedCatalogRevision = expectedCatalogRevision
         self.expectedWorkspaceRevision = expectedWorkspaceRevision
+        self.expectedAgentToolOperationID = expectedAgentToolOperationID
         self.expectedContextRevision = expectedContextRevision
         self.conflictRecoveryPolicy = conflictRecoveryPolicy
         self.origin = origin
@@ -75,6 +134,9 @@ package struct DomainWorkspaceCommandEnvelope: Codable, Equatable, Sendable {
             expectedContextRevision.map(String.init) ?? "nil",
             origin.fingerprintComponent
         ]
+        if let expectedAgentToolOperationID {
+            components.append("agent-tool-operation:\(expectedAgentToolOperationID.uuidString)")
+        }
         if let conflictRecoveryPolicy {
             components.append("conflict-recovery:\(conflictRecoveryPolicy.rawValue)")
         }
@@ -101,6 +163,9 @@ package struct DomainWorkspaceCommandEnvelope: Codable, Equatable, Sendable {
                 document.fileURL.absoluteString,
                 document.contentDigest
             ]
+        case let .updateWorkspaceMetadata(workspaceID, patch):
+            components += ["update-metadata", workspaceID.uuidString]
+            components += Self.metadataPatchFingerprintComponents(patch)
         case let .saveWorkspaceDocument(workspaceID):
             components += ["save", workspaceID.uuidString]
         case let .deleteWorkspace(workspaceID):
@@ -126,9 +191,60 @@ package struct DomainWorkspaceCommandEnvelope: Codable, Equatable, Sendable {
         let canonical = components.map { "\($0.utf8.count):\($0)" }.joined(separator: "|")
         return DomainContentDigest.sha256(Data(canonical.utf8))
     }
+
+    private static func metadataPatchFingerprintComponents(
+        _ patch: DomainWorkspaceMetadataPatch
+    ) -> [String] {
+        var components: [String] = []
+        switch patch.name {
+        case .unchanged: components.append("name:unchanged")
+        case let .set(value): components += ["name:set", value]
+        }
+        switch patch.color {
+        case .unchanged: components.append("color:unchanged")
+        case let .set(value): components += ["color:set", value ?? "nil"]
+        }
+        switch patch.isHiddenInMenus {
+        case .unchanged: components.append("hidden:unchanged")
+        case let .set(value): components += ["hidden:set", value ? "true" : "false"]
+        }
+        switch patch.isSavedWorkspace {
+        case .unchanged: components.append("saved:unchanged")
+        case let .set(value): components += ["saved:set", value.map { $0 ? "true" : "false" } ?? "nil"]
+        }
+        switch patch.lastUsed {
+        case .unchanged: components.append("lastUsed:unchanged")
+        case let .set(value): components += ["lastUsed:set", String(value.timeIntervalSinceReferenceDate.bitPattern)]
+        }
+        switch patch.dateModified {
+        case .unchanged: components.append("dateModified:unchanged")
+        case let .set(value): components += ["dateModified:set", String(value.timeIntervalSinceReferenceDate.bitPattern)]
+        }
+        switch patch.repoPaths {
+        case .unchanged: components.append("repoPaths:unchanged")
+        case let .set(value): components += ["repoPaths:set"] + value
+        }
+        components += [
+            patch.rejectSystemWorkspace ? "rejectSystem:1" : "rejectSystem:0",
+            patch.rejectConsolidatedRecoveryCopy ? "rejectConsolidated:1" : "rejectConsolidated:0",
+            patch.preserveNewerDateModified ? "preserveNewerDateModified:1" : "preserveNewerDateModified:0"
+        ]
+        if let expectedNames = patch.expectedCompatibleNames {
+            components += ["expectedNames"] + expectedNames.sorted()
+        }
+        if let expectedColors = patch.expectedCompatibleColors {
+            let encodedColors = expectedColors.map { $0 ?? "<nil>" }.sorted()
+            components += ["expectedColors"] + encodedColors
+        }
+        switch patch.expectedConsolidatedIntoWorkspaceID {
+        case .unchanged: components.append("expectedConsolidated:unchanged")
+        case let .set(value): components += ["expectedConsolidated:set", value?.uuidString ?? "nil"]
+        }
+        return components
+    }
 }
 
-package enum DomainCommandDisposition: String, Codable, Sendable {
+package enum DomainCommandDisposition: String, Codable {
     case applied
     case unchanged
     case conflict
@@ -138,7 +254,7 @@ package enum DomainCommandDisposition: String, Codable, Sendable {
     case deduplicated
 }
 
-package enum DomainCommandErrorCode: String, Codable, Sendable {
+package enum DomainCommandErrorCode: String, Codable {
     case stateConflict = "state_conflict"
     case runtimeReadOnlyDegraded = "runtime_read_only_degraded"
     case workspaceExternalConflict = "workspace_external_conflict"
@@ -155,13 +271,13 @@ package enum DomainCommandErrorCode: String, Codable, Sendable {
     case recoveryBackupRequired = "recovery_backup_required"
 }
 
-package enum DomainExactRootResolution: String, Codable, Equatable, Sendable {
+package enum DomainExactRootResolution: String, Codable, Equatable {
     case created
     case reused
     case recoveryBlocked
 }
 
-package struct DomainCommandOutcome: Codable, Equatable, Sendable {
+package struct DomainCommandOutcome: Codable, Equatable {
     package let operationID: UUID
     package let disposition: DomainCommandDisposition
     package let before: DomainRevisionState?
@@ -202,13 +318,13 @@ package struct DomainCommandOutcome: Codable, Equatable, Sendable {
     }
 }
 
-struct DomainRecordedOperation: Codable, Equatable, Sendable {
+struct DomainRecordedOperation: Codable, Equatable {
     let operationID: UUID
     let fingerprint: String
     let recordedAt: Date
     let disposition: DomainCommandDisposition
     let before: DomainRevisionState?
-    let after: DomainRevisionState?
+    private(set) var after: DomainRevisionState?
     let catalogRevision: UInt64
     let resultingDigest: String?
     let resultingWorkspaceID: UUID?
@@ -234,6 +350,12 @@ struct DomainRecordedOperation: Codable, Equatable, Sendable {
         errorCode = outcome.errorCode
         diagnostic = outcome.diagnostic
         exactRootResolution = outcome.exactRootResolution
+    }
+
+    func recordingAfter(_ revisions: DomainRevisionState) -> Self {
+        var receipt = self
+        receipt.after = revisions
+        return receipt
     }
 
     func outcome(workspace: DomainWorkspaceSnapshot?) -> DomainCommandOutcome {

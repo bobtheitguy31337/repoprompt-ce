@@ -1,21 +1,10 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
 extension AgentSessionProviderInputRuntime {
-    /// Ephemeral proof over existing command and resource authorities, not another admission store.
-    final class Admission: Equatable {
-        let isCurrent: @MainActor () -> Bool
-        let ownsCleanup: @MainActor () -> Bool
-        init(isCurrent: @escaping @MainActor () -> Bool, ownsCleanup: @escaping @MainActor () -> Bool) {
-            self.isCurrent = isCurrent
-            self.ownsCleanup = ownsCleanup
-        }
-
-        nonisolated static func == (lhs: Admission, rhs: Admission) -> Bool {
-            lhs === rhs
-        }
-    }
+    typealias Admission = AgentProviderInputAdmission
 
     struct ProviderMessage {
         let text: String
@@ -79,7 +68,7 @@ extension AgentSessionProviderInputRuntime {
         var requests: [TaggedPathRequest] = []
         var indices: [String: Int] = [:]
         func add(_ path: String, attachment: AgentTaggedFileAttachment?) {
-            let normalized = unescapeTaggedPath(path)
+            let normalized = StoredSelectionPathPromotion.unescapeTaggedPath(path)
             if let index = indices[normalized] {
                 if let attachment { requests[index].attachments.append(attachment) }
             } else {
@@ -93,7 +82,7 @@ extension AgentSessionProviderInputRuntime {
             add(attachment.relativePath, attachment: attachment)
         }
         if !text.contains("<file_contents>") {
-            for path in inferredPaths ?? extractTaggedPaths(from: text) {
+            for path in inferredPaths ?? AgentUserTurnPreparationPolicy.extractTaggedPaths(from: text) {
                 add(path, attachment: nil)
             }
         }

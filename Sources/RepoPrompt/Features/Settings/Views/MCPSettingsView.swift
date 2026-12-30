@@ -1,17 +1,18 @@
 import AppKit
+import RepoPromptDesignSystem
 import RepoPromptSettingsCore
 import SwiftUI
 
 struct MCPSettingsView: View {
-    @ObservedObject var vm: MCPServerViewModel
-    @ObservedObject var promptVM: PromptViewModel
+    let vm: MCPServerViewModel
+    let promptVM: PromptViewModel
     let windowID: Int
     var onNavigate: ((SettingsTab) -> Void)?
     var closeAction: (() -> Void)?
 
     /// Scalar MCP preferences flow through GlobalSettingsStore so the JSON
     /// document stays authoritative.
-    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
+    private let globalSettings = GlobalSettingsStore.shared
 
     /// `showModelPresets` and `mcpTemporarilyDisablePresets` back read sites
     /// (onChange, if-checks) in addition to their Toggle bindings below.
@@ -70,11 +71,8 @@ struct MCPSettingsView: View {
     @State private var feedbackIsError = false
     @State private var feedbackDismissTask: Task<Void, Never>?
 
-    @ObservedObject private var toolStore = ToolAvailabilityStore.shared
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    private let toolStore = ToolAvailabilityStore.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     @State private var activeToolCount: Int = 0
     @State private var didCancelTool = false
@@ -113,6 +111,8 @@ struct MCPSettingsView: View {
                 contextBuilderSection
                 Divider()
                 quickSetupSection
+                Divider()
+                ChatGPTPluginSettingsView(fontPreset: fontPreset, isReady: vm.isRunning && vm.windowToolsEnabled)
                 Divider()
                 cliSection
                 Divider()
@@ -161,27 +161,6 @@ struct MCPSettingsView: View {
     }
 
     // MARK: - Pro Lock
-
-    private var proLockSection: some View {
-        VStack(alignment: .center, spacing: 12) {
-            Image(systemName: "lock.circle.fill")
-                .font(.system(size: 40 * fontPreset.scaleFactor))
-                .foregroundColor(.orange)
-
-            Text("Feature")
-                .font(fontPreset.headlineFont)
-
-            Text("MCP Server integration is available in RepoPrompt CE")
-                .font(fontPreset.captionFont)
-                .foregroundColor(.secondary)
-                .multilineTextAlignment(.center)
-
-            Button("OK") {}
-                .buttonStyle(CustomButtonStyle())
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 8)
-    }
 
     // MARK: - Server Control
 
@@ -465,13 +444,15 @@ struct MCPSettingsView: View {
                             showFeedback("VS Code configured")
                         }
                         Button("Codex CLI") {
-                            let result = MCPIntegrationHelper.installInCodex()
-                            showFeedback(
-                                result.success
-                                    ? (result.wasAlreadyPresent ? "Codex already configured" : "Codex configured")
-                                    : (result.errorMessage ?? "Codex config failed"),
-                                isError: !result.success
-                            )
+                            Task { @MainActor in
+                                let result = await MCPIntegrationHelper.installInCodex()
+                                showFeedback(
+                                    result.success
+                                        ? (result.wasAlreadyPresent ? "Codex already configured" : "Codex configured")
+                                        : (result.errorMessage ?? "Codex config failed"),
+                                    isError: !result.success
+                                )
+                            }
                         }
                         Button("OpenCode") {
                             let result = MCPIntegrationHelper.installInOpenCode()

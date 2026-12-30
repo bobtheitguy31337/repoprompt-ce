@@ -5,74 +5,17 @@
 //  Created by Eric Provencher on 2024-10-30.
 //
 
+import RepoPromptDesignSystem
 import RepoPromptInstrumentation
 import SwiftUI
-
-struct TrashButton: View {
-    let action: () -> Void
-    @State private var isHovered: Bool = false
-    @State private var showingConfirmation: Bool = false
-
-    var body: some View {
-        Button(action: {
-            showingConfirmation = true
-        }) {
-            ZStack {
-                Rectangle()
-                    .fill(isHovered ? Color.red.opacity(0.1) : Color.clear)
-
-                Image(systemName: "trash")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 20, height: 20)
-                    .foregroundColor(isHovered ? .red : .gray)
-            }
-            .frame(width: 40, height: 40)
-        }
-        .buttonStyle(PlainButtonStyle())
-        .cornerRadius(12)
-        .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.2)) {
-                isHovered = hovering
-            }
-        }
-        .accessibilityLabel("Clear Chat")
-        .popover(isPresented: $showingConfirmation, arrowEdge: .leading) {
-            VStack(spacing: 8) {
-                Text("Clear the entire chat?")
-                    .font(.headline)
-                    .padding(.top, 8)
-
-                Text("This action cannot be undone.")
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
-
-                HStack(spacing: 16) {
-                    Button("Cancel") {
-                        showingConfirmation = false
-                    }
-                    .buttonStyle(.bordered)
-
-                    Button("Clear") {
-                        showingConfirmation = false
-                        action()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
-                }
-                .padding(.bottom, 8)
-            }
-            .padding(.horizontal)
-            .frame(width: 200)
-        }
-    }
-}
 
 struct SendOrResendButton: View {
     let inputText: String
     let hasMessages: Bool
     let sendWhenEmpty: Bool
+    let isDisabled: Bool
     let sendTooltip: String
+    let disabledTooltip: String?
     let foregroundColor: Color
     let sendAction: () -> Void
     let resendAction: () -> Void
@@ -81,7 +24,9 @@ struct SendOrResendButton: View {
         inputText: String,
         hasMessages: Bool,
         sendWhenEmpty: Bool = false,
+        isDisabled: Bool = false,
         sendTooltip: String = "Send Message",
+        disabledTooltip: String? = nil,
         foregroundColor: Color = .accentColor,
         sendAction: @escaping () -> Void,
         resendAction: @escaping () -> Void
@@ -89,7 +34,9 @@ struct SendOrResendButton: View {
         self.inputText = inputText
         self.hasMessages = hasMessages
         self.sendWhenEmpty = sendWhenEmpty
+        self.isDisabled = isDisabled
         self.sendTooltip = sendTooltip
+        self.disabledTooltip = disabledTooltip
         self.foregroundColor = foregroundColor
         self.sendAction = sendAction
         self.resendAction = resendAction
@@ -124,11 +71,15 @@ struct SendOrResendButton: View {
                 isHovered = hovering && isEnabled
             }
         }
-        .hoverTooltip(inputText.isEmpty && hasMessages ? "Resend Last Message" : sendTooltip)
+        .hoverTooltip(
+            isDisabled
+                ? (disabledTooltip ?? sendTooltip)
+                : (inputText.isEmpty && hasMessages ? "Resend Last Message" : sendTooltip)
+        )
     }
 
     private var isEnabled: Bool {
-        !inputText.isEmpty || hasMessages || sendWhenEmpty
+        !isDisabled && (!inputText.isEmpty || hasMessages || sendWhenEmpty)
     }
 }
 

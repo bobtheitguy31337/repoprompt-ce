@@ -21,7 +21,8 @@ final class AntigravityHeadlessBoundaryTests: XCTestCase {
         openCodeAvailable: true,
         cursorAvailable: true,
         grokBuildAvailable: true,
-        antigravityAvailable: true
+        antigravityAvailable: true,
+        antigravityCLIAvailable: true
     )
 
     @MainActor
@@ -148,9 +149,185 @@ final class AntigravityHeadlessBoundaryTests: XCTestCase {
         XCTAssertTrue(AntigravityChatProvider.forwardsChatEvent(.init(type: "message_stop", text: nil)))
     }
 
-    func testHeadlessFactoryRejectsAntigravity() {
+    func testContextBuilderAdmitsAntigravityWithoutChangingExplore() {
+        XCTAssertTrue(AgentOperationEligibility.AgentOperation.contextBuilder.supports(.antigravity))
+        XCTAssertFalse(AgentModelCatalog.AgentSelectionSurface.headless.allows(.antigravity))
         let provider = AgentRuntimeProviderService.shared.makeProvider(for: .antigravity, modelString: nil)
-        XCTAssertTrue(provider is UnsupportedHeadlessAgentProvider)
+        XCTAssertTrue(provider is AntigravityACPHeadlessAgentProvider)
+        XCTAssertTrue(AgentModelCatalog.selectableAgents(availability: availability, surface: .contextBuilder).contains(.antigravity))
+        let bundledOnly = AgentModelCatalog.AvailabilityContext.none.assumingAvailable(.antigravity)
+        XCTAssertEqual(AgentModelCatalog.AgentSelectionSurface.contextBuilder.eligibility(for: .antigravity, availability: bundledOnly), .unavailableModel)
+        XCTAssertTrue(AgentModelCatalog.selectableAgents(availability: bundledOnly).contains(.antigravity))
+    }
+
+    @MainActor
+    func testContextBuilderOffersStandaloneRuntimeDefaultBeforeModelDiscovery() throws {
+        let registry = AgentModelCatalogRuntime.shared.acpRegistry
+        registry.test_reset(providerID: .antigravity)
+        defer { registry.test_reset(providerID: .antigravity) }
+        let defaultModel = AgentModel.defaultModel.rawValue
+        let standalone = AgentModelCatalog.AvailabilityContext(
+            claudeCodeAvailable: false,
+            codexAvailable: false,
+            openCodeAvailable: false,
+            antigravityCLIAvailable: true
+        )
+        let managed = AgentModelCatalog.AvailabilityContext(antigravityAvailable: true)
+
+        XCTAssertEqual(
+            AgentModelCatalog.options(for: .antigravity, availability: standalone, surface: .contextBuilder).map(\.rawValue),
+            [defaultModel]
+        )
+        XCTAssertTrue(AgentModelCatalog.options(for: .antigravity, availability: standalone).isEmpty)
+        XCTAssertTrue(AgentModelCatalog.options(for: .antigravity, availability: managed, surface: .contextBuilder).isEmpty)
+
+        let discovery = AgentModelCatalog.discoveryAgent(.antigravity, availability: standalone, surface: .contextBuilder)
+        XCTAssertEqual(discovery.defaults.modelRaw, defaultModel)
+        XCTAssertEqual(discovery.models.map(\.id), [defaultModel])
+
+        let restored = try XCTUnwrap(AutoRecommendationEngine.resolveContextBuilderSelection(
+            persistedAgentRaw: AgentProviderKind.antigravity.rawValue,
+            persistedModelRaw: " DeFaUlT ",
+            availability: standalone
+        ))
+        XCTAssertEqual(restored, .init(agent: .antigravity, modelRaw: defaultModel))
+        XCTAssertNil(AutoRecommendationEngine.resolveContextBuilderSelection(
+            persistedAgentRaw: nil,
+            persistedModelRaw: nil,
+            availability: standalone
+        ))
+    }
+
+    func testTemporaryWorkspaceStaysEmptyAndExposesOnlyInjectedMCP() throws {
+        let workspace = AntigravityTemporaryWorkspace()
+        try workspace.prepare()
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: workspace.url.path), [])
+        let request = ACPRunRequest(agentKind: .antigravity, modelString: "fixture", workspacePath: workspace.url.path, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
+        let mcpServer = RepoPromptMCPServerConfiguration(command: "/usr/bin/true")
+        let discovery = try AntigravityACPAgentProvider(operation: .contextBuilder).makeSessionConfiguration(for: request, mcpServer: mcpServer)
+        let oracle = try AntigravityACPAgentProvider(operation: .chat).makeSessionConfiguration(for: request, mcpServer: mcpServer)
+        XCTAssertEqual(discovery.mcpServers, [mcpServer])
+        XCTAssertTrue(oracle.mcpServers.isEmpty)
+    }
+
+    func testPollingStartsOutsideProjectAndReopensOnlyVerifiedSessionsInAnEmptyDirectory() throws {
+        let fm = FileManager.default
+        let project = AntigravityTemporaryWorkspace()
+        try project.prepare()
+        defer { project.cleanUp() }
+        var sessions = AntigravityACPControllerModelDiscoveryClient.Sessions()
+        let first = try sessions.begin(workspacePath: project.url.path)
+        let directory = first.workspace.url
+        XCTAssertEqual(first.request.workspacePath, directory.path)
+        XCTAssertNotEqual(directory, project.url)
+        XCTAssertFalse(directory.path.hasPrefix(project.url.path + "/"))
+        XCTAssertNil(first.request.resumeSessionID)
+        XCTAssertEqual(try fm.attributesOfItem(atPath: directory.path)[.posixPermissions] as? Int, 0o700)
+        try Data("stale".utf8).write(to: directory.appendingPathComponent("marker"))
+        let overlapping = try sessions.begin(workspacePath: project.url.path)
+        defer { overlapping.workspace.cleanUp() }
+        XCTAssertNotEqual(overlapping.workspace.url, directory)
+        sessions.retain(.init(providerID: .antigravity, loadSessionID: "saved", loadSessionIDConfidence: .verified), for: first)
+        first.workspace.cleanUp()
+        XCTAssertFalse(fm.fileExists(atPath: directory.path))
+
+        let other = try sessions.begin(workspacePath: nil)
+        defer { other.workspace.cleanUp() }
+        XCTAssertNil(other.request.resumeSessionID)
+        XCTAssertNotEqual(other.workspace.url, directory)
+        let next = try sessions.begin(workspacePath: "  " + project.url.path + "/.  ")
+        defer { next.workspace.cleanUp() }
+        XCTAssertEqual(next.request.workspacePath, directory.path)
+        XCTAssertEqual(next.request.resumeSessionID, "saved")
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: directory.path), [])
+        sessions.retain(.init(providerID: .antigravity, loadSessionID: "candidate", loadSessionIDConfidence: .candidate), for: next)
+        let fresh = try sessions.begin(workspacePath: project.url.path)
+        defer { fresh.workspace.cleanUp() }
+        XCTAssertNil(fresh.request.resumeSessionID)
+        XCTAssertNotEqual(fresh.workspace.url, directory)
+    }
+
+    func testTemporaryWorkspaceNeverAdoptsOrDeletesAnotherDirectory() throws {
+        let workspace = AntigravityTemporaryWorkspace()
+        try workspace.prepare()
+        defer { workspace.cleanUp() }
+        try Data("first run".utf8).write(to: workspace.url.appendingPathComponent("marker"))
+        XCTAssertThrowsError(try workspace.prepare())
+        let duplicate = AntigravityTemporaryWorkspace(id: workspace.id)
+        XCTAssertThrowsError(try duplicate.prepare())
+        duplicate.cleanUp()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: workspace.url.path))
+        workspace.cleanUp()
+        XCTAssertThrowsError(try workspace.prepare())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: workspace.url.path))
+    }
+
+    func testContextBuilderDisposalClosesTheGapBetweenPreparationAndControllerRegistration() async throws {
+        let workspace = AntigravityTemporaryWorkspace()
+        let prepared = expectation(description: "workspace prepared")
+        let resume = AsyncStream<Void>.makeStream()
+        let provider = AntigravityACPHeadlessAgentProvider(modelString: nil, workspace: workspace) {
+            prepared.fulfill()
+            for await _ in resume.stream {
+                break
+            }
+            // Support succeeds, but construction would fail executable verification.
+            // Never invoke a real CLI even if the admission check regresses.
+            let missing = workspace.url.appendingPathComponent("unavailable-agy").path
+            return AntigravityACPAgentProvider(
+                executablePath: missing, harnessPath: nil, installedRuntime: { nil },
+                prepareSessionHome: { throw CocoaError(.fileWriteNoPermission) },
+                toolNames: ACPAppToolNameResolution.current, installedCLI: { missing }, operation: .contextBuilder
+            )
+        }
+        let launch = Task {
+            let stream = try await provider.streamAgentMessage(AgentMessage(userMessage: "fixture"), runID: nil)
+            for try await _ in stream {}
+        }
+        await fulfillment(of: [prepared], timeout: 5)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: workspace.url.path))
+        await provider.dispose()
+        resume.continuation.finish()
+        do {
+            try await launch.value
+            XCTFail("An already disposed run started a controller")
+        } catch is CancellationError {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: workspace.url.path))
+        XCTAssertThrowsError(try workspace.prepare())
+    }
+
+    func testChatProviderAppendsNoToolsInstruction() {
+        let emptySystem = AIMessage(systemPrompt: "  ", userMessage: "Hello")
+        XCTAssertEqual(
+            AntigravityChatProvider.makeAgentMessage(from: emptySystem).systemPrompt,
+            AntigravityChatProvider.noToolsInstruction
+        )
+
+        let withSystem = AIMessage(systemPrompt: "Be concise.", userMessage: "Hello")
+        XCTAssertEqual(
+            AntigravityChatProvider.makeAgentMessage(from: withSystem).systemPrompt,
+            "Be concise.\n\n" + AntigravityChatProvider.noToolsInstruction
+        )
+    }
+
+    func testAntigravityPromptsSteerTowardRepoPromptMCPTools() {
+        let discover = SystemPromptService.discoverPrompt(agentKind: .antigravity)
+        XCTAssertTrue(discover.contains("**CRITICAL: Tool Restrictions**"))
+        XCTAssertTrue(discover.contains("Attempting to use terminal, bash, or any non-MCP tools"))
+
+        XCTAssertFalse(discover.contains("no direct filesystem access"))
+        XCTAssertTrue(discover.contains("Work only through the RepoPrompt MCP tools"))
+        let explore = SystemPromptService.agentModePrompt(agentKind: .antigravity, taskLabelKind: .explore, codeMapsDisabled: true)
+        XCTAssertTrue(explore.contains("authorized read-only work within scope"))
+        XCTAssertFalse(explore.contains("outside-root access"))
+        XCTAssertFalse(explore.contains("get_code_structure"))
+        XCTAssertTrue(explore.contains("file_search"))
+
+        for role in [nil, AgentModelCatalog.TaskLabelKind.engineer, .explore] {
+            let prompt = SystemPromptService.agentModePrompt(agentKind: .antigravity, taskLabelKind: role)
+            XCTAssertTrue(prompt.contains("**Tool Priorities**"), "Missing Tool Priorities for role \(String(describing: role))")
+            XCTAssertTrue(prompt.contains("Prefer RepoPrompt MCP tools"), "Missing MCP preference for role \(String(describing: role))")
+        }
     }
 }
 
@@ -272,7 +449,7 @@ final class AgentMCPSelectionResolverTests: XCTestCase {
                 modelID: nil, defaultTaskLabel: .pair, availability: .none.assumingAvailable(.antigravity),
                 workspaceID: workspaceID, surface: .general
             )
-            assertSelection(general, agent: .antigravity, model: interactiveModel, role: .pair, label: "eligible general control")
+            assertSelection(general, agent: .antigravity, model: interactiveModel, role: .pair, usageBalancingEligible: true, label: "eligible general control")
         }
     }
 
@@ -346,14 +523,14 @@ final class AgentMCPSelectionResolverTests: XCTestCase {
     private func assertSelection(
         _ result: AgentMCPSelectionResolver.ResolvedSelection,
         agent: AgentProviderKind?, model: String?, role: AgentModelCatalog.TaskLabelKind?,
-        parameters: [ACPModelParameterSelection] = [], label: String,
+        parameters: [ACPModelParameterSelection] = [], usageBalancingEligible: Bool = false, label: String,
         file: StaticString = #filePath, line: UInt = #line
     ) {
         XCTAssertEqual(result.agentRaw, agent?.rawValue, label, file: file, line: line)
         XCTAssertEqual(result.modelRaw, model, label, file: file, line: line)
         XCTAssertEqual(result.taskLabelKind, role, label, file: file, line: line)
         XCTAssertEqual(result.modelParameterSelections, parameters, label, file: file, line: line)
-        XCTAssertFalse(result.usageBalancingEligible, label, file: file, line: line)
+        XCTAssertEqual(result.usageBalancingEligible, usageBalancingEligible, label, file: file, line: line)
     }
 }
 

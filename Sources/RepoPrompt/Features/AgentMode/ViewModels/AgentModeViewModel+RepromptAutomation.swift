@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 extension AgentModeViewModel {
@@ -127,6 +128,7 @@ extension AgentModeViewModel {
         )
         guard runtime.isBackendReady(backendID),
               configuration.revision == speculation.routerConfiguration.revision,
+              configuration.usageBalancing == speculation.routerConfiguration.usageBalancing,
               backendID == speculation.routerConfiguration.selectedBackendID,
               liveMetadata == speculation.metadata,
               agentModelRoleDefaultReferences() == speculation.roleDefaults,
@@ -154,7 +156,7 @@ extension AgentModeViewModel {
               backendReady,
               modelRouterSettingsStore.autoEffortConfiguration() == speculation.effortConfiguration,
               executableTarget(for: session) == speculation.target,
-              effectiveWorkflow(session: session, autoWorkflow: autoWorkflow) == speculation.workflow,
+              effectiveWorkflow(session: session, autoWorkflow: autoWorkflow, scope: claim.scope) == speculation.workflow,
               session !== claim.sourceSession || session.userWorkflowSelectionMutationGeneration == speculation.workflowGeneration,
               (modelRouterRuntime?.usageBalancer?.revision ?? 0) == speculation.usageRevision,
               !session.runState.isActive

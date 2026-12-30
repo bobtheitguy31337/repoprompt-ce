@@ -1,5 +1,7 @@
 import Foundation
+import RepoPromptAIContracts
 @testable import RepoPromptApp
+import RepoPromptCodexProvider
 import RepoPromptSecureStorage
 import XCTest
 
@@ -441,6 +443,284 @@ final class AgentPermissionSecureStoreTests: XCTestCase {
         XCTAssertEqual(saved.permissionLevel(), .autoEdit)
     }
 
+    @MainActor
+    func testComposerPermissionRefreshDoesNotWaitForBlockedClaudeRead() async throws {
+        let secureStrings = FakeSecurePlainStringStore()
+        secureStrings.plainValues[AgentPermissionSecureDomain.claude.storageKey] = try encode(
+            SecureClaudePermissionDocument(permissionModeRaw: ClaudeAgentToolPreferences.PermissionLevel.fullAccess.permissionMode)
+        )
+        secureStrings.plainValues[AgentPermissionSecureDomain.grokBuild.storageKey] = try encode(
+            SecureGrokBuildPermissionDocument(permissionLevelRaw: GrokBuildAgentToolPreferences.PermissionLevel.fullAccess.rawValue)
+        )
+        let entered = expectation(description: "Claude secure read entered")
+        let unblock = DispatchSemaphore(value: 0)
+        defer { unblock.signal() }
+        secureStrings.beforePlainRead = { account in
+            guard account == .agentPermissionClaudeDocument else { return }
+            XCTAssertFalse(Thread.isMainThread)
+            entered.fulfill()
+            XCTAssertEqual(unblock.wait(timeout: .now() + 5), .success)
+        }
+        let store = makeStore(secureStrings: secureStrings)
+        let bindings = try AgentModeProviderBindingService(preferences: AgentProviderPreferenceSnapshotStore(
+            defaults: XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)),
+            securePermissions: store,
+            codexMCPServerEntries: { [] }
+        ))
+        func controls(_ provider: AgentProviderKind) -> AgentProviderControlsBinding {
+            bindings.controlsBinding(
+                selectedAgent: provider,
+                permissionProfile: .userConfigured,
+                isSubagent: false,
+                externallyManagedReason: nil
+            )
+        }
+
+        XCTAssertEqual(controls(.claudeCode).claudeTools?.bashToolEnabled, false)
+        await fulfillment(of: [entered], timeout: 3)
+        XCTAssertEqual(controls(.claudeCode).claudeTools?.mcpStrictModeEnabled, true)
+        XCTAssertNotNil(controls(.claudeCode).permission.externallyManagedReason)
+        XCTAssertFalse(controls(.grokBuild).runtimePermission.autoApproveAllACPToolPermissions)
+        XCTAssertNotNil(controls(.grokBuild).permission.externallyManagedReason)
+        unblock.signal()
+
+        // A write queued after hydration must be what a later presentation refresh sees.
+        let didRevoke = await store.readOffMain {
+            $0.setClaudePermissionLevel(.requireApproval)
+        }
+        XCTAssertTrue(didRevoke)
+        XCTAssertNil(controls(.claudeCode).permission.externallyManagedReason)
+        XCTAssertEqual(controls(.claudeCode).runtimePermission.claudePermissionMode, ClaudeAgentToolPreferences.PermissionLevel.requireApproval.permissionMode)
+        XCTAssertTrue(controls(.grokBuild).runtimePermission.autoApproveAllACPToolPermissions)
+        XCTAssertEqual(secureStrings.plainGetAccessModes, Array(repeating: .nonInteractive(reason: .permissionDecision), count: 2))
+
+        secureStrings.beforePlainRead = nil
+        store.clearCachedDocuments()
+        XCTAssertNotNil(controls(.claudeCode).permission.externallyManagedReason)
+        let reloaded = await store.readOffMain { $0.claudePermissions().permissionLevel().rawValue }
+        XCTAssertEqual(reloaded, ClaudeAgentToolPreferences.PermissionLevel.requireApproval.rawValue)
+    }
+
+    @MainActor
+    func testProviderPermissionSummariesReadSecureStoreOffMainThread() async throws {
+        let secureStrings = FakeSecurePlainStringStore()
+        secureStrings.plainValues[AgentPermissionSecureDomain.claude.storageKey] = try encode(
+            SecureClaudePermissionDocument(permissionModeRaw: ClaudeAgentToolPreferences.PermissionLevel.fullAccess.permissionMode)
+        )
+        secureStrings.beforePlainRead = { _ in XCTAssertFalse(Thread.isMainThread) }
+        let viewModel = try makeProviderSettings(store: makeStore(secureStrings: secureStrings))
+
+        XCTAssertNil(viewModel.cachedSummaries(availability: .none))
+        XCTAssertTrue(secureStrings.plainGetAccessModes.isEmpty)
+
+        await viewModel.refreshSummaries(availability: .none)
+
+        XCTAssertEqual(viewModel.cachedSummaries(availability: .none)?.map(\.providerID), AgentProviderBindingID.allCases)
+        XCTAssertEqual(secureStrings.plainGetAccessModes.count, AgentProviderBindingID.allCases.count)
+        XCTAssertEqual(
+            viewModel.cachedSummaries(availability: .none)?.first { $0.providerID == .claude }?.warnings,
+            ["Permission mode is Full Access — tools run without approval."]
+        )
+    }
+
+    @MainActor
+    func testSupersededProviderSummaryRefreshNeverReplacesNewestAvailability() async throws {
+        let secureStrings = FakeSecurePlainStringStore()
+        let store = makeStore(secureStrings: secureStrings)
+        let viewModel = try makeProviderSettings(store: store)
+        func codexIsAvailable() -> Bool? {
+            viewModel.cachedSummaries(availability: .none)?.first { $0.providerID == .codex }?.isAvailable
+        }
+        await viewModel.refreshSummaries(availability: .none)
+        XCTAssertEqual(codexIsAvailable(), false)
+
+        let entered = expectation(description: "Superseded secure read entered")
+        let unblock = DispatchSemaphore(value: 0)
+        defer { unblock.signal() }
+        secureStrings.beforePlainRead = { account in
+            guard account == .agentPermissionCodexDocument else { return }
+            entered.fulfill()
+            XCTAssertEqual(unblock.wait(timeout: .now() + 5), .success)
+        }
+        store.clearCachedDocuments()
+        let superseded = Task {
+            await viewModel.refreshSummaries(availability: .init(codexAvailable: true))
+            return codexIsAvailable()
+        }
+        await fulfillment(of: [entered], timeout: 3)
+
+        // Availability returns to its original value while the other load is still blocked.
+        // This main-actor task cannot run until the newest refresh has been requested.
+        Task { unblock.signal() }
+        await viewModel.refreshSummaries(availability: .none)
+
+        let publishedBySuperseded = await superseded.value
+        XCTAssertEqual(publishedBySuperseded, false)
+        XCTAssertEqual(codexIsAvailable(), false)
+    }
+
+    @MainActor
+    func testProviderSummariesHideDisconnectedControlsAndInvalidatedPermissionsBeforeReload() async throws {
+        let viewModel = try makeProviderSettings(store: makeStore(secureStrings: FakeSecurePlainStringStore()))
+        let connected = AgentModelCatalog.AvailabilityContext(codexAvailable: true)
+        await viewModel.refreshSummaries(availability: connected)
+        let loaded = try XCTUnwrap(viewModel.cachedSummaries(availability: connected))
+        XCTAssertEqual(loaded.first { $0.providerID == .codex }?.isAvailable, true)
+        XCTAssertNil(viewModel.cachedSummaries(availability: .none))
+
+        viewModel.setPermissionLevel(.claude(.fullAccess))
+        XCTAssertNil(viewModel.cachedSummaries(availability: connected))
+        await viewModel.refreshSummaries(availability: .none)
+        let current = try XCTUnwrap(viewModel.cachedSummaries(availability: .none))
+        XCTAssertEqual(current.first { $0.providerID == .codex }?.isAvailable, false)
+        XCTAssertEqual(current.first { $0.providerID == .claude }?.warnings, ["Permission mode is Full Access — tools run without approval."])
+    }
+
+    @MainActor
+    func testCancelledProviderSummaryReadCannotPublishAfterLeavingSettings() async throws {
+        let secureStrings = FakeSecurePlainStringStore()
+        let viewModel = try makeProviderSettings(store: makeStore(secureStrings: secureStrings))
+        let entered = expectation(description: "Permission read entered")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        secureStrings.beforePlainRead = { account in
+            guard account == .agentPermissionCodexDocument else { return }
+            entered.fulfill()
+            XCTAssertEqual(release.wait(timeout: .now() + 5), .success)
+        }
+        let load = Task { await viewModel.refreshSummaries(availability: .none) }
+        await fulfillment(of: [entered], timeout: 3)
+        load.cancel()
+        release.signal()
+        await load.value
+        XCTAssertNil(viewModel.cachedSummaries(availability: .none))
+
+        await viewModel.refreshSummaries(availability: .none)
+        XCTAssertNotNil(viewModel.cachedSummaries(availability: .none))
+    }
+
+    @MainActor
+    func testProviderSummaryRefreshPicksUpDefaultsChangedWithoutRevisionBump() async throws {
+        let viewModel = try makeProviderSettings(store: makeStore(secureStrings: FakeSecurePlainStringStore()))
+        func codexSearch() -> String? {
+            viewModel.cachedSummaries(availability: .none)?.first { $0.providerID == .codex }?.search
+        }
+        await viewModel.refreshSummaries(availability: .none)
+        XCTAssertEqual(codexSearch(), "Web search allowed")
+        let key = viewModel.summariesKey(availability: .none)
+
+        // The composer edits this preference without notifying the settings view model.
+        CodexAgentToolPreferences.setSearchToolEnabled(false, defaults: viewModel.defaults)
+        XCTAssertEqual(viewModel.summariesKey(availability: .none), key)
+        await viewModel.refreshSummaries(availability: .none)
+
+        XCTAssertEqual(codexSearch(), "Web search disabled")
+    }
+
+    @MainActor
+    func testCodexStartupConfigAwaitsAuthoritativeReadAndFailsClosedOnDenial() async {
+        let secureStrings = FakeSecurePlainStringStore(plainGetError: KeychainService.KeychainError.interactionNotAllowed)
+        let entered = expectation(description: "Codex secure read entered")
+        let unblock = DispatchSemaphore(value: 0)
+        defer { unblock.signal() }
+        secureStrings.beforePlainRead = { account in
+            XCTAssertEqual(account, .agentPermissionCodexDocument)
+            XCTAssertFalse(Thread.isMainThread)
+            entered.fulfill()
+            XCTAssertEqual(unblock.wait(timeout: .now() + 5), .success)
+        }
+        let store = makeStore(secureStrings: secureStrings)
+        let options = CodexNativeSessionController.Options.agentModeDefault(
+            mcpServerEntriesProvider: { [] },
+            permissionReader: .init(secureStore: store)
+        )
+        let configTask = Task {
+            let config = await options.configOverridesProvider()
+            return config["features.shell_tool"] as? Bool
+        }
+        await fulfillment(of: [entered], timeout: 3)
+        XCTAssertNil(store.presentationDocuments(for: .codex).codex)
+        unblock.signal()
+
+        let shellEnabled = await configTask.value
+        XCTAssertEqual(shellEnabled, false)
+        XCTAssertEqual(secureStrings.plainGetAccessModes, [.nonInteractive(reason: .permissionDecision)])
+        XCTAssertEqual(store.diagnostic(for: .codex)?.kind, .keychainInteractionNotAllowed)
+    }
+
+    #if DEBUG
+        func testPreparedCodexTurnUsesCurrentOrRestrictivePermissionsWithoutReloading() async throws {
+            let secureStrings = try FakeSecurePlainStringStore(
+                plainPayload: encode(SecureCodexPermissionDocument(
+                    sandboxModeRaw: CodexAgentToolPreferences.SandboxMode.workspaceWrite.persistedValue
+                ))
+            )
+            let store = makeStore(secureStrings: secureStrings)
+            let options = CodexNativeSessionController.Options.agentModeDefault(
+                permissionReader: .init(secureStore: store),
+                readsUserConfiguredRequestPermissions: true
+            )
+            let controller = CodexNativeSessionController(
+                client: CodexAppServerClient(), runID: UUID(), tabID: UUID(), windowID: 1,
+                workspacePaths: .uniform(nil), options: options,
+                requestExecutor: { method, params, _ in
+                    XCTAssertEqual(method, "turn/start")
+                    let policy = params?["sandboxPolicy"] as? [String: Any]
+                    XCTAssertEqual(policy?["type"] as? String, "readOnly")
+                    return ["turn": ["id": "submission"]]
+                }
+            )
+            controller.test_installThreadState(threadID: "thread")
+            await controller.prepareUserTurnPermissions()
+            XCTAssertTrue(store.setCodexPermissionLevel(.readOnly))
+            secureStrings.beforePlainRead = { _ in XCTFail("Prepared send must not read the Keychain again") }
+
+            for invalidateCache in [false, true] {
+                if invalidateCache { store.clearCachedDocuments() }
+                let result = try await controller.startUserTurnWithPreparedPermissions(
+                    text: "request", attachments: [], model: nil, reasoningEffort: nil, serviceTier: nil
+                )
+                XCTAssertEqual(result.provisionalSubmissionID, "submission")
+            }
+            XCTAssertEqual(secureStrings.plainGetAccessModes, [.nonInteractive(reason: .permissionDecision)])
+        }
+
+        func testCodexThreadStartupUsesAuthoritativePermissionsAfterBlockedRead() async throws {
+            let secureStrings = try FakeSecurePlainStringStore(
+                plainPayload: encode(SecureCodexPermissionDocument(
+                    sandboxModeRaw: CodexAgentToolPreferences.SandboxMode.readOnly.persistedValue
+                ))
+            )
+            let entered = expectation(description: "Codex thread permission read entered")
+            let unblock = DispatchSemaphore(value: 0)
+            defer { unblock.signal() }
+            secureStrings.beforePlainRead = { _ in
+                XCTAssertFalse(Thread.isMainThread)
+                entered.fulfill()
+                XCTAssertEqual(unblock.wait(timeout: .now() + 5), .success)
+            }
+            let store = makeStore(secureStrings: secureStrings)
+            let options = CodexNativeSessionController.Options.agentModeDefault(
+                permissionReader: .init(secureStore: store),
+                readsUserConfiguredRequestPermissions: true
+            )
+            let controller = CodexNativeSessionController(
+                client: CodexAppServerClient(), runID: UUID(), tabID: UUID(), windowID: 1,
+                workspacePaths: .uniform(nil), options: options,
+                requestExecutor: { method, params, _ in
+                    XCTAssertEqual(method, "thread/start")
+                    XCTAssertEqual(params?["sandbox"] as? String, CodexAgentToolPreferences.SandboxMode.readOnly.appServerRequestValue(style: .configStyle))
+                    return [:]
+                }
+            )
+            let start = Task { _ = try await controller.test_startThreadBinding() }
+            await fulfillment(of: [entered], timeout: 3)
+            unblock.signal()
+            try await start.value
+            XCTAssertEqual(secureStrings.plainGetAccessModes, [.nonInteractive(reason: .permissionDecision)])
+        }
+    #endif
+
     private func makeStore(
         secureStrings: FakeSecurePlainStringStore,
         notificationCenter: NotificationCenter = NotificationCenter()
@@ -452,6 +732,18 @@ final class AgentPermissionSecureStoreTests: XCTestCase {
         )
     }
 
+    @MainActor
+    private func makeProviderSettings(store: AgentPermissionSecureStore) throws -> AgentProviderPermissionsSettingsViewModel {
+        let suiteName = "AgentPermissionSecureStoreTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        addTeardownBlock { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        return AgentProviderPermissionsSettingsViewModel(
+            defaults: defaults,
+            securePermissions: store,
+            notificationCenter: NotificationCenter()
+        )
+    }
+
     private func encode(_ document: some Encodable) throws -> String {
         let data = try encoder.encode(document)
         return try XCTUnwrap(String(data: data, encoding: .utf8))
@@ -460,62 +752,5 @@ final class AgentPermissionSecureStoreTests: XCTestCase {
     private func decode<Document: Decodable>(_ type: Document.Type, from payload: String?) throws -> Document {
         let payload = try XCTUnwrap(payload)
         return try decoder.decode(Document.self, from: Data(payload.utf8))
-    }
-}
-
-private final class FakeSecurePlainStringStore: SecurePlainStringStoring {
-    let persistsValuesAcrossLaunches: Bool
-
-    var plainValues: [String: String] = [:]
-    var plainGetError: Error?
-    var saveError: Error?
-    var failSaveKeys: Set<String> = []
-
-    private(set) var plainGetAccessModes: [KeychainAccessMode] = []
-    private(set) var plainSaveAccessModes: [KeychainAccessMode] = []
-    private(set) var plainDeleteAccessModes: [KeychainAccessMode] = []
-    private(set) var savedPlainValues: [(key: String, value: String)] = []
-
-    init(
-        plainPayload: String? = nil,
-        plainGetError: Error? = nil,
-        saveError: Error? = nil,
-        persistsValuesAcrossLaunches: Bool = true
-    ) {
-        if let plainPayload {
-            plainValues[AgentPermissionSecureDomain.codex.storageKey] = plainPayload
-        }
-        self.plainGetError = plainGetError
-        self.saveError = saveError
-        self.persistsValuesAcrossLaunches = persistsValuesAcrossLaunches
-    }
-
-    func getPlainValue(for account: SecureStorageAccount, accessMode: KeychainAccessMode) throws -> String? {
-        plainGetAccessModes.append(accessMode)
-        if let plainGetError {
-            throw plainGetError
-        }
-        return plainValues[account.identifier]
-    }
-
-    func savePlainValue(
-        _ value: String,
-        for account: SecureStorageAccount,
-        accessMode: KeychainAccessMode
-    ) throws {
-        plainSaveAccessModes.append(accessMode)
-        if let saveError {
-            throw saveError
-        }
-        if failSaveKeys.contains(account.identifier) {
-            throw KeychainService.KeychainError.invalidData
-        }
-        plainValues[account.identifier] = value
-        savedPlainValues.append((key: account.identifier, value: value))
-    }
-
-    func deletePlainValue(for account: SecureStorageAccount, accessMode: KeychainAccessMode) throws {
-        plainDeleteAccessModes.append(accessMode)
-        plainValues.removeValue(forKey: account.identifier)
     }
 }

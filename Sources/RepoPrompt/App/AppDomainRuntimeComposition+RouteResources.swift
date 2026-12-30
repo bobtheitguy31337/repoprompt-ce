@@ -19,6 +19,9 @@ extension AppDomainRuntimeComposition {
         let key = ObjectIdentifier(runtime)
         if let existing = independentRouteOwners[key]?[descriptor.windowID]?.owner,
            let generation = existing.descriptor?.generation, generation > descriptor.generation { return }
+        if let previous = independentRouteOwners[key]?[descriptor.windowID]?.owner, previous !== owner {
+            previous.runRouteBindings.withdrawStartupCatalog()
+        }
         independentRouteOwners[key, default: [:]][descriptor.windowID] = .init(owner: owner)
     }
 
@@ -26,6 +29,7 @@ extension AppDomainRuntimeComposition {
     func forgetRouteResources(_ owner: MCPHostRouteResources, in runtime: MCPDomainRuntime) {
         let key = ObjectIdentifier(runtime)
         guard independentRouteOwners[key]?[owner.identity.routeID]?.owner === owner else { return }
+        owner.runRouteBindings.withdrawStartupCatalog()
         independentRouteOwners[key]?.removeValue(forKey: owner.identity.routeID)
         if independentRouteOwners[key]?.isEmpty == true { independentRouteOwners.removeValue(forKey: key) }
     }
@@ -34,6 +38,26 @@ extension AppDomainRuntimeComposition {
     @MainActor
     func hasRecordedRouteResources(_ owner: MCPHostRouteResources, in runtime: MCPDomainRuntime) -> Bool {
         independentRouteOwners[ObjectIdentifier(runtime)]?[owner.identity.routeID]?.owner === owner
+    }
+
+    @MainActor
+    func liveIndependentRouteOwners() async -> [MCPHostRouteResources] {
+        let runtime = runtime
+        let key = ObjectIdentifier(runtime)
+        guard let entries = independentRouteOwners[key] else { return [] }
+        for (id, entry) in entries where entry.owner == nil {
+            independentRouteOwners[key]?.removeValue(forKey: id)
+        }
+        guard let remaining = independentRouteOwners[key], !remaining.isEmpty else {
+            independentRouteOwners.removeValue(forKey: key)
+            return []
+        }
+        let descriptors = await runtime.routingCoordinator.windowDescriptors(for: Array(remaining.keys))
+        return descriptors.compactMap { descriptor in
+            guard !descriptor.isClosing, let owner = independentRouteOwners[key]?[descriptor.windowID]?.owner,
+                  !owner.isClosing, owner.descriptor?.generation == descriptor.generation else { return nil }
+            return owner
+        }
     }
 
     /// Resolve only an independently registered route. No window, writer, catalog or admission

@@ -149,7 +149,7 @@ public actor BootstrapSocketMCPTransport: Transport {
     private var messageContinuation: AsyncThrowingStream<Data, Swift.Error>.Continuation
     private nonisolated let ingressGate: BootstrapSocketMCPIngressGate
 
-    private let readQueue = DispatchQueue(label: "com.repoprompt.ce.mcp.cli.socket.read", qos: .userInitiated)
+    private let readQueue = DispatchSerialQueue(label: "com.repoprompt.ce.mcp.cli.socket.read", qos: .userInitiated)
     private var nextReadSourceToken: UInt64 = 0
 
     private struct ReaderIdentity: Hashable {
@@ -317,7 +317,24 @@ public actor BootstrapSocketMCPTransport: Transport {
         }
     }
 
+    /// The dedicated CLI applies a per-phase absolute deadline without changing the relay's
+    /// existing no-progress policy. Disconnect can run once a blocked write reaches this bound.
+    private var writeDeadline: ContinuousClock.Instant?
+
+    func setWriteDeadline(_ deadline: ContinuousClock.Instant?) {
+        writeDeadline = deadline
+    }
+
     private func writeAll(_ data: Data) throws {
+        if let writeDeadline {
+            do {
+                try NonBlockingFDWriter.writeAll(data, to: socketFD, absoluteDeadline: writeDeadline)
+            } catch {
+                closeAfterSendFailure(error)
+                throw error
+            }
+            return
+        }
         do {
             try Self.ensureNonBlocking(fd: socketFD)
         } catch {
@@ -532,7 +549,9 @@ public actor BootstrapSocketMCPTransport: Transport {
         let newReader = NewlineDelimitedSocketReader(
             fd: fd,
             queue: readQueue,
-            logger: log,
+            onReadError: { err in
+                log.error("NewlineDelimitedSocketReader read error: \(err)")
+            },
             onFrame: { [weak self] frame in
                 guard case let .overflow(error) = gate.offer(frame, to: cont) else { return }
                 guard let transport = self else { return }

@@ -939,15 +939,7 @@ package actor CodexAppServerClient {
             }
         }
 
-        stdoutChunkChannel?.finish()
-        stderrChunkChannel?.finish()
-        stdoutConsumerTask?.cancel()
-        stderrConsumerTask?.cancel()
-        activeTransport?.exitObservation?.stderrCapture.finish()
-        stdoutChunkChannel = nil
-        stderrChunkChannel = nil
-        stdoutConsumerTask = nil
-        stderrConsumerTask = nil
+        closeTransportPipes()
 
         for task in timeoutTasks.values {
             task.cancel()
@@ -1135,18 +1127,25 @@ package actor CodexAppServerClient {
         transportTerminationTask = nil
     }
 
-    private func emergencyTerminateTransportForDeinit() {
-        startupAuthorityEpoch &+= 1
-        startupTask?.task.cancel()
-        startupTask = nil
-        stdoutChunkChannel?.finish()
-        stderrChunkChannel?.finish()
+    private func closeTransportPipes() {
         stdoutConsumerTask?.cancel()
         stderrConsumerTask?.cancel()
+        // A preflight failure can leave one or both handles unadopted.
+        if let stdoutChunkChannel { stdoutChunkChannel.close() } else { try? activeTransport?.process.stdout.close() }
+        if let stderrChunkChannel { stderrChunkChannel.close() } else { try? activeTransport?.process.stderr.close() }
+        activeTransport?.process.stdin?.closeFile()
+        activeTransport?.exitObservation?.stderrCapture.finish()
         stdoutChunkChannel = nil
         stderrChunkChannel = nil
         stdoutConsumerTask = nil
         stderrConsumerTask = nil
+    }
+
+    private func emergencyTerminateTransportForDeinit() {
+        startupAuthorityEpoch &+= 1
+        startupTask?.task.cancel()
+        startupTask = nil
+        closeTransportPipes()
         for task in timeoutTasks.values {
             task.cancel()
         }
@@ -1179,11 +1178,7 @@ package actor CodexAppServerClient {
         }
         guard let activeTransport else { return }
         self.activeTransport = nil
-        activeTransport.exitObservation?.stderrCapture.finish()
         let process = activeTransport.process
-        process.stdout.readabilityHandler = nil
-        process.stderr.readabilityHandler = nil
-        process.stdin?.closeFile()
         Task.detached {
             if let observer = activeTransport.exitObservation?.observer {
                 await ProcessTermination.terminateObservedProcessFamily(
@@ -1211,9 +1206,6 @@ package actor CodexAppServerClient {
         }
         guard let activeTransport = terminatingTransport.activeTransport else { return }
         let process = activeTransport.process
-        process.stdout.readabilityHandler = nil
-        process.stderr.readabilityHandler = nil
-        process.stdin?.closeFile()
         let logger: (String) -> Void = config.enableDebugLogging
             ? { print("[CodexAppServer] \($0)") }
             : { _ in }
@@ -1430,13 +1422,18 @@ package actor CodexAppServerClient {
     }
 
     /// A normal return acknowledges a write to the originating transport, not provider action.
-    package func respondToServerRequest(receipt: CodexServerRequestReceipt, result: [String: Any]) throws {
+    package func respondToServerRequest(
+        receipt: CodexServerRequestReceipt,
+        result: [String: Any],
+        respectingCancellation: Bool = false
+    ) throws {
         try validateServerRequestOrigin(receipt)
         let payload: [String: Any] = [
             "id": receipt.requestID.jsonValue,
             "result": result
         ]
-        try sendJSONLine(payload, method: nil)
+        // Provider-request results may contain secure user input.
+        try sendJSONLine(payload, method: nil, logPayload: false, respectingCancellation: respectingCancellation)
     }
 
     package func respondToServerRequestError(
@@ -1747,31 +1744,13 @@ package actor CodexAppServerClient {
         }
     }
 
-    // SEARCH-HELPER: FIFO stdout, FileHandleChunkChannel, readabilityHandler, chunk ordering
-    /// Sets up a FIFO channel + single consumer task for stdout, mirroring Claude's pattern.
-    ///
-    /// Using `FileHandleChunkChannel` ensures chunks are processed in the exact order
-    /// delivered by the OS, avoiding the reordering that occurs when each
-    /// `readabilityHandler` callback spawns an independent `Task`.
-    ///
-    /// Related:
-    /// - FileHandleChunkChannel (FIFO ordering primitive)
-    /// - ClaudeNativeProcessSessionController.startStdoutReader (reference implementation)
+    /// A single consumer preserves byte order across protocol frames.
     private func startStdoutReader(_ handle: FileHandle, generation: UInt64) throws {
         try ReadSourceFDPreflight.validateOpenFD(handle.fileDescriptor, label: "Codex app-server stdout")
         stdoutConsumerTask?.cancel()
-        stdoutConsumerTask = nil
-        let channel = FileHandleChunkChannel()
+        stdoutChunkChannel?.close()
+        let channel = FileHandleChunkChannel(adopting: handle, label: "RepoPrompt.Codex.stdout")
         stdoutChunkChannel = channel
-        handle.readabilityHandler = { readable in
-            let data = readable.availableData
-            if data.isEmpty {
-                channel.finish()
-                readable.readabilityHandler = nil
-            } else {
-                channel.yield(data)
-            }
-        }
         stdoutConsumerTask = Task { [weak self] in
             for await chunk in channel.stream {
                 guard let self else { break }
@@ -1790,19 +1769,10 @@ package actor CodexAppServerClient {
     private func startStderrReader(_ handle: FileHandle, capture: CodexProcessStderrCapture) throws {
         try ReadSourceFDPreflight.validateOpenFD(handle.fileDescriptor, label: "Codex app-server stderr")
         stderrConsumerTask?.cancel()
-        stderrConsumerTask = nil
-        let channel = FileHandleChunkChannel()
+        stderrChunkChannel?.close()
+        let channel = FileHandleChunkChannel(adopting: handle, label: "RepoPrompt.Codex.stderr")
         stderrChunkChannel = channel
         let enableDebugLogging = config.enableDebugLogging
-        handle.readabilityHandler = { readable in
-            let data = readable.availableData
-            if data.isEmpty {
-                channel.finish()
-                readable.readabilityHandler = nil
-            } else {
-                channel.yield(data)
-            }
-        }
         stderrConsumerTask = Task {
             defer { capture.finish() }
             for await chunk in channel.stream {
@@ -2198,13 +2168,15 @@ package actor CodexAppServerClient {
     ///
     /// Related:
     /// - ClaudeNativeProcessSessionController.sendLine (reference atomic write pattern)
-    private func sendJSONLine(_ payload: [String: Any], method: String?) throws {
+    private func sendJSONLine(
+        _ payload: [String: Any], method: String?, logPayload: Bool = true, respectingCancellation: Bool = false
+    ) throws {
         guard let activeTransport, !didTerminateTransport else {
             throw lastTransportFailure ?? ClientError.processNotRunning
         }
         let process = activeTransport.process
         let data = try JSONSerialization.data(withJSONObject: payload, options: [])
-        if config.enableDebugLogging {
+        if config.enableDebugLogging, logPayload {
             if let line = String(data: data, encoding: .utf8) {
                 print("[CodexAppServer] -> \(line)")
             }
@@ -2215,6 +2187,7 @@ package actor CodexAppServerClient {
         var frame = data
         frame.append(0x0A)
         let generation = activeTransport.generation
+        if respectingCancellation { try Task.checkCancellation() }
         do {
             try writeFrameHandler(stdinDescriptor, frame)
         } catch let error as FDWriteError {
@@ -2359,16 +2332,9 @@ package actor CodexAppServerClient {
     }
 
     #if DEBUG
-        package func debugProcessID() -> pid_t? {
-            activeTransport?.process.pid
-        }
 
         package func debugIsProcessRunning() -> Bool {
             activeTransport != nil && !didTerminateTransport
-        }
-
-        package func debugNextRequestID() -> Int {
-            nextRequestID
         }
 
         package func debugTransportGeneration() -> UInt64 {
@@ -2379,28 +2345,8 @@ package actor CodexAppServerClient {
             lastTransportTerminationReason
         }
 
-        package func debugProcessExitObserver() -> ChildProcessExitObserver? {
-            activeTransport?.exitObservation?.observer
-        }
-
-        package func debugDeliverObservedProcessExit(
-            _ outcome: ChildProcessExitObserver.Outcome,
-            observer: ChildProcessExitObserver,
-            generation: UInt64
-        ) async {
-            await handleObservedProcessExit(
-                outcome,
-                observer: observer,
-                generation: generation
-            )
-        }
-
         package static func debugDefaultProcessAppearsAlive(_ process: SpawnedProcess) -> Bool {
             defaultProcessAppearsAlive(process)
-        }
-
-        package func debugTerminalObserverJoinCount() -> Int {
-            terminalObserverJoinCount
         }
 
         package func debugDecodeRecoveryAttempts(generation: UInt64? = nil) -> Int {
@@ -2416,30 +2362,8 @@ package actor CodexAppServerClient {
             handleJSONLine(line, generation: transportGeneration)
         }
 
-        package static func debugMaxDecodeRecoveryAttemptsPerGeneration() -> Int {
-            maxDecodeRecoveryAttemptsPerGeneration
-        }
-
         package func debugPendingRequestCount() -> Int {
             pendingRequests.count
-        }
-
-        package func debugNotificationSubscriberCount() -> Int {
-            notificationContinuations.count
-        }
-
-        package func debugServerRequestSubscriberCount() -> Int {
-            serverRequestContinuations.count
-        }
-
-        package func debugBeginTransportFailure() {
-            let generation = transportGeneration
-            beginTransportTermination(
-                flushStdout: false,
-                expectedGeneration: generation,
-                requestFailure: .processNotRunning,
-                reason: .stdoutEOF
-            )
         }
 
         package func debugTimeoutTaskCount() -> Int {

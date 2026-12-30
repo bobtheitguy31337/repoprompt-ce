@@ -1,18 +1,19 @@
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
+import RepoPromptMCPToolOutput
 import RepoPromptShared
 import SwiftUI
 
 struct ContextBuilderCallCard: View, ContextBuilderLiveCard {
     let item: AgentChatItem
     fileprivate let context: ContextBuilderCardContext
-    @ObservedObject fileprivate var contextBuilderAgentVM: ContextBuilderAgentViewModel
+    fileprivate let contextBuilderAgentVM: ContextBuilderAgentViewModel
     @AgentTranscriptDisclosure("ContextBuilderCallCard") private var isExpanded = false
 
     init(item: AgentChatItem, context: ContextBuilderCardContext) {
         self.item = item
         self.context = context
-        _contextBuilderAgentVM = ObservedObject(wrappedValue: context.contextBuilderAgentVM)
+        contextBuilderAgentVM = context.contextBuilderAgentVM
     }
 
     fileprivate var isActiveCard: Bool {
@@ -66,8 +67,10 @@ struct ContextBuilderCallCard: View, ContextBuilderLiveCard {
             }
         }
         .onAppear {
-            performAgentToolCardExpansionStateUpdateWithoutAnimation {
-                isExpanded = phase == .running || phase == .generatingPlan
+            if phase == .running || phase == .generatingPlan {
+                performAgentToolCardExpansionStateUpdateWithoutAnimation {
+                    isExpanded = true
+                }
             }
         }
         .onChange(of: phase) { _, newPhase in
@@ -77,9 +80,7 @@ struct ContextBuilderCallCard: View, ContextBuilderLiveCard {
                     isExpanded = true
                 }
             case .completed:
-                performAgentToolCardExpansionStateUpdateWithoutAnimation {
-                    isExpanded = false
-                }
+                break
             }
         }
     }
@@ -88,13 +89,13 @@ struct ContextBuilderCallCard: View, ContextBuilderLiveCard {
 struct ContextBuilderResultCard: View, ContextBuilderLiveCard {
     let item: AgentChatItem
     fileprivate let context: ContextBuilderCardContext
-    @ObservedObject fileprivate var contextBuilderAgentVM: ContextBuilderAgentViewModel
+    fileprivate let contextBuilderAgentVM: ContextBuilderAgentViewModel
     @AgentTranscriptDisclosure("ContextBuilderResultCard") private var isExpanded = false
 
     init(item: AgentChatItem, context: ContextBuilderCardContext) {
         self.item = item
         self.context = context
-        _contextBuilderAgentVM = ObservedObject(wrappedValue: context.contextBuilderAgentVM)
+        contextBuilderAgentVM = context.contextBuilderAgentVM
     }
 
     private var dto: ToolResultDTOs.ContextBuilderDTO? {
@@ -184,8 +185,10 @@ struct ContextBuilderResultCard: View, ContextBuilderLiveCard {
             }
         }
         .onAppear {
-            performAgentToolCardExpansionStateUpdateWithoutAnimation {
-                isExpanded = phase == .running || phase == .generatingPlan
+            if phase == .running || phase == .generatingPlan {
+                performAgentToolCardExpansionStateUpdateWithoutAnimation {
+                    isExpanded = true
+                }
             }
         }
         .onChange(of: phase) { _, newPhase in
@@ -195,11 +198,7 @@ struct ContextBuilderResultCard: View, ContextBuilderLiveCard {
                     isExpanded = true
                 }
             case .completed:
-                if isActiveCard {
-                    performAgentToolCardExpansionStateUpdateWithoutAnimation {
-                        isExpanded = false
-                    }
-                }
+                break
             }
         }
     }
@@ -267,7 +266,7 @@ private extension ContextBuilderLiveCard {
 }
 
 private struct ContextBuilderRunDetailsView: View {
-    @ObservedObject var contextBuilderAgentVM: ContextBuilderAgentViewModel
+    let contextBuilderAgentVM: ContextBuilderAgentViewModel
     let tabID: UUID?
     let maxLogEntries: Int
     let showQuestionCard: Bool
@@ -354,7 +353,7 @@ private struct ContextBuilderRunDetailsView: View {
 }
 
 private struct ContextBuilderPlanProgressView: View {
-    @ObservedObject var contextBuilderAgentVM: ContextBuilderAgentViewModel
+    let contextBuilderAgentVM: ContextBuilderAgentViewModel
     let tabID: UUID?
     let followUpLabel: String
     let oracleOpenContext: AgentOracleOpenContext?
