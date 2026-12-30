@@ -2116,6 +2116,7 @@
     {
       "union": "ClientRequest.json",
       "method": "thread/realtime/start",
+      "maySend": ["initialItems"],
       "alwaysSent": [
         "threadId",
         "voiceSessionId",

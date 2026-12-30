@@ -641,6 +641,13 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
                 )
             case .configureTools:
                 return try await configureTools(request, authorizeDispatch: authorizeDispatch, voiceContext: context)
+            case .respond:
+                guard request.questionAnswers != nil, request.secret == nil, request.decision == nil,
+                      request.message == nil, request.answers.isEmpty
+                else {
+                    throw RemoteWorkspaceVoiceError.trustedReviewRequired
+                }
+                return try await respond(request, authorizeDispatch: authorizeDispatch, voiceQuestionsOnly: true)
             case .configureSession, .followUp:
                 try await prepareWorkspaceVoiceChat(
                     workspaceID: workspaceID, sessionID: requiredSessionID(request.sessionID),
@@ -716,7 +723,8 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
 
     private func respond(
         _ request: RemoteCommandRequest,
-        authorizeDispatch: RemoteDispatchAuthorization
+        authorizeDispatch: RemoteDispatchAuthorization,
+        voiceQuestionsOnly: Bool = false
     ) async throws -> RemoteCommandResponse {
         let sessionID = try requiredSessionID(request.sessionID)
         let interactionID = try requiredInteractionID(request.interactionID)
@@ -729,7 +737,8 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
                 host: host,
                 sessionID: sessionID,
                 interactionID: interactionID,
-                authorizeDispatch: authorizeDispatch
+                authorizeDispatch: authorizeDispatch,
+                voiceQuestionsOnly: voiceQuestionsOnly
             )
         }
         let context = try await contextForSession(
@@ -771,6 +780,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
         if let reason = summary?.responseUnavailableReason {
             throw RemoteAgentControlServiceError.commandRejected(reason)
         }
+        try Self.requireVoiceQuestionIfNeeded(voiceQuestionsOnly, interaction: interaction, summary: summary)
         let payload: AgentMCPInteractionResponsePayload
         if let questionAnswers = request.questionAnswers {
             guard let questionnaire = summary?.questionnaire,
@@ -799,7 +809,9 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
             interactionID: interactionID,
             payload: payload,
             command: command,
-            validateResolution: Self.requireRemoteInteractionResolution
+            validateResolution: { resolution in
+                try Self.requireResponseResolution(resolution, voiceQuestionsOnly: voiceQuestionsOnly)
+            }
         )
         return try await response(
             request: request,
@@ -864,6 +876,29 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
             answersByQuestionID: userInput?.buildResponse(from: inputDrafts).answersByQuestionID ?? [:],
             askUserAnswersByQuestionID: questionDrafts
         )
+    }
+
+    private static func requireVoiceQuestionIfNeeded(
+        _ voiceOnly: Bool,
+        interaction: AgentRunMCPSnapshot.Interaction,
+        summary: RemoteInteractionSummary?
+    ) throws {
+        guard voiceOnly else { return }
+        guard interaction.kind == .question || interaction.kind == .userInput,
+              let summary, RemoteWorkspaceVoiceInput.ordinaryQuestionnaire(summary) != nil
+        else { throw RemoteWorkspaceVoiceError.trustedReviewRequired }
+    }
+
+    private static func requireResponseResolution(
+        _ resolution: AgentPendingInteractionResolution, voiceQuestionsOnly: Bool
+    ) throws {
+        if voiceQuestionsOnly {
+            switch resolution {
+            case .askUser, .askUserSkip, .userInput: return
+            default: throw RemoteWorkspaceVoiceError.trustedReviewRequired
+            }
+        }
+        try requireRemoteInteractionResolution(resolution)
     }
 
     static func requireRemoteInteractionResolution(_ resolution: AgentPendingInteractionResolution) throws {
@@ -1214,7 +1249,8 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
         host: AgentSessionRuntimeHost,
         sessionID: UUID,
         interactionID: UUID,
-        authorizeDispatch: RemoteDispatchAuthorization
+        authorizeDispatch: RemoteDispatchAuthorization,
+        voiceQuestionsOnly: Bool
     ) throws -> RemoteCommandResponse {
         let session = writer.session
         guard let interaction = writer.scope.mcp.mcpPendingInteraction(for: session),
@@ -1233,6 +1269,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
         if let reason = summary?.responseUnavailableReason {
             throw RemoteAgentControlServiceError.commandRejected(reason)
         }
+        try Self.requireVoiceQuestionIfNeeded(voiceQuestionsOnly, interaction: interaction, summary: summary)
         let payload: AgentMCPInteractionResponsePayload
         if let questionAnswers = request.questionAnswers {
             guard let questionnaire = summary?.questionnaire,
@@ -1267,7 +1304,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
         let resolution = try interactions.mcpPendingInteractionResolution(
             for: session, kind: interaction.kind, interactionID: interactionID, payload: payload
         )
-        try Self.requireRemoteInteractionResolution(resolution)
+        try Self.requireResponseResolution(resolution, voiceQuestionsOnly: voiceQuestionsOnly)
         try interactions.applyPendingInteractionResolution(resolution, command: command)
         writer.scope.mcp.handleObservedMCPStateChange(for: session)
         return RemoteCommandResponse(
