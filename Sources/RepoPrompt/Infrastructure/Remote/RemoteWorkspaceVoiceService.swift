@@ -29,7 +29,7 @@ struct RemoteWorkspaceVoiceAccess {
     let liveSessions: () -> [RemoteSessionSummary]
     let history: (RemoteHistoryRPCRequest) async throws -> RemoteHistoryPage
     let transcript: (UUID, RemoteTranscriptCursor?) async throws -> RemoteTranscriptPageRecord
-    let dispatch: (RemoteCommandRequest, @escaping () -> Bool) async throws -> RemoteCommandResponse
+    let dispatch: (_ request: RemoteCommandRequest, _ explicitTitle: String?, _ leaseIsValid: @escaping () -> Bool) async throws -> RemoteCommandResponse
     var catalog: @MainActor () async throws -> RemoteCatalogRecord = { .init(workflows: [], agents: []) }
     var browse: @MainActor (RemoteWorkspaceVoiceFileOperation, String?) async throws -> String = { _, _ in
         throw RemoteWorkspaceVoiceError.unavailable

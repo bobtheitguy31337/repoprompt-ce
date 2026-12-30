@@ -426,6 +426,9 @@ import XCTest
                     XCTAssertEqual(firstReply["session_name"] as? String, "Fix independent host naming")
                     let nameAfterFirst = try await Self.canonicalTabName(tabID: defaultTab.id, in: workspace.id, authority: authority)
                     XCTAssertEqual(nameAfterFirst, "Fix independent host naming")
+                    await WorkspaceDiskWriterComposition.processWriter.flush(url: fileURL)
+                    let reloaded = try WorkspaceManagerViewModel.loadWorkspaceFromFile(at: fileURL, scheduleNormalizationWriteback: false)
+                    XCTAssertEqual(reloaded.composeTabs.first { $0.id == defaultTab.id }?.name, "Fix independent host naming")
                     XCTAssertEqual(outbound(defaultSession, dispatch), input, "A renamed tab adds zero bytes")
                     if provider == .codexExec {
                         var claim: AgentSessionLinkOutboundPromptClaim?

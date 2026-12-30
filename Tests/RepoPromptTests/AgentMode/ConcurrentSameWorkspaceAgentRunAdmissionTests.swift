@@ -1403,6 +1403,56 @@ import XCTest
             XCTAssertEqual(original.tree, first.path)
         }
 
+        func testVoiceAndDesktopShareDefaultTitleAtDurableAdmission() async throws {
+            let fixture = try await DurableAgentAdmissionFixture.make()
+            trackCleanup { await fixture.cleanup() }
+            let manager = fixture.window.workspaceManager
+            let workspace = try XCTUnwrap(manager.activeWorkspace)
+            let workspaceIndex = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == fixture.workspaceID })
+            let desktopTab = try XCTUnwrap(fixture.window.promptManager.makeComposeTab(
+                for: .blank, explicitName: nil, workspaceIndex: workspaceIndex, manager: manager
+            ))
+            XCTAssertTrue(desktopTab.hasDefaultName)
+            let originalIDs = Set(workspace.composeTabs.map(\.id))
+            let service = WindowRemoteAgentControlService(windowStatesManager: WindowStatesManager.shared)
+            let request = RemoteCommandRequest(
+                operation: .startRun, workspaceID: fixture.workspaceID.uuidString,
+                message: "Investigate the missing search results", modelID: "unavailable-model-\(UUID())"
+            )
+            let vm = fixture.window.agentModeViewModel
+            var savedTabs: [ComposeTabState] = []
+            vm.test_setAfterDurableChildTabCreation {
+                do {
+                    let saved = try WorkspaceManagerViewModel.loadWorkspaceFromFile(
+                        at: fixture.workspaceFileURL, scheduleNormalizationWriteback: false
+                    )
+                    XCTAssertEqual(saved.composeTabs.filter { originalIDs.contains($0.id) }.map(\.name), workspace.composeTabs.map(\.name))
+                    let newTabs = saved.composeTabs.filter { !originalIDs.contains($0.id) }
+                    XCTAssertEqual(newTabs.count, 1)
+                    savedTabs.append(try XCTUnwrap(newTabs.first))
+                } catch {
+                    XCTFail("Could not reload the admitted voice tab: \(error)")
+                }
+            }
+            defer { vm.test_setAfterDurableChildTabCreation(nil) }
+
+            // Inspect the durable carrier, then reject model selection before any live provider runs.
+            for explicitTitle in [nil, "Search   Regression"] as [String?] {
+                do {
+                    _ = try await service.dispatchWorkspaceVoiceCommand(
+                        request, workspaceID: fixture.workspaceID, explicitTitle: explicitTitle, authorizeRequest: {}
+                    )
+                    XCTFail("The fixture must not dispatch a provider with an unavailable model.")
+                } catch RemoteAgentControlServiceError.commandRejected {
+                    // Provider/model selection is deliberately unavailable.
+                }
+            }
+            XCTAssertEqual(savedTabs.map(\.name), [desktopTab.name, "Search Regression"])
+            XCTAssertEqual(savedTabs.map(\.hasDefaultName), [true, false])
+            XCTAssertEqual(savedTabs.compactMap(\.activeAgentSessionID).count, 2)
+            XCTAssertEqual(manager.activeWorkspace?.composeTabs.map(\.id), workspace.composeTabs.map(\.id))
+        }
+
         func testRemoteFollowUpUsesLiveOwnerWithEarlierWorkspaceReplica() async throws {
             let fixture = try await DurableAgentAdmissionFixture.make()
             trackCleanup { await fixture.cleanup() }

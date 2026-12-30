@@ -225,7 +225,8 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
         workflow: AgentWorkflowDefinition?,
         files: [RemoteAttachmentUploads.File],
         authorizeDispatch: @escaping RemoteDispatchAuthorization,
-        voiceContext: WindowContext? = nil
+        voiceContext: WindowContext? = nil,
+        explicitVoiceTitle: String? = nil
     ) async throws -> RemoteCommandResponse {
         let workspaceID = try parseWorkspaceID(request.workspaceID)
         let message = try requiredMessage(request.message, allowsEmpty: !files.isEmpty)
@@ -238,11 +239,13 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
         if case let .unavailable(reason) = AgentWorkflowAvailability.current(workflow) {
             throw RemoteAgentControlServiceError.commandRejected(reason.message)
         }
+        // Like a new desktop tab, an untitled voice chat needs a default T-number
+        // so the provider can title it via set_status using the first task.
         let target = try await context.agentMode.mcpResolveOrCreateSessionTarget(
             tabID: nil,
             sessionID: nil,
             createIfNeeded: true,
-            sessionName: voiceContext == nil ? "Remote run" : "Voice run",
+            sessionName: voiceContext == nil ? "Remote run" : explicitVoiceTitle.map(AgentSession.validatedName),
             expectedWorkspaceID: workspaceID
         )
 
@@ -582,6 +585,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
     func dispatchWorkspaceVoiceCommand(
         _ request: RemoteCommandRequest,
         workspaceID: UUID,
+        explicitTitle: String? = nil,
         authorizeRequest: @escaping RemoteDispatchAuthorization
     ) async throws -> RemoteCommandResponse {
         try authorizeRequest()
@@ -631,7 +635,10 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
         do {
             switch request.operation {
             case .startRun:
-                return try await start(request, workflow: resolveStartWorkflow(request.workflowID), files: [], authorizeDispatch: authorizeDispatch, voiceContext: context)
+                return try await start(
+                    request, workflow: resolveStartWorkflow(request.workflowID), files: [],
+                    authorizeDispatch: authorizeDispatch, voiceContext: context, explicitVoiceTitle: explicitTitle
+                )
             case .configureTools:
                 return try await configureTools(request, authorizeDispatch: authorizeDispatch, voiceContext: context)
             case .configureSession, .followUp:

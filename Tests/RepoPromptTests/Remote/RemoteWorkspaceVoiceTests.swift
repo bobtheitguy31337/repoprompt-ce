@@ -92,7 +92,8 @@ final class RemoteWorkspaceVoiceTests: XCTestCase {
                 reads.append(id)
                 return .init(sessionID: id, items: [])
             },
-            dispatch: { request, authorized in
+            dispatch: { request, explicitTitle, authorized in
+                XCTAssertNil(explicitTitle)
                 let id = try XCTUnwrap(request.sessionID)
                 XCTAssertEqual(request.operation, .followUp)
                 XCTAssertEqual(request.message, "Run the regression test.")
@@ -131,6 +132,7 @@ final class RemoteWorkspaceVoiceTests: XCTestCase {
         let workspaceID = UUID()
         let newChatID = UUID()
         var starts: [String] = []
+        var titles: [String?] = []
         let access = RemoteWorkspaceVoiceAccess(
             workspaceID: workspaceID,
             name: "Garden Notes",
@@ -141,7 +143,8 @@ final class RemoteWorkspaceVoiceTests: XCTestCase {
                 return .init(entries: [], workspaceID: workspaceID)
             },
             transcript: { id, _ in .init(sessionID: id, items: []) },
-            dispatch: { request, authorized in
+            dispatch: { request, explicitTitle, authorized in
+                titles.append(explicitTitle)
                 XCTAssertNil(request.sessionID)
                 XCTAssertEqual(request.operation, .startRun)
                 XCTAssertEqual(request.modelID, "gpt-6-astra")
@@ -160,6 +163,10 @@ final class RemoteWorkspaceVoiceTests: XCTestCase {
             "message": .string("  Review my changes.  "), "model_id": .string("gpt-6-astra"), "effort": .string("high")
         ])
         XCTAssertTrue(reply.contains(newChatID.uuidString))
+        _ = try await tools.execute("start_chat", arguments: [
+            "message": .string("Review my changes."), "title": .string("  Review notes  "),
+            "model_id": .string("gpt-6-astra"), "effort": .string("high")
+        ])
         do {
             _ = try await tools.execute("start_chat", arguments: [:])
             XCTFail("A new chat needs a first instruction.")
@@ -173,7 +180,8 @@ final class RemoteWorkspaceVoiceTests: XCTestCase {
         } catch RemoteWorkspaceVoiceError.unavailable {
             // Expected.
         }
-        XCTAssertEqual(starts, ["Review my changes."])
+        XCTAssertEqual(starts, ["Review my changes.", "Review my changes."])
+        XCTAssertEqual(titles, [nil, "Review notes"])
     }
 
     func testNewCallFromPairedPhoneReplacesItsPreviousCall() throws {
@@ -187,7 +195,7 @@ final class RemoteWorkspaceVoiceTests: XCTestCase {
             liveSessions: { [] },
             history: { _ in .init(entries: [], workspaceID: workspaceID) },
             transcript: { id, _ in .init(sessionID: id, items: []) },
-            dispatch: { _, _ in throw RemoteWorkspaceVoiceError.unavailable }
+            dispatch: { _, _, _ in throw RemoteWorkspaceVoiceError.unavailable }
         )
         func request(
             _ action: RemoteWorkspaceVoiceRequest.Action, id: UUID, peer: String = "paired-phone",
@@ -307,7 +315,7 @@ final class RemoteWorkspaceVoiceTests: XCTestCase {
                     return .init(entries: [entry], workspaceID: workspaceID)
                 },
                 transcript: { id, _ in .init(sessionID: id, items: []) },
-                dispatch: { request, _ in
+                dispatch: { request, _, _ in
                     requests.append(request)
                     return .init(
                         commandID: request.commandID, accepted: true, workspaceID: workspaceID.uuidString, sessionID: chatID,
@@ -339,7 +347,7 @@ final class RemoteWorkspaceVoiceTests: XCTestCase {
             workspaceID: workspaceID, name: "Garden Notes", isAuthorized: { true }, liveSessions: { [] },
             history: { _ in .init(entries: [], workspaceID: workspaceID) },
             transcript: { id, _ in .init(sessionID: id, items: []) },
-            dispatch: { request, _ in
+            dispatch: { request, _, _ in
                 requests.append(request)
                 return .init(
                     commandID: request.commandID, accepted: true, workspaceID: workspaceID.uuidString,

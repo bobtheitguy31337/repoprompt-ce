@@ -46,7 +46,7 @@ struct RemoteWorkspaceVoiceChatTools {
             let response = try await dispatch(.init(
                 operation: .startRun, workspaceID: workspace.workspaceID.uuidString, message: requiredMessage(string("message")),
                 agentID: string("agent_id"), modelID: string("model_id"), reasoningEffort: string("effort")
-            ))
+            ), explicitTitle: string("title"))
             return try commandResult(response)
 
         case "read_chat", "send_to_chat", "configure_chat":
@@ -88,9 +88,9 @@ struct RemoteWorkspaceVoiceChatTools {
         return text
     }
 
-    private func dispatch(_ request: RemoteCommandRequest) async throws -> RemoteCommandResponse {
+    private func dispatch(_ request: RemoteCommandRequest, explicitTitle: String? = nil) async throws -> RemoteCommandResponse {
         try requireAccess()
-        let response = try await workspace.dispatch(request, leaseIsValid)
+        let response = try await workspace.dispatch(request, explicitTitle, leaseIsValid)
         try requireAccess()
         guard response.accepted,
               response.workspaceID.flatMap(UUID.init(uuidString:)) == workspace.workspaceID,
@@ -297,7 +297,10 @@ struct RemoteWorkspaceVoiceChatTools {
             "effort": "Optional exact reasoning effort ID supported by the selected model."
         ]
         let sending = selection.merging(["chat_id": chatReference, "message": "The caller's instruction."]) { _, field in field }
-        let starting = selection.merging(["message": "The caller's first instruction for the chat."]) { _, field in field }
+        let starting = selection.merging([
+            "message": "The caller's full first task and relevant details. Omit call-routing chatter and instructions to name the chat itself.",
+            "title": "Only supply a name explicitly requested for the chat itself. Otherwise the chat names itself from the task."
+        ]) { _, field in field }
         let configuring = selection.merging(["chat_id": chatReference]) { _, field in field }
         return [
             tool("list_chats", "Find running and saved chats in this workspace. Omit query for a recent activity briefing.", fields: [

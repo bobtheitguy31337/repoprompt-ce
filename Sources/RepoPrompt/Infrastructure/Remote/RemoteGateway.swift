@@ -639,12 +639,14 @@ final class RemoteGatewayController: NSObject {
                     limit: 12, includeDetails: false
                 )
             },
-            dispatch: { [weak self] request, leaseIsValid in
+            dispatch: { [weak self] request, explicitTitle, leaseIsValid in
                 guard let self, isAuthorized(), leaseIsValid(), let controlService = controlService(for: deviceID) else {
                     throw RemoteWorkspaceVoiceError.unavailable
                 }
                 let required = RemoteGatewayRequestRouter.requiredAuthority(for: request.operation)
-                return try await controlService.dispatchWorkspaceVoiceCommand(request, workspaceID: workspaceID) {
+                return try await controlService.dispatchWorkspaceVoiceCommand(
+                    request, workspaceID: workspaceID, explicitTitle: explicitTitle
+                ) {
                     try Task.checkCancellation()
                     guard isAuthorized(), leaseIsValid() else { throw RemoteWorkspaceVoiceError.unavailable }
                     guard self.authorizationState.allows(required) else {
