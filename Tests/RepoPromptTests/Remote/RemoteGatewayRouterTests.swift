@@ -2453,6 +2453,91 @@ final class RemoteProducerParityTests: XCTestCase {
         XCTAssertFalse(descriptors.contains { $0.displayName == "Director" })
     }
 
+    func testGeneratedImageIsInlineAndReadableInRemoteTranscript() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = AgentSessionAttachmentStore(agentSessionsFolder: directory)
+        let sessionID = UUID()
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+        let media = try await AgentSessionDataService().storeGeneratedCodexImage(
+            id: UUID(), sessionID: sessionID, savedPath: nil, inlineResult: png, codexHome: directory, store: store
+        )
+        let agentMode = AgentModeViewModel(
+            testWindowID: -994, testWorkspacePath: directory.path,
+            codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("No provider is needed") },
+            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+            mcpServerEnabler: { true }
+        )
+        agentMode.sessionAttachmentsRootOverride = { store.rootURL }
+        let session = AgentModeViewModel.TabSession(tabID: UUID())
+        let manager = AgentSessionLinkEndpointTestSupport.installWorkspace(
+            on: agentMode, tabID: session.tabID, name: "Remote generated image"
+        )
+        agentMode.test_installLiveSession(session)
+        _ = try XCTUnwrap(agentMode.test_installPersistentSessionBinding(sessionID: sessionID, on: session))
+        let image = AgentChatItem.assistantInline("", sequenceIndex: 1, generatedMedia: media)
+        let answer = AgentChatItem.assistant("Meet Super Mutt.", sequenceIndex: 2)
+        session.setItemsSilently([.user("Draw a dog"), image, answer], reason: .testOverride)
+        session.transcript = AgentTranscriptIO.buildTranscript(from: session.items, compact: false)
+        let service = WindowRemoteReadService(contexts: [(agentMode, manager)])
+        let page = try await service.transcript(
+            sessionID: sessionID, paging: .recentBackward(before: nil), limit: 20, includeDetails: false
+        )
+        let row = try XCTUnwrap(page.items.first { $0.id == image.id })
+        XCTAssertEqual(row.semanticKind, .assistantPreamble)
+        XCTAssertEqual(page.items.last?.id, answer.id)
+        XCTAssertEqual(row.attachments, [.init(id: media.id, name: "Generated image", isImage: true)])
+        XCTAssertFalse(try String(decoding: JSONEncoder().encode(row), as: UTF8.self).contains(directory.lastPathComponent))
+
+        let thumbnail = try await service.imageAttachment(.init(
+            sessionID: sessionID, itemID: row.id, attachmentID: media.id, variant: .thumbnail
+        ))
+        XCTAssertTrue(thumbnail.bytes.starts(with: [0xFF, 0xD8]))
+        let original = try await service.imageAttachment(.init(
+            sessionID: sessionID, itemID: row.id, attachmentID: media.id, variant: .original
+        ))
+        XCTAssertEqual(original.bytes, Data(base64Encoded: png))
+        XCTAssertNil(WindowRemoteReadService.imageAttachment(
+            in: session.transcript,
+            request: .init(sessionID: sessionID, itemID: answer.id, attachmentID: media.id, variant: .original)
+        ))
+    }
+
+    func testSavedGeneratedImageStaysVisibleAndNeverReadsOutsideItsSession() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = AgentSessionAttachmentStore(rootURL: root)
+        let sessionID = UUID()
+        let folder = store.sessionFolderURL(sessionID: sessionID).appendingPathComponent("generated")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let id = UUID()
+        let file = folder.appendingPathComponent(id.uuidString).appendingPathExtension("png")
+        let media = AgentGeneratedMediaReference(id: id, kind: .image, fileURL: file)
+        let image = AgentChatItem.assistantInline("", sequenceIndex: 1, generatedMedia: media)
+        let transcript = AgentTranscriptIO.buildTranscript(from: [.user("Draw"), image], compact: false)
+        let saved = try JSONDecoder().decode(AgentTranscript.self, from: JSONEncoder().encode(transcript))
+        let row = try XCTUnwrap(WindowRemoteReadService.project(transcript: saved, includeDetails: true).first { $0.id == image.id })
+        XCTAssertEqual(row.attachments?.first?.id, id)
+        XCTAssertNotEqual(row.semanticKind, .compactActivity)
+        let request = RemoteImageAttachmentRequest(sessionID: sessionID, itemID: row.id, attachmentID: id, variant: .original)
+        let reference = try XCTUnwrap(WindowRemoteReadService.imageAttachment(in: saved, request: request))
+        func owned(_ session: UUID) -> URL? {
+            WindowRemoteReadService.ownedImageURL(attachment: reference, sessionID: session, retainedRoot: root, workspaceDirectory: nil)
+        }
+        try Data([1]).write(to: file)
+        XCTAssertEqual(owned(sessionID)?.path, file.path)
+        XCTAssertNil(owned(UUID()))
+        let outside = root.appendingPathComponent("outside.png")
+        try FileManager.default.moveItem(at: file, to: outside)
+        XCTAssertNil(owned(sessionID))
+        try FileManager.default.createSymbolicLink(at: file, withDestinationURL: outside)
+        XCTAssertNil(owned(sessionID))
+        try FileManager.default.removeItem(at: folder)
+        try FileManager.default.moveItem(at: outside, to: root.appendingPathComponent(file.lastPathComponent))
+        try FileManager.default.createSymbolicLink(at: folder, withDestinationURL: root)
+        XCTAssertNil(owned(sessionID))
+    }
+
     func testImageDownloadIsScopedToTranscriptAndRejectsReplacedFile() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("remote-image-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }

@@ -275,16 +275,42 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         )
     }
 
-    private static func imageAttachments(in transcript: AgentTranscript, itemID: UUID) -> [AgentFileAttachment] {
-        for turn in transcript.turns {
-            if let request = turn.request, request.id == itemID {
-                return request.attachments
-            }
-            if let activity = turn.allActivities.first(where: { $0.id == itemID }) {
-                return activity.attachments
+    enum TranscriptAttachment {
+        case file(AgentFileAttachment)
+        case generatedImage(AgentGeneratedMediaReference)
+
+        var id: UUID {
+            switch self {
+            case let .file(file): file.id
+            case let .generatedImage(media): media.id
             }
         }
-        return []
+
+        var isImage: Bool {
+            switch self {
+            case let .file(file): file.kind == .image
+            case .generatedImage: true
+            }
+        }
+    }
+
+    /// Projection and download authorization must agree on the same bounded list and IDs.
+    private static func transcriptAttachments(
+        _ files: [AgentFileAttachment], generatedImage: AgentGeneratedMediaReference? = nil
+    ) -> [TranscriptAttachment] {
+        var result: [TranscriptAttachment] = []
+        if let generatedImage { result.append(.generatedImage(generatedImage)) }
+        for file in files.prefix(RemoteAttachmentLimits.maxCount) where file.id != generatedImage?.id {
+            guard result.count < RemoteAttachmentLimits.maxCount else { break }
+            result.append(.file(file))
+        }
+        return result
+    }
+
+    private static func generatedImage(for activity: AgentTranscriptActivity) -> AgentGeneratedMediaReference? {
+        guard activity.role == .assistant, activity.toolExecution == nil,
+              let media = activity.generatedMedia, media.kind == .image else { return nil }
+        return media
     }
 
     private struct ImageReadTarget {
@@ -432,10 +458,33 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         throw RemoteImageReadError.unavailable
     }
 
-    static func imageAttachment(in transcript: AgentTranscript, request: RemoteImageAttachmentRequest) -> AgentFileAttachment? {
-        imageAttachments(in: transcript, itemID: request.itemID)
-            .prefix(RemoteAttachmentLimits.maxCount)
-            .first { $0.kind == .image && $0.id == request.attachmentID }
+    static func imageAttachment(in transcript: AgentTranscript, request: RemoteImageAttachmentRequest) -> TranscriptAttachment? {
+        for turn in transcript.turns {
+            let attachments: [TranscriptAttachment]
+            if let anchor = turn.request, anchor.id == request.itemID {
+                attachments = transcriptAttachments(anchor.attachments)
+            } else if let activity = turn.allActivities.first(where: { $0.id == request.itemID }) {
+                attachments = transcriptAttachments(activity.attachments, generatedImage: generatedImage(for: activity))
+            } else {
+                continue
+            }
+            return attachments.first { $0.isImage && $0.id == request.attachmentID }
+        }
+        return nil
+    }
+
+    static func ownedImageURL(
+        attachment: TranscriptAttachment, sessionID: UUID, retainedRoot: URL?, workspaceDirectory: URL?
+    ) -> URL? {
+        switch attachment {
+        case let .generatedImage(media):
+            guard let retainedRoot else { return nil }
+            return AgentSessionMediaStorage.locateGeneratedImage(
+                media, sessionID: sessionID, store: AgentSessionAttachmentStore(rootURL: retainedRoot)
+            )
+        case let .file(file):
+            return ownedImageURL(attachment: file, sessionID: sessionID, retainedRoot: retainedRoot, workspaceDirectory: workspaceDirectory)
+        }
     }
 
     static func ownedImageURL(
@@ -892,7 +941,7 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
             detailAvailable: hasDetail(for: activity),
             detailText: questionExchange == nil && diff == nil ? detail.map(renderDetail) : nil,
             detail: detail,
-            attachments: projectAttachments(activity.attachments),
+            attachments: projectAttachments(activity.attachments, generatedImage: generatedImage(for: activity)),
             diffSummary: diff?.summary
         )
     }
@@ -1179,15 +1228,21 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         return "+\(additions) −\(deletions) lines"
     }
 
-    private static func projectAttachments(_ attachments: [AgentFileAttachment]) -> [RemoteTranscriptAttachment]? {
+    private static func projectAttachments(
+        _ files: [AgentFileAttachment], generatedImage: AgentGeneratedMediaReference? = nil
+    ) -> [RemoteTranscriptAttachment]? {
+        let attachments = transcriptAttachments(files, generatedImage: generatedImage)
         guard !attachments.isEmpty else { return nil }
-        return attachments.prefix(RemoteAttachmentLimits.maxCount).map { attachment in
-            let name = attachment.facts.fileName
-            return RemoteTranscriptAttachment(
-                id: attachment.id,
-                name: name.isEmpty ? "Attachment" : sanitizeDetailText(String(name.prefix(200))),
-                isImage: attachment.kind == .image
-            )
+        return attachments.map { attachment in
+            let name: String
+            switch attachment {
+            case let .file(file):
+                let fileName = file.facts.fileName
+                name = fileName.isEmpty ? "Attachment" : sanitizeDetailText(String(fileName.prefix(200)))
+            case .generatedImage:
+                name = "Generated image"
+            }
+            return RemoteTranscriptAttachment(id: attachment.id, name: name, isImage: attachment.isImage)
         }
     }
 
@@ -1207,7 +1262,7 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
             return .assistantAnswer
         }
         if activity.role == .assistant,
-           AgentDisplayableText.hasDisplayableBody(activity.text)
+           generatedImage(for: activity) != nil || AgentDisplayableText.hasDisplayableBody(activity.text)
         {
             return activity.isSubstantiveAssistant ? .assistantAnswer : .assistantPreamble
         }

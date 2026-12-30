@@ -19,6 +19,35 @@ package enum AgentSessionMediaStorage {
     private static let maximumImageBytes = 32 * 1024 * 1024
     private static let maximumEncodedBytes = 4 * ((maximumImageBytes + 2) / 3)
 
+    private static let imageExtensions = [
+        "public.png": "png", "com.compuserve.gif": "gif",
+        "public.jpeg": "jpg", "org.webmproject.webp": "webp"
+    ]
+
+    private static func generatedFolder(in sessionFolder: URL) -> URL {
+        sessionFolder.appendingPathComponent("generated", isDirectory: true)
+    }
+
+    /// Resolve from the current session store, never from a path supplied by a transcript.
+    package static func locateGeneratedImage(
+        _ media: AgentGeneratedMediaReference, sessionID: UUID, store: AgentSessionAttachmentStore
+    ) -> URL? {
+        let ext = media.fileURL.pathExtension
+        guard media.kind == .image, imageExtensions.values.contains(ext) else { return nil }
+        let session = store.sessionFolderURL(sessionID: sessionID)
+        let folder = generatedFolder(in: session)
+        let candidate = folder.appendingPathComponent(media.id.uuidString).appendingPathExtension(ext)
+        for directory in [store.rootURL, session, folder] {
+            guard let values = try? directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                  values.isDirectory == true, values.isSymbolicLink == false
+            else { return nil }
+        }
+        guard let values = try? candidate.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              values.isRegularFile == true, values.isSymbolicLink == false
+        else { return nil }
+        return candidate
+    }
+
     static func storeCodexImage(
         id: UUID,
         savedPath: String?,
@@ -35,10 +64,6 @@ package enum AgentSessionMediaStorage {
         guard let data = savedImage ?? inlineImage() else {
             throw Error.imageUnavailable
         }
-        let imageExtensions = [
-            "public.png": "png", "com.compuserve.gif": "gif",
-            "public.jpeg": "jpg", "org.webmproject.webp": "webp"
-        ]
         guard data.count <= maximumImageBytes,
               let image = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               let type = CGImageSourceGetType(image),
@@ -52,7 +77,7 @@ package enum AgentSessionMediaStorage {
         let sessionFolder = store.sessionFolderURL(sessionID: sessionID)
         // Share the existing session deletion and orphan cleanup without putting generated
         // originals in the composer attachment eviction pool.
-        let folder = sessionFolder.appendingPathComponent("generated", isDirectory: true)
+        let folder = generatedFolder(in: sessionFolder)
         for directory in [store.rootURL, sessionFolder, folder] {
             let values = try? directory.resourceValues(forKeys: [.isSymbolicLinkKey])
             guard values?.isSymbolicLink != true else { throw Error.imageUnavailable }
