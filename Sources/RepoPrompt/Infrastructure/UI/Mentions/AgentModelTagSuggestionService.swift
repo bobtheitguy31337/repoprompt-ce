@@ -204,7 +204,8 @@ enum AgentModelTagSnapshotBuilder {
         switch providerType {
         case .claudeCode, .codex, .openCode, .cursor, .grokBuild, .antigravity, .devin:
             true
-        case .anthropic, .openAI, .ollama, .azure, .openRouter, .gemini, .deepseek, .customProvider, .fireworks, .grok, .groq, .zAI:
+        // Copilot offers text inference for Oracle without a corresponding Agent Mode entry.
+        case .anthropic, .openAI, .ollama, .azure, .openRouter, .gemini, .deepseek, .customProvider, .fireworks, .grok, .groq, .zAI, .githubCopilot:
             false
         }
     }
@@ -230,6 +231,7 @@ enum AgentModelTagSnapshotBuilder {
         case .grokBuild: "grokBuild"
         case .antigravity: "antigravity"
         case .devin: "devin"
+        case .githubCopilot: "githubCopilot"
         }
     }
 

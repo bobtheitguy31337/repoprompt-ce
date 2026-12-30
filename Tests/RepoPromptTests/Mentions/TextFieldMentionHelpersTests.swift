@@ -612,6 +612,7 @@ final class AgentModelTagSuggestionServiceTests: XCTestCase {
             oracleModels: [
                 .claudeCodeOpus, // CLI provider: must be skipped to prevent duplicate CLI entries
                 .gpt54High, // Direct OpenAI API model: must be included
+                .githubCopilotDefault,
                 .gemini3FlashPreview // Unavailable in this fixture: must be filtered out
             ],
             isOracleModelAvailable: { model in
@@ -624,7 +625,8 @@ final class AgentModelTagSuggestionServiceTests: XCTestCase {
             [
                 "claudeCode:opus",
                 "grokBuild:claude-opus-4-6",
-                "openAI:gpt-5.4-high"
+                "openAI:gpt-5.4-high",
+                "githubCopilot:\(AIModel.githubCopilotDefault.rawValue)"
             ]
         )
         XCTAssertEqual(built[0].isActiveProvider, true)
