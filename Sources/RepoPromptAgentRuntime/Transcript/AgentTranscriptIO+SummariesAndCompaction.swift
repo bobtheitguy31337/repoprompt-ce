@@ -192,7 +192,7 @@ extension AgentTranscriptIO {
             AgentTranscriptDebugInstrumentation.emitSummaryTraversal(.init(phase: "span-summary", turnID: turn.id, activityCount: span.activities.count))
         #endif
         var canonical = SummaryInputs()
-        for activity in span.activities where activity.id != turn.conclusionActivityID {
+        for activity in span.activities where activity.generatedMedia == nil && activity.id != turn.conclusionActivityID {
             canonical.append(activity, conclusionID: turn.conclusionActivityID)
         }
         return collapsedSummary(canonical)
@@ -1042,12 +1042,12 @@ package enum AgentTranscriptCompactor {
                 span.collapsedSummary = AgentTranscriptIO.buildCollapsedSummary(for: span, in: turn)
             }
             let conclusionID = turn.conclusionActivityID
-            span.activities = span.activities.filter { $0.id == conclusionID }
+            span.activities = span.activities.filter { $0.id == conclusionID || $0.generatedMedia != nil }
         case .archived:
             span.fullRenderGroupedHistoryCache = nil
             span.collapsedSummary = nil
             let conclusionID = turn.conclusionActivityID
-            span.activities = span.activities.filter { $0.id == conclusionID }
+            span.activities = span.activities.filter { $0.id == conclusionID || $0.generatedMedia != nil }
         }
     }
 

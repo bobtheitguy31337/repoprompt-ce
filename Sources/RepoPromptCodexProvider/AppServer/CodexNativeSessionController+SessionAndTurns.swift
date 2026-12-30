@@ -1117,6 +1117,7 @@ package extension CodexNativeSessionController {
         // Cancelling a stream task alone does not stop its in-flight handler.
         try? await eventHandlingMutex.withLockIgnoringCancellation {
             assistantEmittedTextByTurnID.removeAll(keepingCapacity: false)
+            startedImageGenerationScopes.removeAll(keepingCapacity: false)
             completedCanonicalItemScopes.removeAll(keepingCapacity: false)
             completedCanonicalItemScopeOrder.removeAll(keepingCapacity: false)
             canonicalAssistantCompletionTurnIDs.removeAll(keepingCapacity: false)
@@ -1167,6 +1168,7 @@ package extension CodexNativeSessionController {
         activeTurnOrder = snapshot.activeTurnIDs
         activeTurnIDsWithObservedActivity = Set(snapshot.activeTurnIDs)
         assistantEmittedTextByTurnID.removeAll(keepingCapacity: true)
+        startedImageGenerationScopes.removeAll(keepingCapacity: true)
         completedCanonicalItemScopes.removeAll(keepingCapacity: true)
         completedCanonicalItemScopeOrder.removeAll(keepingCapacity: true)
         canonicalAssistantCompletionTurnIDs.removeAll(keepingCapacity: true)

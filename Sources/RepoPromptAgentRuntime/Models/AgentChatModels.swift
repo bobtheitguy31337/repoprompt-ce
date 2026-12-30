@@ -204,6 +204,24 @@ package enum AgentToolArgumentPersistencePolicy {
     }
 }
 
+public struct AgentGeneratedMediaReference: Codable, Sendable, Equatable, Identifiable {
+    public enum Kind: String, Codable, Sendable {
+        case image
+        case audio
+        case video
+    }
+
+    public let id: UUID
+    public let kind: Kind
+    public let fileURL: URL
+
+    public init(id: UUID = UUID(), kind: Kind, fileURL: URL) {
+        self.id = id
+        self.kind = kind
+        self.fileURL = fileURL
+    }
+}
+
 /// A single item in an agent chat transcript (user message, assistant message, tool call, etc.)
 public struct AgentChatItem: Codable, Identifiable, Sendable, Equatable {
     public let id: UUID
@@ -217,6 +235,9 @@ public struct AgentChatItem: Codable, Identifiable, Sendable, Equatable {
 
     /// Tagged file attachments (@ mentioned files) for this user turn
     public var taggedFileAttachments: [AgentTaggedFileAttachment]
+
+    /// App-managed media produced by the assistant.
+    public var generatedMedia: AgentGeneratedMediaReference?
 
     /// Tool metadata (for toolCall/toolResult kinds)
     public var toolName: String? {
@@ -315,7 +336,8 @@ public struct AgentChatItem: Codable, Identifiable, Sendable, Equatable {
         externalInputMetadata: AgentExternalInputMetadata? = nil,
         dispatchedProviderText: String? = nil,
         laneUpdateDisplayAttribution: AgentLaneUpdateDisplayAttribution? = nil,
-        recoveryDiagnostic: AgentTranscriptRecoveryDiagnostic? = nil
+        recoveryDiagnostic: AgentTranscriptRecoveryDiagnostic? = nil,
+        generatedMedia: AgentGeneratedMediaReference? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -323,6 +345,7 @@ public struct AgentChatItem: Codable, Identifiable, Sendable, Equatable {
         self.text = text
         self.attachments = attachments
         self.taggedFileAttachments = taggedFileAttachments
+        self.generatedMedia = generatedMedia
         self.toolName = AgentToolNamePolicy.accepted(toolName)
         self.toolInvocationID = toolInvocationID
         self.toolArgsJSON = AgentToolArgumentPersistencePolicy.sanitizedArgsJSON(
@@ -354,7 +377,7 @@ public struct AgentChatItem: Codable, Identifiable, Sendable, Equatable {
     // MARK: - Codable (backwards-compatible decoding for new fields)
 
     private enum CodingKeys: String, CodingKey {
-        case id, timestamp, kind, text, attachments, taggedFileAttachments
+        case id, timestamp, kind, text, attachments, taggedFileAttachments, generatedMedia
         case toolName, toolInvocationID, toolArgsJSON, toolResultJSON, toolIsError
         case reasoning, sequenceIndex, isStreaming, workflow, codexGoalMode, isLocalControlPlaneEcho
         case userInputOrigin
@@ -374,6 +397,7 @@ public struct AgentChatItem: Codable, Identifiable, Sendable, Equatable {
         text = try c.decode(String.self, forKey: .text)
         attachments = try c.decodeIfPresent([AgentFileAttachment].self, forKey: .attachments) ?? []
         taggedFileAttachments = try c.decodeIfPresent([AgentTaggedFileAttachment].self, forKey: .taggedFileAttachments) ?? []
+        generatedMedia = try c.decodeIfPresent(AgentGeneratedMediaReference.self, forKey: .generatedMedia)
         toolName = try AgentToolNamePolicy.accepted(c.decodeIfPresent(String.self, forKey: .toolName))
         toolInvocationID = try c.decodeIfPresent(UUID.self, forKey: .toolInvocationID)
         toolArgsJSON = try AgentToolArgumentPersistencePolicy.sanitizedArgsJSON(
@@ -418,8 +442,8 @@ public struct AgentChatItem: Codable, Identifiable, Sendable, Equatable {
         AgentChatItem(kind: .assistant, text: text, reasoning: reasoning, sequenceIndex: sequenceIndex, isStreaming: isStreaming)
     }
 
-    public static func assistantInline(_ text: String, sequenceIndex: Int = 0) -> AgentChatItem {
-        AgentChatItem(kind: .assistantInline, text: text, sequenceIndex: sequenceIndex)
+    public static func assistantInline(_ text: String, sequenceIndex: Int = 0, generatedMedia: AgentGeneratedMediaReference? = nil) -> AgentChatItem {
+        AgentChatItem(kind: .assistantInline, text: text, sequenceIndex: sequenceIndex, generatedMedia: generatedMedia)
     }
 
     public static func toolCall(name: String, invocationID: UUID? = nil, argsJSON: String?, sequenceIndex: Int = 0) -> AgentChatItem {
@@ -620,7 +644,8 @@ package extension AgentChatItem {
             crossSessionAttribution: crossSessionAttribution,
             externalInputMetadata: externalInputMetadata,
             dispatchedProviderText: dispatchedProviderText,
-            laneUpdateDisplayAttribution: laneUpdateDisplayAttribution
+            laneUpdateDisplayAttribution: laneUpdateDisplayAttribution,
+            generatedMedia: generatedMedia
         )
     }
 }
@@ -674,6 +699,7 @@ public struct AgentChatItemPersist: Codable, Identifiable, Sendable, Equatable {
     public var text: String
     public var attachments: [AgentFileAttachment]
     public var taggedFileAttachments: [AgentTaggedFileAttachment]
+    public var generatedMedia: AgentGeneratedMediaReference?
     public var toolName: String? {
         didSet {
             toolName = AgentToolNamePolicy.accepted(toolName)
@@ -723,6 +749,7 @@ public struct AgentChatItemPersist: Codable, Identifiable, Sendable, Equatable {
         kind = item.kind
         attachments = item.attachments
         taggedFileAttachments = item.taggedFileAttachments
+        generatedMedia = item.generatedMedia
         toolName = AgentToolNamePolicy.accepted(item.toolName)
         toolInvocationID = item.toolInvocationID
         let copiedToolArgs = sanitizeToolResults && (item.kind == .toolCall || item.kind == .toolResult) ? nil : item.toolArgsJSON
@@ -821,7 +848,8 @@ public struct AgentChatItemPersist: Codable, Identifiable, Sendable, Equatable {
             externalInputMetadata: externalInputMetadata,
             dispatchedProviderText: dispatchedProviderText,
             laneUpdateDisplayAttribution: laneUpdateDisplayAttribution,
-            recoveryDiagnostic: recoveryDiagnostic
+            recoveryDiagnostic: recoveryDiagnostic,
+            generatedMedia: generatedMedia
         )
     }
 
@@ -846,6 +874,7 @@ public struct AgentChatItemPersist: Codable, Identifiable, Sendable, Equatable {
         case text
         case attachments
         case taggedFileAttachments
+        case generatedMedia
         case toolName
         case toolInvocationID
         case toolArgsJSON
@@ -874,6 +903,7 @@ public struct AgentChatItemPersist: Codable, Identifiable, Sendable, Equatable {
         text = try container.decode(String.self, forKey: .text)
         attachments = try container.decodeIfPresent([AgentFileAttachment].self, forKey: .attachments) ?? []
         taggedFileAttachments = try container.decodeIfPresent([AgentTaggedFileAttachment].self, forKey: .taggedFileAttachments) ?? []
+        generatedMedia = try container.decodeIfPresent(AgentGeneratedMediaReference.self, forKey: .generatedMedia)
         toolName = try AgentToolNamePolicy.accepted(container.decodeIfPresent(String.self, forKey: .toolName))
         toolInvocationID = try container.decodeIfPresent(UUID.self, forKey: .toolInvocationID)
         toolArgsJSON = try AgentToolArgumentPersistencePolicy.sanitizedArgsJSON(

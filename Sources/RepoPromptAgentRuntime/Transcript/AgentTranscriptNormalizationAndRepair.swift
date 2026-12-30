@@ -14,6 +14,7 @@ package struct CollapsibleLeafDescriptor {
     package let replyBucket: Int
     package let toolSlot: Int?
     package let activityID: UUID?
+    let containsGeneratedMedia: Bool
 
     package init(
         kind: AgentTranscriptRenderBlockKind,
@@ -22,7 +23,8 @@ package struct CollapsibleLeafDescriptor {
         isReply: Bool = false,
         replyBucket: Int = 0,
         toolSlot: Int? = nil,
-        activityID: UUID? = nil
+        activityID: UUID? = nil,
+        containsGeneratedMedia: Bool = false
     ) {
         self.kind = kind
         self.rowCount = rowCount
@@ -31,6 +33,7 @@ package struct CollapsibleLeafDescriptor {
         self.replyBucket = replyBucket
         self.toolSlot = toolSlot
         self.activityID = activityID
+        self.containsGeneratedMedia = containsGeneratedMedia
     }
 }
 

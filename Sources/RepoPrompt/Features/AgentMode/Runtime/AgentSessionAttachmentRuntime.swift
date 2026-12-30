@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAgentRuntime
+import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 
 /// Owns provider consumption, retention and canonical-path repair independently of presentation.
@@ -129,6 +130,36 @@ final class AgentSessionAttachmentRuntime {
 
     init(scope: AgentSessionRuntimeStore.Scope) {
         self.scope = scope
+    }
+
+    func storeGeneratedCodexImage(
+        _ image: CodexNativeSessionController.ImageGenerationPayload,
+        for session: AgentTabSession
+    ) async throws -> AgentGeneratedMediaReference {
+        guard let configuration, let location = configuration.location(session), let root = location.retainedRoot,
+              let membership = scope?.membership(of: session),
+              let binding = session.persistentSessionBindingIdentity
+        else { throw AgentSessionDataError.noActiveWorkspace }
+
+        let restoration = session.currentRestorationBindingToken
+        if configuration.requiresCurrentLocationBeforeIO {
+            guard await configuration.locationIsCurrent(location, session) else { throw CancellationError() }
+        }
+        guard membership.isCurrent, session.persistentSessionBindingIdentity == binding,
+              session.currentRestorationBindingToken == restoration
+        else { throw CancellationError() }
+
+        let media = try await AgentSessionDataService.shared.storeGeneratedCodexImage(
+            id: image.id, sessionID: binding.sessionID,
+            savedPath: image.savedPath, inlineResult: image.inlineResult,
+            codexHome: CodexIntegrationConfiguration.configDirectoryURL(),
+            store: AgentSessionAttachmentStore(rootURL: root, limits: limits)
+        )
+        guard await configuration.locationIsCurrent(location, session), membership.isCurrent,
+              session.persistentSessionBindingIdentity == binding,
+              session.currentRestorationBindingToken == restoration
+        else { throw CancellationError() }
+        return media
     }
 
     func makeRunHooks() -> AgentModeRunService.AttachmentLifecycleHooks {

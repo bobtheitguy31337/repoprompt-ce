@@ -423,6 +423,7 @@ package extension CodexNativeSessionController {
         activeTurnOrder.removeAll(where: { $0 == trimmed })
         activeTurnIDsWithObservedActivity.remove(trimmed)
         assistantEmittedTextByTurnID.removeValue(forKey: trimmed)
+        startedImageGenerationScopes = startedImageGenerationScopes.filter { $0.turnID != trimmed }
         if routingCurrentTurnID == trimmed {
             routingCurrentTurnID = activeTurnOrder.last(where: { activeTurnIDsWithObservedActivity.contains($0) })
         }
@@ -488,7 +489,10 @@ package extension CodexNativeSessionController {
         guard let threadID else { return }
         let params = decodeParams(notification.params)
         #if DEBUG
-            writeRawEventLogRecord(kind: "notification.received", method: notification.method, payload: params)
+            let logPayload = rawEventFileLoggingEnabled && isImageGenerationNotification(notification.method, params: params)
+                ? nil
+                : params
+            writeRawEventLogRecord(kind: "notification.received", method: notification.method, payload: logPayload)
         #endif
         if Self.removedSyntheticNotificationMethods.contains(notification.method) {
             return
@@ -519,7 +523,7 @@ package extension CodexNativeSessionController {
             debugLoggingEnabled: options.host.isDebugLoggingEnabled
         ) {
             #if DEBUG
-                writeRawEventLogRecord(kind: "notification.dropped", method: notification.method, payload: params)
+                writeRawEventLogRecord(kind: "notification.dropped", method: notification.method, payload: logPayload)
             #endif
             return
         }
@@ -532,6 +536,15 @@ package extension CodexNativeSessionController {
            )
         {
             markTurnActivity(notifiedTurnID, makeCurrent: true)
+        }
+        if Self.isItemLifecycleNotificationMethod(notification.method),
+           Self.notificationThreadID(from: params) == threadID,
+           let item = Self.canonicalItem(from: params),
+           normalizedTypeString(from: item) == "imagegeneration",
+           let scope = Self.canonicalItemScope(from: params, item: item)
+        {
+            await emitImageGenerationLifecycle(method: notification.method, item: item, scope: scope, threadID: threadID)
+            return
         }
         // Preserve semantic/unknown activity before item/tool deduplication or malformed-payload
         // early returns. Reuse the existing scoped non-rendering liveness channel; no history or
@@ -1072,6 +1085,86 @@ package extension CodexNativeSessionController {
             itemID: Self.notificationItemID(from: params), activeFlags: [], message: nil
         )))
     }
+
+    private func emitImageGenerationLifecycle(
+        method: String,
+        item: [String: Any],
+        scope: ItemScope,
+        threadID: String
+    ) async {
+        let identity = [threadID, scope.turnID, scope.itemID].map { "\($0.utf8.count):\($0)" }.joined()
+        guard let id = CodexRolloutSignals.stableInvocationID(from: "imageGeneration:\(identity)") else { return }
+        if method == "item/started" {
+            guard !completedCanonicalItemScopes.contains(scope), startedImageGenerationScopes.insert(scope).inserted else { return }
+            await emit(.imageGeneration(.init(
+                id: id,
+                scope: scope,
+                status: .inProgress,
+                savedPath: nil,
+                inlineResult: nil,
+                fileID: nil,
+                failureMessage: nil
+            )))
+            return
+        }
+
+        guard markCanonicalItemCompleted(scope) else { return }
+        startedImageGenerationScopes.remove(scope)
+        let failure = item["failure"] as? [String: Any]
+        let savedPath = Self.nonEmptyString(item["savedPath"] as? String)
+        let fileID = Self.nonEmptyString(item["fileId"] as? String)
+        let result = item["result"] as? String
+        let inlineResult: String? = result.flatMap { result in
+            !result.isEmpty && result.utf8.count <= ImageGenerationPayload.maximumInlineResultBytes ? result : nil
+        }
+        let status: ImageGenerationPayload.Status
+        let failureMessage: String?
+        if failure?["type"] as? String == "usageLimitExceeded" {
+            status = .failed
+            failureMessage = "The Codex image generation limit was reached."
+        } else if item["status"] as? String != "completed" {
+            status = .failed
+            failureMessage = "Codex did not complete image generation."
+        } else if savedPath == nil, fileID == nil, inlineResult == nil, result?.isEmpty == false {
+            status = .failed
+            failureMessage = "The generated image exceeds the inline size limit."
+        } else {
+            status = .completed
+            failureMessage = nil
+        }
+        await emit(.imageGeneration(.init(
+            id: id,
+            scope: scope,
+            status: status,
+            savedPath: status == .completed ? savedPath : nil,
+            inlineResult: status == .completed ? inlineResult : nil,
+            fileID: status == .completed ? fileID : nil,
+            failureMessage: failureMessage
+        )))
+    }
+
+    #if DEBUG
+        private func isImageGenerationNotification(_ method: String, params: [String: Any]) -> Bool {
+            if method == "codex/event/image_generation_begin" || method == "codex/event/image_generation_end" {
+                return true
+            }
+            if let item = Self.canonicalItem(from: params) {
+                let type = normalizedTypeString(from: item)
+                if type == "imagegeneration" || type == "image_generation_call" {
+                    return true
+                }
+            }
+            return Self.notificationEnvelopeDictionaries(from: params).contains { envelope in
+                let type = normalizedTypeString(from: envelope)
+                if type == "image_generation_begin" || type == "image_generation_end" {
+                    return true
+                }
+                let turn = envelope["turn"] as? [String: Any]
+                let items = turn?["items"] as? [[String: Any]] ?? []
+                return items.contains { normalizedTypeString(from: $0) == "imagegeneration" }
+            }
+        }
+    #endif
 
     func hasUnrepresentedActivity(method: String, params: [String: Any]) -> Bool {
         if Self.isItemLifecycleNotificationMethod(method) {

@@ -144,12 +144,14 @@ extension AgentTranscriptProjectionBuilder {
             )
             let contentBlocks = leafBlocks.filter { $0.kind != .conclusion }
             let conclusionBlocks = leafBlocks.filter { $0.kind == .conclusion }
+            let mediaIndices = generatedMediaIndices(in: contentBlocks)
+            let visibleIndices = Array(Set(context.spanReplyIndices + mediaIndices)).sorted()
             let buckets = context.activityReplyBuckets.isEmpty ? [] : contentBlocks.map { block in
                 block.activityIDs.first.flatMap { context.activityReplyBuckets[$0] } ?? 0
             }
-            if replyInfo != nil, let split = AgentTranscriptReplySplitPlan(
+            if replyInfo != nil || !mediaIndices.isEmpty, let split = AgentTranscriptReplySplitPlan(
                 compactLeafCount: contentBlocks.count,
-                replyIndices: context.spanReplyIndices,
+                replyIndices: visibleIndices,
                 buckets: buckets,
                 conclusionCuts: context.spanConclusionCuts.map(\.index)
             ) {
@@ -216,7 +218,7 @@ extension AgentTranscriptProjectionBuilder {
         let info = replyPresentationInfo(in: turn, detailedToolTailLimit: 0)
         for span in turn.responseSpans {
             let ids = info.ids[span.id] ?? []
-            for activity in info.orderedBySpan[span.id] ?? [] where ids.contains(activity.id) && activity.id != turn.conclusionActivityID {
+            for activity in info.orderedBySpan[span.id] ?? [] where ids.contains(activity.id) && activity.id != turn.conclusionActivityID && activity.generatedMedia == nil {
                 blocks.append(standaloneBlock(for: activity, renderClass: .standaloneAssistant, turn: turn, spanID: span.id, archived: archived))
             }
         }
@@ -246,10 +248,29 @@ extension AgentTranscriptProjectionBuilder {
                 activityIDs: [summaryRow.id]
             ))
         }
+        blocks.append(contentsOf: compactedMediaBlocks(for: turn, archived: archived))
         if let conclusionRow = conclusionRow(for: turn, preferRetainedAnswer: context.isLocalReplyPresentation) {
             blocks.append(conclusionBlock(row: conclusionRow, turn: turn, archived: archived))
         }
         return blocks
+    }
+
+    static func compactedMediaBlocks(
+        for turn: AgentTranscriptTurn,
+        archived: Bool
+    ) -> [AgentTranscriptRenderBlock] {
+        turn.responseSpans.flatMap { span in
+            span.activities.compactMap { activity -> AgentTranscriptRenderBlock? in
+                guard activity.generatedMedia != nil, activity.id != turn.conclusionActivityID else { return nil }
+                return standaloneBlock(
+                    for: activity,
+                    renderClass: .standaloneAssistant,
+                    turn: turn,
+                    spanID: span.id,
+                    archived: archived
+                )
+            }
+        }
     }
 
     static func visitProjectionActivities(
@@ -383,7 +404,7 @@ extension AgentTranscriptProjectionBuilder {
 
     static func isDisplaylessAssistant(_ activity: AgentTranscriptActivity) -> Bool {
         guard activity.itemKind == .assistant || activity.itemKind == .assistantInline else { return false }
-        return !AgentDisplayableText.hasDisplayableBody(activity.text)
+        return activity.generatedMedia == nil && !AgentDisplayableText.hasDisplayableBody(activity.text)
     }
 
     static func isSuppressedActivity(_ activity: AgentTranscriptActivity) -> Bool {
@@ -412,8 +433,10 @@ extension AgentTranscriptProjectionBuilder {
             return contentBlocks + conclusionBlocks
         }
 
-        if context.replyPresentation {
-            var replyIndices = Array(context.spanReplyIndices.prefix { $0 < plan.collapsedPrefix.count })
+        let mediaIndices = generatedMediaIndices(in: plan.collapsedPrefix)
+        if context.replyPresentation || !mediaIndices.isEmpty {
+            let prefixReplies = context.spanReplyIndices.prefix { $0 < plan.collapsedPrefix.count }
+            var replyIndices = Set(prefixReplies).union(mediaIndices).sorted()
             let bufferedCount = plan.bufferedLeadingAssistant == nil ? 0 : 1
             let groupedHasReply = replyIndices.contains { $0 >= bufferedCount }
             let bufferedNarration = turn.request != nil && bufferedCount == 1 && replyIndices.first != 0
@@ -426,7 +449,7 @@ extension AgentTranscriptProjectionBuilder {
                 breaks.removeAll { $0 == 1 }
             }
             breaks = Array(Set(breaks)).sorted()
-            if groupedHasReply || bufferedNarration || !breaks.isEmpty {
+            if !mediaIndices.isEmpty || groupedHasReply || bufferedNarration || !breaks.isEmpty {
                 if bufferedCount == 1, !bufferedNarration, replyIndices.first != 0 { replyIndices.insert(0, at: 0) }
                 let splitPlan = AgentTranscriptReplySplitPlan(leafCount: plan.collapsedPrefix.count, replyIndices: replyIndices, breakIndices: breaks)
                 var emittedGroup = false
@@ -508,6 +531,10 @@ extension AgentTranscriptProjectionBuilder {
         }
         emitConclusions(at: plan.contentBlocks.count)
         return visibleBlocks + plan.conclusionBlocks.filter { !emittedConclusions.contains($0.id) }
+    }
+
+    private static func generatedMediaIndices(in blocks: [AgentTranscriptRenderBlock]) -> [Int] {
+        blocks.indices.filter { index in blocks[index].rows.contains { $0.generatedMedia != nil } }
     }
 
     static func standaloneBlock(
@@ -1210,7 +1237,7 @@ extension AgentTranscriptProjectionBuilder {
                 let spanBlockID = groupedHistoryBlockIDBySpan[span.id] ?? fallbackBlockID
                 index[groupedHistoryAnchor(for: turn.id, spanID: span.id)] = spanBlockID
                 for activity in span.activities {
-                    guard !isSuppressedActivity(activity) else { continue }
+                    guard activity.generatedMedia == nil, !isSuppressedActivity(activity) else { continue }
                     if activity.id == turn.conclusionActivityID {
                         index[conclusionAnchor(for: activity.id, turnID: turn.id)] = conclusionBlockID ?? spanBlockID
                     } else {
@@ -1228,7 +1255,7 @@ extension AgentTranscriptProjectionBuilder {
 
             for span in turn.responseSpans {
                 for activity in span.activities {
-                    guard !isSuppressedActivity(activity) else { continue }
+                    guard activity.generatedMedia == nil, !isSuppressedActivity(activity) else { continue }
                     if activity.id == turn.conclusionActivityID {
                         index[conclusionAnchor(for: activity.id, turnID: turn.id)] = conclusionBlockID ?? fallbackBlockID
                     } else {

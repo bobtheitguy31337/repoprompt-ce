@@ -190,6 +190,7 @@ extension CodexAgentModeCoordinator {
             case .assistantDelta: "assistantDelta"
             case .canonicalAssistantDelta: "canonicalAssistantDelta"
             case .assistantCompleted: "assistantCompleted"
+            case .imageGeneration: "imageGeneration"
             case .reasoningDelta: "reasoningDelta"
             case .reasoningCompleted: "reasoningCompleted"
             case .responseUsage: "responseUsage"
@@ -221,6 +222,8 @@ extension CodexAgentModeCoordinator {
             "canonicalAssistantDelta chars=\(text.count) turnID=\(scope.turnID) itemID=\(scope.itemID)"
         case let .assistantCompleted(payload):
             "assistantCompleted chars=\(payload.text.count) turnID=\(payload.scope.turnID) itemID=\(payload.scope.itemID)"
+        case let .imageGeneration(payload):
+            "imageGeneration status=\(payload.status) turnID=\(payload.scope.turnID) itemID=\(payload.scope.itemID)"
         case let .reasoningDelta(payload):
             "reasoningDelta kind=\(payload.kind) chars=\(payload.text.count) itemID=\(payload.itemID ?? "nil") groupID=\(payload.groupID ?? "nil")"
         case let .reasoningCompleted(payload):

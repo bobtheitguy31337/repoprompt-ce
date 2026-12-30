@@ -222,6 +222,7 @@ package extension CodexNativeSessionController {
             pendingLifecycleAuthorityReconciliation = nil
             lifecycleAuthorityObservations.removeAll()
             assistantEmittedTextByTurnID.removeAll(keepingCapacity: true)
+            startedImageGenerationScopes.removeAll(keepingCapacity: true)
             completedCanonicalItemScopes.removeAll(keepingCapacity: true)
             completedCanonicalItemScopeOrder.removeAll(keepingCapacity: true)
             canonicalAssistantCompletionTurnIDs.removeAll(keepingCapacity: true)

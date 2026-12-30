@@ -218,6 +218,7 @@ package final class CodexNativeSessionController {
     var pendingLifecycleAuthorityReconciliation: LifecycleAuthorityReconciliationLineage?
     var lifecycleAuthorityObservations: [LifecycleAuthorityObservation] = []
     var assistantEmittedTextByTurnID: [String: AssistantEmittedTextState] = [:]
+    var startedImageGenerationScopes: Set<ItemScope> = []
     var completedCanonicalItemScopes: Set<ItemScope> = []
     var completedCanonicalItemScopeOrder: [ItemScope] = []
     var canonicalAssistantCompletionTurnIDs: Set<String> = []

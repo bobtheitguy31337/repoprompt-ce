@@ -1097,8 +1097,10 @@ extension AgentModeChatDetailView {
                         inputs: .init(
                             itemID: item.id,
                             tabID: ownerTabID,
+                            workspaceID: oracleViewModel.workspaceManager.activeWorkspaceID,
                             windowID: windowID,
                             chunk: assistantChunk,
+                            generatedMedia: isLast ? item.generatedMedia : nil,
                             isStreamingTail: isLast && item.isStreaming,
                             footerCopyText: isLast ? item.text : "",
                             footerTimestamp: isLast ? item.timestamp : nil,

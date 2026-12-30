@@ -347,6 +347,11 @@ extension CodexAgentModeCoordinator {
         session: AgentTabSession,
         urgent: Bool = false
     ) {
+        if session.runningStatusSource == .media, !session.pendingCodexImageIDs.isEmpty,
+           source == .reasoning || source == .transport
+        {
+            return
+        }
         guard session.updateRunningStatus(text, source: source) else { return }
         presentationRuntime.requestUIRefresh(for: session, urgent: urgent)
     }
@@ -531,6 +536,8 @@ extension CodexAgentModeCoordinator {
             (nil, itemScope.turnID, itemScope.itemID)
         case let .assistantCompleted(payload):
             (nil, payload.scope.turnID, payload.scope.itemID)
+        case let .imageGeneration(payload):
+            (nil, payload.scope.turnID, payload.scope.itemID)
         case let .reasoningDelta(payload) where payload.scope != nil:
             (nil, payload.scope?.turnID, payload.scope?.itemID)
         case let .reasoningCompleted(payload):
@@ -565,6 +572,56 @@ extension CodexAgentModeCoordinator {
         return true
     }
 
+    private func handleImageGeneration(
+        _ image: CodexNativeSessionController.ImageGenerationPayload,
+        session: AgentTabSession
+    ) async {
+        guard session.runState.isActive, let ownership = session.activeRunOwnership else { return }
+
+        if image.status == .inProgress {
+            session.pendingCodexImageIDs.insert(image.id)
+            setRunningStatus("Generating image…", source: .media, session: session, urgent: true)
+            return
+        }
+        defer {
+            if session.activeRunOwnership == ownership {
+                session.pendingCodexImageIDs.remove(image.id)
+                if session.runningStatusSource == .media {
+                    if session.pendingCodexImageIDs.isEmpty {
+                        setRunningStatus(nil, source: nil, session: session, urgent: true)
+                    } else {
+                        setRunningStatus("Generating image…", source: .media, session: session, urgent: true)
+                    }
+                }
+            }
+        }
+
+        if image.status == .failed {
+            let message = image.failureMessage.map { "Image generation failed. \($0)" } ?? "Image generation failed."
+            session.appendItem(.error(message, sequenceIndex: session.nextSequenceIndex))
+        } else {
+            guard !session.items.contains(where: { $0.generatedMedia?.id == image.id }) else { return }
+            session.pendingCodexImageIDs.insert(image.id)
+            setRunningStatus("Saving image…", source: .media, session: session, urgent: true)
+            do {
+                guard let attachmentRuntime else { throw AgentSessionDataError.noActiveWorkspace }
+                let media = try await attachmentRuntime.storeGeneratedCodexImage(image, for: session)
+                guard session.activeRunOwnership == ownership, session.runState.isActive else { return }
+                sealAssistantBoundary(session)
+                session.appendItem(.assistantInline("", sequenceIndex: session.nextSequenceIndex, generatedMedia: media))
+            } catch is CancellationError {
+                return
+            } catch {
+                guard session.activeRunOwnership == ownership, session.runState.isActive else { return }
+                let details = (error as? AgentSessionMediaStorage.Error)?.errorDescription
+                let message = details ?? "The generated image could not be saved with this chat."
+                session.appendItem(.error(message, sequenceIndex: session.nextSequenceIndex))
+            }
+        }
+        presentationRuntime.requestUIRefresh(for: session, urgent: true)
+        persistenceRuntime?.scheduleSave(for: session)
+    }
+
     func handleCodexNativeEvent(
         _ event: CodexNativeSessionController.Event,
         session: AgentTabSession,
@@ -595,7 +652,7 @@ extension CodexAgentModeCoordinator {
         }
         if let ownership = session.activeRunOwnership {
             let progress: (kind: AgentRunLivenessSignalKind, stage: AgentRunLifecycleStage, retryIntent: AgentRunRetryIntent) = switch event {
-            case .toolCall, .toolResult, .commandExecutionRunning:
+            case .toolCall, .toolResult, .commandExecutionRunning, .imageGeneration:
                 (.toolActivity, .running, .none)
             case .approvalRequest, .permissionsRequest, .mcpElicitationRequest, .requestUserInput, .serverRequestIssue:
                 (.interaction, .waitingForInteraction, .none)
@@ -680,6 +737,10 @@ extension CodexAgentModeCoordinator {
             guard session.runState.isActive else { return }
             clearCodexPendingAuthRetryTurn(session)
             reconcileAssistantCompletion(payload, session: session)
+            return
+        case let .imageGeneration(payload):
+            clearCodexPendingAuthRetryTurn(session)
+            await handleImageGeneration(payload, session: session)
             return
         case let .reasoningDelta(payload):
             guard session.runState.isActive else { return }

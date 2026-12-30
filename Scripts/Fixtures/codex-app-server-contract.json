@@ -1424,6 +1424,23 @@
               "nullable": false
             }
           ]
+        },
+        {
+          "path": "item",
+          "discriminator": "type",
+          "value": "imageGeneration",
+          "consumed": [
+            {
+              "path": "type",
+              "presence": "required",
+              "nullable": false
+            },
+            {
+              "path": "id",
+              "presence": "required",
+              "nullable": false
+            }
+          ]
         }
       ]
     },
@@ -1506,6 +1523,53 @@
             {
               "path": "source",
               "presence": "optional",
+              "nullable": false
+            }
+          ]
+        },
+        {
+          "path": "item",
+          "discriminator": "type",
+          "value": "imageGeneration",
+          "consumed": [
+            {
+              "path": "type",
+              "presence": "required",
+              "nullable": false
+            },
+            {
+              "path": "id",
+              "presence": "required",
+              "nullable": false
+            },
+            {
+              "path": "status",
+              "presence": "required",
+              "nullable": false
+            },
+            {
+              "path": "savedPath",
+              "presence": "optional",
+              "nullable": true
+            },
+            {
+              "path": "result",
+              "presence": "conditional",
+              "nullable": false
+            },
+            {
+              "path": "fileId",
+              "presence": "conditional",
+              "nullable": false
+            },
+            {
+              "path": "failure",
+              "presence": "optional",
+              "nullable": true
+            },
+            {
+              "path": "failure.type",
+              "presence": "conditional",
               "nullable": false
             }
           ]

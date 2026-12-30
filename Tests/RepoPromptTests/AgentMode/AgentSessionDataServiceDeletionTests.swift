@@ -1,9 +1,39 @@
 import Foundation
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
+import RepoPromptDomainRuntime
 import XCTest
 
 final class AgentSessionDataServiceDeletionTests: XCTestCase {
+    func testGeneratedImageIsRemovedWithItsSession() async throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.storageURL) }
+        let sessionID = UUID()
+        let imageID = UUID()
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aA1sAAAAASUVORK5CYII="
+        let store = AgentSessionAttachmentStore(agentSessionsFolder: fixture.agentSessionsFolder)
+        let media = try await fixture.service.storeGeneratedCodexImage(
+            id: imageID, sessionID: sessionID, savedPath: nil, inlineResult: png,
+            codexHome: fixture.storageURL, store: store
+        )
+        XCTAssertEqual(media.id, imageID)
+        XCTAssertEqual(try Data(contentsOf: media.fileURL), Data(base64Encoded: png))
+        XCTAssertTrue(store.enforceSessionCap(sessionID: sessionID).isEmpty)
+
+        try await fixture.service.deleteAgentSession(id: sessionID, for: fixture.workspace)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: media.fileURL.path))
+
+        do {
+            _ = try await fixture.service.storeGeneratedCodexImage(
+                id: imageID, sessionID: sessionID, savedPath: nil, inlineResult: png,
+                codexHome: fixture.storageURL, store: store
+            )
+            XCTFail("Expected deletion to prevent recreating the media file")
+        } catch let AgentSessionDataError.sessionDeleted(deletedID) {
+            XCTAssertEqual(deletedID, sessionID)
+        }
+    }
+
     func testOwnedSubagentProvenanceRoundTripsThroughPayloadHeaderAndIndex() async throws {
         let fixture = try makeFixture()
         defer { try? FileManager.default.removeItem(at: fixture.storageURL) }

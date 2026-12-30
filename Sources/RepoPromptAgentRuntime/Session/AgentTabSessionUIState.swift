@@ -75,6 +75,7 @@ package struct AgentTabSessionUIState {
     package var pendingCodexAssistantScope: CodexItemScope?
     package var codexAssistantRowIDByScope: [CodexItemScope: UUID] = [:]
     var assistantDeltaMembership: AgentSessionRuntimeStore.MembershipIdentity?
+    package var pendingCodexImageIDs: Set<UUID> = []
     package var assistantDeltaFlushTask: Task<Void, Never>?
     package var assistantDeltaTaskGeneration: UInt64 = 0
     package var assistantDeltaFlushGeneration: UInt64 = 0
@@ -355,6 +356,12 @@ package extension AgentTabSession {
         get { uiState.codexAssistantRowIDByScope }
         set { uiState.codexAssistantRowIDByScope = newValue }
         _modify { yield &uiState.codexAssistantRowIDByScope }
+    }
+
+    var pendingCodexImageIDs: Set<UUID> {
+        get { uiState.pendingCodexImageIDs }
+        set { uiState.pendingCodexImageIDs = newValue }
+        _modify { yield &uiState.pendingCodexImageIDs }
     }
 
     var assistantDeltaFlushTask: Task<Void, Never>? {

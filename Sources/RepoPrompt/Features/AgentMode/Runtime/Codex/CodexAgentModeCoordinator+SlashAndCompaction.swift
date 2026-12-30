@@ -867,6 +867,10 @@ extension CodexAgentModeCoordinator {
         session.codexAnonymousActiveTurn = nil
         session.codexRoutingObservedTurnID = nil
         session.codexPendingSteerLifecycleReconciliation = nil
+        session.pendingCodexImageIDs.removeAll()
+        if session.runningStatusSource == .media {
+            setRunningStatus(nil, source: nil, session: session)
+        }
     }
 
     /// A steer the server accepted into a different turn already delivered the

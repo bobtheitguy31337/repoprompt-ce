@@ -1,4 +1,5 @@
 import AppKit
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
 import RepoPromptDesignSystem
@@ -562,8 +563,10 @@ struct AgentCrossSessionAttributionBadge: View {
 struct AgentAssistantChunkRowInputs: Equatable {
     let itemID: UUID
     let tabID: UUID?
+    let workspaceID: UUID?
     let windowID: Int
     let chunk: AgentTranscriptRenderEntries.AssistantChunk
+    let generatedMedia: AgentGeneratedMediaReference?
     let isStreamingTail: Bool
     let footerCopyText: String
     let footerTimestamp: Date?
@@ -590,18 +593,24 @@ struct AgentAssistantChunkRow: View, @MainActor Equatable {
     var body: some View {
         HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 4) {
-                MarkdownTextView(
-                    text: inputs.chunk.slice.text,
-                    isMarkdown: true,
-                    allowInteraction: true,
-                    bareURLLinkificationPolicy: .httpHTTPSOnly,
-                    suppressBareLinksTouchingEndBoundary: inputs.isStreamingTail,
-                    preservesTrailingParagraphBreak: !inputs.chunk.isLastChunk,
-                    renderCadence: inputs.isStreamingTail ? .streamingCoalesced : .immediate,
-                    allowsStreamingSegmentation: false
-                )
-                .equatable()
+                AgentAssistantMediaLinks(files: promptManager.fileManager, workspaceID: inputs.workspaceID) {
+                    MarkdownTextView(
+                        text: inputs.chunk.slice.text,
+                        isMarkdown: true,
+                        allowInteraction: true,
+                        bareURLLinkificationPolicy: .httpHTTPSOnly,
+                        suppressBareLinksTouchingEndBoundary: inputs.isStreamingTail,
+                        preservesTrailingParagraphBreak: !inputs.chunk.isLastChunk,
+                        renderCadence: inputs.isStreamingTail ? .streamingCoalesced : .immediate,
+                        allowsStreamingSegmentation: false
+                    )
+                    .equatable()
+                }
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+                if let media = inputs.generatedMedia {
+                    AgentGeneratedMediaView(media: media)
+                }
 
                 if inputs.chunk.isLastChunk, let footerTimestamp = inputs.footerTimestamp {
                     let config = footerHandoffConfig

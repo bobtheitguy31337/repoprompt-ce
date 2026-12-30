@@ -12,6 +12,44 @@ package extension AgentSessionDataService {
         var waiters: [CheckedContinuation<Void, Never>] = []
     }
 
+    func storeGeneratedCodexImage(
+        id: UUID,
+        sessionID: UUID,
+        savedPath: String?,
+        inlineResult: String?,
+        codexHome: URL,
+        store: AgentSessionAttachmentStore
+    ) async throws -> AgentGeneratedMediaReference {
+        let fileURL = store.rootURL.deletingLastPathComponent()
+            .appendingPathComponent(agentSessionFilename(for: sessionID)).standardizedFileURL
+        await waitForDeletionAttempts(for: fileURL)
+        try Task.checkCancellation()
+        guard !deletedSessionFileURLs.contains(fileURL) else { throw AgentSessionDataError.sessionDeleted(sessionID) }
+
+        let predecessors = Array(attachmentFileTasksByFileURL[fileURL]?.values ?? [:].values)
+        let write = Task.detached(priority: .utility) {
+            for predecessor in predecessors {
+                await predecessor.value
+            }
+            try Task.checkCancellation()
+            return try AgentSessionMediaStorage.storeCodexImage(
+                id: id, savedPath: savedPath, inlineResult: inlineResult,
+                codexHome: codexHome, store: store, sessionID: sessionID
+            )
+        }
+        let token = UUID()
+        attachmentFileTasksByFileURL[fileURL, default: [:]][token] = Task { _ = await write.result }
+        defer { removeAttachmentOperation(token, for: [fileURL]) }
+        let result = try await withTaskCancellationHandler {
+            try await write.value
+        } onCancel: {
+            write.cancel()
+        }
+        await waitForDeletionAttempts(for: fileURL)
+        guard !deletedSessionFileURLs.contains(fileURL) else { throw AgentSessionDataError.sessionDeleted(sessionID) }
+        return result
+    }
+
     /// Admit a turn-end image move under the same authority that fences transcript saves/deletion.
     /// Registration precedes any suspension; once deletion installs its tombstone, no new move can
     /// join. The worker stays off this actor so image decoding does not stall session operations.

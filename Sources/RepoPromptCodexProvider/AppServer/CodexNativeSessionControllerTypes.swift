@@ -295,6 +295,38 @@ package extension CodexNativeSessionController {
         }
     }
 
+    struct ImageGenerationPayload: Equatable {
+        package enum Status: Equatable {
+            case inProgress
+            case completed
+            case failed
+        }
+
+        /// The Codex image executor accepts up to 32 MiB before base64 encoding.
+        package static let maximumInlineResultBytes = (32 * 1024 * 1024 + 2) / 3 * 4
+
+        package let id: UUID
+        package let scope: ItemScope
+        package let status: Status
+        package let savedPath: String?
+        package let inlineResult: String?
+        package let fileID: String?
+        package let failureMessage: String?
+
+        package init(
+            id: UUID, scope: ItemScope, status: Status, savedPath: String?,
+            inlineResult: String?, fileID: String?, failureMessage: String?
+        ) {
+            self.id = id
+            self.scope = scope
+            self.status = status
+            self.savedPath = savedPath
+            self.inlineResult = inlineResult
+            self.fileID = fileID
+            self.failureMessage = failureMessage
+        }
+    }
+
     struct TurnFailure: Equatable {
         package let message: String
         package let codexErrorInfo: String?
@@ -565,6 +597,7 @@ package extension CodexNativeSessionController {
         case assistantCompleted(AssistantCompletionPayload)
         case reasoningDelta(ReasoningDeltaPayload)
         case reasoningCompleted(ReasoningCompletionPayload)
+        case imageGeneration(ImageGenerationPayload)
         case tokenUsage(AgentContextUsage)
         case responseUsage(threadID: String, turnID: String, responseID: String?, usage: ResponseUsage?)
         case turnStarted(turnID: String?)

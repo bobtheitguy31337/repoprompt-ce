@@ -88,6 +88,7 @@ public struct AgentTranscriptActivity: Codable, Identifiable, Sendable, Equatabl
     public var text: String
     public var attachments: [AgentFileAttachment]
     public var taggedFileAttachments: [AgentTaggedFileAttachment]
+    public var generatedMedia: AgentGeneratedMediaReference?
     public var workflow: AgentWorkflowDefinition?
     public var codexGoalMode: AgentCodexGoalModeMetadata?
     public var isLocalControlPlaneEcho: Bool?
@@ -140,7 +141,8 @@ public struct AgentTranscriptActivity: Codable, Identifiable, Sendable, Equatabl
         crossSessionAttribution: AgentCrossSessionAttribution? = nil,
         externalInputMetadata: AgentExternalInputMetadata? = nil,
         laneUpdateDisplayAttribution: AgentLaneUpdateDisplayAttribution? = nil,
-        recoveryDiagnostic: AgentTranscriptRecoveryDiagnostic? = nil
+        recoveryDiagnostic: AgentTranscriptRecoveryDiagnostic? = nil,
+        generatedMedia: AgentGeneratedMediaReference? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -150,6 +152,7 @@ public struct AgentTranscriptActivity: Codable, Identifiable, Sendable, Equatabl
         self.text = text
         self.attachments = attachments
         self.taggedFileAttachments = taggedFileAttachments
+        self.generatedMedia = generatedMedia
         self.workflow = workflow
         self.codexGoalMode = codexGoalMode
         self.isLocalControlPlaneEcho = isLocalControlPlaneEcho
@@ -175,6 +178,7 @@ public struct AgentTranscriptActivity: Codable, Identifiable, Sendable, Equatabl
         text = item.text
         attachments = item.attachments
         taggedFileAttachments = item.taggedFileAttachments
+        generatedMedia = item.generatedMedia
         workflow = item.workflow
         codexGoalMode = item.codexGoalMode
         isLocalControlPlaneEcho = item.isLocalControlPlaneEcho ? true : nil
@@ -220,12 +224,13 @@ public struct AgentTranscriptActivity: Codable, Identifiable, Sendable, Equatabl
             // Synthesized decoding cannot reject a malformed nested value without failing the whole
             // activity, so the drop happens here instead.
             laneUpdateDisplayAttribution: laneUpdateDisplayAttribution?.validated,
-            recoveryDiagnostic: recoveryDiagnostic
+            recoveryDiagnostic: recoveryDiagnostic,
+            generatedMedia: generatedMedia
         )
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, timestamp, sequenceIndex, role, itemKind, text, attachments, taggedFileAttachments
+        case id, timestamp, sequenceIndex, role, itemKind, text, attachments, taggedFileAttachments, generatedMedia
         case workflow, codexGoalMode, isLocalControlPlaneEcho, isStreaming, toolExecution, reasoning
         case isSubstantiveAssistant, sealsAssistantBoundary, userInputOrigin, delegationDecisionBatch, crossSessionAttribution, externalInputMetadata
         case laneUpdateDisplayAttribution, recoveryDiagnostic
@@ -241,6 +246,7 @@ public struct AgentTranscriptActivity: Codable, Identifiable, Sendable, Equatabl
         text = try c.decode(String.self, forKey: .text)
         attachments = try c.decode([AgentFileAttachment].self, forKey: .attachments)
         taggedFileAttachments = try c.decode([AgentTaggedFileAttachment].self, forKey: .taggedFileAttachments)
+        generatedMedia = try c.decodeIfPresent(AgentGeneratedMediaReference.self, forKey: .generatedMedia)
         workflow = try c.decodeIfPresent(AgentWorkflowDefinition.self, forKey: .workflow)
         codexGoalMode = try c.decodeIfPresent(AgentCodexGoalModeMetadata.self, forKey: .codexGoalMode)
         isLocalControlPlaneEcho = try c.decodeIfPresent(Bool.self, forKey: .isLocalControlPlaneEcho)

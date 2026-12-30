@@ -38,6 +38,8 @@ package extension CodexNativeSessionController {
             "reasoningDelta kind=\(payload.kind) chars=\(payload.text.count) itemID=\(payload.itemID ?? "nil") groupID=\(payload.groupID ?? "nil")"
         case let .reasoningCompleted(payload):
             "reasoningCompleted summary=\(payload.summary.count) content=\(payload.content.count) turnID=\(payload.scope.turnID) itemID=\(payload.scope.itemID)"
+        case let .imageGeneration(payload):
+            "imageGeneration status=\(payload.status) turnID=\(payload.scope.turnID) itemID=\(payload.scope.itemID)"
         case let .toolCall(name, invocationID, _, _):
             "toolCall tool=\(name) invocationID=\(invocationID?.uuidString ?? "nil")"
         case let .toolResult(name, invocationID, _, resultJSON, isError, _):

@@ -3016,7 +3016,154 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
 }
 
 @MainActor
+final class CodexNativeImageGenerationTests: XCTestCase {
+    func testCanonicalImageGenerationPreservesScopedLifecycleAndArtifactReferences() async {
+        let controller = makeControllerWithThread(turnID: "turn-1")
+        let started = imageItemParams(
+            turnID: "turn-1",
+            itemID: "image-item",
+            fields: ["status": .string("in_progress"), "result": .string("")]
+        )
+        let completed = imageItemParams(
+            turnID: "turn-1",
+            itemID: "image-item",
+            fields: [
+                "status": .string("completed"),
+                "savedPath": .string("/tmp/generated_images/demo.png"),
+                "result": .string("ZmFrZQ==")
+            ]
+        )
+        let completedWithFileID = imageItemParams(
+            turnID: "turn-2",
+            itemID: "image-item",
+            fields: ["status": .string("completed"), "fileId": .string("file-generated")]
+        )
+        var unrelatedStart = started
+        unrelatedStart["threadId"] = .string("thread-unrelated")
+
+        await controller.test_handleNotification(method: "item/started", params: unrelatedStart)
+        await controller.test_handleNotification(method: "item/started", params: started)
+        await controller.test_handleNotification(method: "item/started", params: started)
+        await controller.test_handleNotification(method: "item/completed", params: completed)
+        await controller.test_handleNotification(method: "item/completed", params: completed)
+        await controller.test_handleNotification(method: "item/started", params: started)
+        await controller.test_handleNotification(method: "item/completed", params: completedWithFileID)
+
+        let events = await finishAndReadEvents(from: controller)
+        let images = events.compactMap { event -> CodexNativeSessionController.ImageGenerationPayload? in
+            guard case let .imageGeneration(payload) = event else { return nil }
+            return payload
+        }
+        XCTAssertEqual(images.map(\.status), [.inProgress, .completed, .completed])
+        XCTAssertEqual(images.first?.scope, .init(turnID: "turn-1", itemID: "image-item"))
+        XCTAssertNil(images.first?.inlineResult)
+        XCTAssertEqual(images.first?.id, images.dropFirst().first?.id)
+        XCTAssertEqual(images.dropFirst().first?.savedPath, "/tmp/generated_images/demo.png")
+        XCTAssertEqual(images.dropFirst().first?.inlineResult, "ZmFrZQ==")
+        XCTAssertNotEqual(images.first?.id, images.last?.id)
+        XCTAssertEqual(images.last?.scope, .init(turnID: "turn-2", itemID: "image-item"))
+        XCTAssertNil(images.last?.inlineResult)
+        XCTAssertEqual(images.last?.fileID, "file-generated")
+    }
+
+    func testCanonicalImageGenerationReportsProviderUsageLimit() async {
+        let controller = makeControllerWithThread(turnID: "turn-1")
+        let failed = imageItemParams(
+            turnID: "turn-1",
+            itemID: "image-item",
+            fields: [
+                "status": .string("failed"),
+                "result": .string(""),
+                "failure": .object(["type": .string("usageLimitExceeded")])
+            ]
+        )
+        await controller.test_handleNotification(method: "item/completed", params: failed)
+
+        let events = await finishAndReadEvents(from: controller)
+        let images = events.compactMap { event -> CodexNativeSessionController.ImageGenerationPayload? in
+            guard case let .imageGeneration(payload) = event else { return nil }
+            return payload
+        }
+        XCTAssertEqual(images.map(\.status), [.failed])
+        XCTAssertEqual(images.first?.failureMessage, "The Codex image generation limit was reached.")
+        XCTAssertNil(images.first?.inlineResult)
+    }
+
+    private func makeControllerWithThread(turnID: String) -> CodexNativeSessionController {
+        let controller = CodexNativeSessionController(
+            client: CodexAppServerClient(),
+            runID: UUID(),
+            tabID: UUID(),
+            windowID: -1,
+            workspacePaths: .uniform(nil)
+        )
+        controller.test_installThreadState(threadID: "thread-active", authoritativeTurnID: turnID, routingTurnID: turnID)
+        return controller
+    }
+
+    private func finishAndReadEvents(from controller: CodexNativeSessionController) async -> [CodexNativeSessionController.Event] {
+        await controller.shutdown()
+        var events: [CodexNativeSessionController.Event] = []
+        for await event in controller.events {
+            events.append(event)
+        }
+        return events
+    }
+
+    private func imageItemParams(
+        turnID: String,
+        itemID: String,
+        fields: [String: CodexJSONValue] = [:]
+    ) -> [String: CodexJSONValue] {
+        var item: [String: CodexJSONValue] = [
+            "id": .string(itemID),
+            "type": .string("imageGeneration")
+        ]
+        item.merge(fields) { _, new in new }
+        return [
+            "threadId": .string("thread-active"),
+            "turnId": .string(turnID),
+            "item": .object(item)
+        ]
+    }
+}
+
+@MainActor
 final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
+    func testImageGenerationKeepsProgressVisibleUntilAllImagesSettle() async {
+        let scope = AgentSessionRuntimeStore().makeScope()
+        let coordinator = makeCoordinator(scope: scope)
+        let session = AgentTabSession(tabID: UUID())
+        session.selectedAgent = .codexExec
+        session.codexConversationID = "runtime-thread"
+        session.codexController = LifecycleNoopCodexController(recorder: LifecycleRecorder())
+        session.installRunID(UUID())
+        _ = session.beginRunAttempt(source: "test.runtime.codex-media")
+        scope.replaceSessions([session.tabID: session])
+        await coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "turn-one"), session: session)
+
+        func send(_ id: UUID, status: CodexNativeSessionController.ImageGenerationPayload.Status) async {
+            await coordinator.test_handleCodexNativeEvent(
+                .imageGeneration(.init(
+                    id: id, scope: .init(turnID: "turn-one", itemID: id.uuidString), status: status,
+                    savedPath: nil, inlineResult: nil, fileID: nil, failureMessage: nil
+                )),
+                session: session
+            )
+        }
+
+        let first = UUID()
+        let second = UUID()
+        await send(first, status: .inProgress)
+        await send(second, status: .inProgress)
+        XCTAssertEqual(session.runningStatusText, "Generating image…")
+        await send(first, status: .failed)
+        XCTAssertEqual(session.runningStatusText, "Generating image…")
+        await send(second, status: .failed)
+        XCTAssertNil(session.runningStatusText)
+        XCTAssertEqual(session.items.filter { $0.kind == .error }.map(\.text), ["Image generation failed.", "Image generation failed."])
+    }
+
     func testNativeUsageAndActivityContinueWithoutViewModelOrPresentation() async throws {
         let scope = AgentSessionRuntimeStore().makeScope()
         let coordinator = makeCoordinator(scope: scope)

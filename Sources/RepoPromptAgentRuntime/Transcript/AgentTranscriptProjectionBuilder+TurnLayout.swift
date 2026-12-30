@@ -265,7 +265,7 @@ extension AgentTranscriptProjectionBuilder {
                 toolSlots: info?.toolSlots ?? [:],
                 preorderedActivities: info?.orderedBySpan[span.id]
             )
-            if let info {
+            if info != nil || leafDescriptors.contains(where: \.containsGeneratedMedia) {
                 var cuts: [Int] = []
                 var content: [CollapsibleLeafDescriptor] = []
                 for leaf in leafDescriptors {
@@ -277,14 +277,14 @@ extension AgentTranscriptProjectionBuilder {
                 }
                 if let split = AgentTranscriptReplySplitPlan(
                     compactLeafCount: content.count,
-                    replyIndices: content.indices.filter { content[$0].isReply },
-                    buckets: info.buckets.isEmpty ? [] : content.map(\.replyBucket),
+                    replyIndices: content.indices.filter { content[$0].isReply || content[$0].containsGeneratedMedia },
+                    buckets: info?.buckets.isEmpty != false ? [] : content.map(\.replyBucket),
                     conclusionCuts: cuts
                 ) {
                     // Each group and standalone reply contributes one row. An otherwise
                     // empty group can still carry the span's retained summary.
                     count += split.segments.count
-                    if span.collapsedSummary != nil, content.allSatisfy(\.isReply) {
+                    if span.collapsedSummary != nil, content.allSatisfy({ $0.isReply || $0.containsGeneratedMedia }) {
                         count += 1
                     }
                 } else if !content.isEmpty || span.collapsedSummary != nil {
@@ -317,6 +317,7 @@ extension AgentTranscriptProjectionBuilder {
         if let summaryRow = middleSummaryRow(for: turn) {
             rows.append(summaryRow)
         }
+        rows.append(contentsOf: compactedMediaBlocks(for: turn, archived: turn.retentionTier == .archived).flatMap(\.rows))
         if let conclusionRow = conclusionRow(for: turn) {
             rows.append(conclusionRow)
         }
@@ -557,7 +558,8 @@ extension AgentTranscriptProjectionBuilder {
                     rowCount: 1,
                     isReply: replyIDs.contains(activity.id),
                     replyBucket: replyBuckets[activity.id] ?? 0,
-                    activityID: activity.id
+                    activityID: activity.id,
+                    containsGeneratedMedia: activity.generatedMedia != nil
                 ))
                 leafIsCompanion.append(false)
             case .standaloneNote:
@@ -790,9 +792,11 @@ extension AgentTranscriptProjectionBuilder {
             breaks.removeAll { $0 == 1 }
         }
         breaks = Array(Set(breaks)).sorted()
-        if replyPresentation, !breaks.isEmpty || groupedPrefix.contains(where: \.isReply) || (protectBufferedNarration && bufferedLeadingDescriptor != nil && bufferedLeadingDescriptor?.isReply == false) {
+        let hasGeneratedMedia = collapsedPrefix.contains(where: \.containsGeneratedMedia)
+        let showsReplies = replyPresentation && (!breaks.isEmpty || groupedPrefix.contains(where: \.isReply) || (protectBufferedNarration && bufferedLeadingDescriptor != nil && bufferedLeadingDescriptor?.isReply == false))
+        if hasGeneratedMedia || showsReplies {
             let descriptors = Array(collapsedPrefix)
-            var replies = descriptors.indices.filter { descriptors[$0].isReply }
+            var replies = descriptors.indices.filter { descriptors[$0].containsGeneratedMedia || (replyPresentation && descriptors[$0].isReply) }
             if !protectBufferedNarration, bufferedLeadingDescriptor != nil, replies.first != 0 { replies.insert(0, at: 0) }
             let plan = AgentTranscriptReplySplitPlan(
                 leafCount: descriptors.count,

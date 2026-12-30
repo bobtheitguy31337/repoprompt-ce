@@ -341,6 +341,22 @@ struct AgentMessageBubble: View {
 
     @ViewBuilder
     private var assistantContent: some View {
+        if item.generatedMedia == nil || !item.text.isEmpty {
+            if let promptManager {
+                AgentAssistantMediaLinks(files: promptManager.fileManager, workspaceID: currentWorkspaceID) {
+                    assistantTextContent
+                }
+            } else {
+                assistantTextContent
+            }
+        }
+        if let media = item.generatedMedia {
+            AgentGeneratedMediaView(media: media)
+        }
+    }
+
+    @ViewBuilder
+    private var assistantTextContent: some View {
         if shouldShowCollapsedAssistantView {
             CollapsibleAssistantTranscriptContent(
                 text: item.text,

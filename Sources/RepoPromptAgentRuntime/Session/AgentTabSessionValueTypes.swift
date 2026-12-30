@@ -35,6 +35,7 @@ package enum AgentRunningStatusSource: Equatable {
     case transport
     case reasoning
     case reconnect
+    case media
 }
 
 package struct AgentCodexReasoningSegmentState {
