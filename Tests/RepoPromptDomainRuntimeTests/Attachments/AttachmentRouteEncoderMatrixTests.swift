@@ -25,7 +25,7 @@ final class AttachmentRouteEncoderMatrixTests: XCTestCase {
         case .customOpenAI: .domainRuntime(Self.customOpenAI)
         case .claudeCodeStreamJSON: .domainRuntime(Self.claudeStreamJSON)
         case .acp: .domainRuntime(Self.acp)
-        case .anthropicMessages, .openAIChat, .openAIResponses, .codexAppServer, .grokBuild: .appTarget
+        case .anthropicMessages, .openAIChat, .openAIResponses, .codexAppServer, .grokBuild, .githubCopilot: .appTarget
         }
     }
 

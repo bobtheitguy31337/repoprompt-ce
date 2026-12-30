@@ -171,6 +171,7 @@ public final class APISettingsViewModel {
     }
 
     private(set) var isDevinRuntimeInstalled = false
+    private(set) var isGitHubCopilotConnected = false
     private(set) var directConnectedCLIProviders: Set<AgentProviderKind> = []
 
     /// CLI connection flags are persisted configuration hints, not proof that the provider is
@@ -323,18 +324,25 @@ public final class APISettingsViewModel {
         let standaloneOverride = antigravityCLIInstalledProvider?()
         let runtimeOverride = antigravityRuntimeInstalledProvider?()
         let devinOverride = devinRuntimeInstalledProvider?()
+        let githubCopilotOverride = githubCopilotConnectedProvider?()
         let task = Task { [weak self] in
             guard !Task.isCancelled, self?.hasPreparedForWindowClose == false else {
                 self?.cliAvailabilityRefresh = nil
                 return false
             }
-            let probe = Task.detached(priority: .userInitiated) { () -> (Bool, Bool, Bool)? in
+            let probe = Task.detached(priority: .userInitiated) { () -> (standalone: Bool, runtime: Bool, devin: Bool, githubCopilot: Bool)? in
                 guard !Task.isCancelled else { return nil }
                 let standalone = standaloneOverride ?? (AntigravityCLILocator.installedCommand() != nil)
                 let runtime = runtimeOverride ?? (standalone || AntigravityRuntimeManager.installedRuntimeSync() != nil)
                 guard !Task.isCancelled else { return nil }
                 let devin = devinOverride ?? DevinRuntimeLocator.isInstalledSync(forceRefresh: forceDevinRefresh)
-                return (standalone, runtime, devin)
+                guard !Task.isCancelled else { return nil }
+                let githubCopilot = if let githubCopilotOverride {
+                    githubCopilotOverride
+                } else {
+                    await GitHubCopilotCLI.isSignedIn()
+                }
+                return (standalone, runtime, devin, githubCopilot)
             }
             let result = await withTaskCancellationHandler {
                 await probe.value
@@ -343,9 +351,15 @@ public final class APISettingsViewModel {
             }
             guard let self else { return false }
             cliAvailabilityRefresh = nil
-            guard !Task.isCancelled, !hasPreparedForWindowClose, let (standalone, runtime, devin) = result else { return false }
-            let modelsChanged = standalone != isAntigravityCLIInstalled || devin != isDevinRuntimeInstalled
-            applyCLIAvailability(standalone: standalone, runtime: runtime, devin: devin)
+            guard !Task.isCancelled, !hasPreparedForWindowClose, let result else { return false }
+            let githubCopilotChanged = result.githubCopilot != isGitHubCopilotConnected
+            let modelsChanged = result.standalone != isAntigravityCLIInstalled
+                || result.devin != isDevinRuntimeInstalled
+                || githubCopilotChanged
+            if githubCopilotChanged {
+                isGitHubCopilotConnected = result.githubCopilot
+            }
+            applyCLIAvailability(standalone: result.standalone, runtime: result.runtime, devin: result.devin)
             if modelsChanged { rebuildAvailableModels() }
             if !isCLIAvailabilityInitialized {
                 isCLIAvailabilityInitialized = true
@@ -620,6 +634,7 @@ public final class APISettingsViewModel {
     let antigravityRuntimeInstalledProvider: (@MainActor () -> Bool)?
     let antigravityCLIInstalledProvider: (@MainActor () -> Bool)?
     let devinRuntimeInstalledProvider: (@MainActor () -> Bool)?
+    let githubCopilotConnectedProvider: (@MainActor () -> Bool)?
     let codexModelPollingService: CodexModelPollingService
     let codexManagedAuthRecovery: any CodexManagedAuthRecovering
     let codexSessionFence: CodexManagedSessionFence
@@ -644,7 +659,8 @@ public final class APISettingsViewModel {
         contextBuilderProviderValidationWillBegin: (@MainActor @Sendable () async -> Void)? = nil,
         antigravityRuntimeInstalledProvider: (@MainActor () -> Bool)? = nil,
         antigravityCLIInstalledProvider: (@MainActor () -> Bool)? = nil,
-        devinRuntimeInstalledProvider: (@MainActor () -> Bool)? = nil
+        devinRuntimeInstalledProvider: (@MainActor () -> Bool)? = nil,
+        githubCopilotConnectedProvider: (@MainActor () -> Bool)? = nil
     ) {
         self.modelPreferences = modelPreferences ?? Self.sharedModelPreferences
         self.aiQueriesService = aiQueriesService
@@ -652,6 +668,7 @@ public final class APISettingsViewModel {
         self.antigravityRuntimeInstalledProvider = antigravityRuntimeInstalledProvider
         self.antigravityCLIInstalledProvider = antigravityCLIInstalledProvider
         self.devinRuntimeInstalledProvider = devinRuntimeInstalledProvider
+        self.githubCopilotConnectedProvider = githubCopilotConnectedProvider
         self.codexModelPollingService = codexModelPollingService
         self.cursorModelPollingService = cursorModelPollingService
         self.codexManagedAuthRecovery = codexManagedAuthRecovery
@@ -660,11 +677,14 @@ public final class APISettingsViewModel {
         self.storedDataLoadBoundary = storedDataLoadBoundary
         self.contextBuilderProviderValidationWillBegin = contextBuilderProviderValidationWillBegin
         installCLIConnectionObservers()
+        isGitHubCopilotConnected = githubCopilotConnectedProvider?() ?? false
         if antigravityCLIInstalledProvider != nil || antigravityRuntimeInstalledProvider != nil || devinRuntimeInstalledProvider != nil {
             let standalone = antigravityCLIInstalledProvider?() ?? false
             let devin = devinRuntimeInstalledProvider?() ?? false
             applyCLIAvailability(standalone: standalone, runtime: antigravityRuntimeInstalledProvider?() ?? standalone, devin: devin)
-            if standalone || devin { rebuildAvailableModels() }
+        }
+        if isAntigravityCLIInstalled || isDevinRuntimeInstalled || isGitHubCopilotConnected {
+            rebuildAvailableModels()
         }
         refreshDirectConnectedCLIProviders()
         refreshAgentAvailability()
@@ -957,6 +977,8 @@ extension APISettingsViewModel {
                 && ACPAIModelCatalog.antigravityModelOption(for: model.modelName) != nil
         case .devin:
             return isDevinRuntimeInstalled
+        case .githubCopilot:
+            return isGitHubCopilotConnected
         }
     }
 }

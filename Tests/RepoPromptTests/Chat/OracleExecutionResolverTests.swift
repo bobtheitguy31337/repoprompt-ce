@@ -3,6 +3,7 @@ import JSONSchema
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
+import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import XCTest
 
@@ -19,6 +20,49 @@ final class OracleExecutionResolverTests: XCTestCase {
         XCTAssertEqual(execution.roster.orderedModels.map(\.modelID), [model.rawValue])
         XCTAssertEqual(execution.models.first?.openAIReasoningMode, "pro")
         XCTAssertEqual(execution.models.first?.modelName, "gpt-6-astra")
+    }
+
+    func testSavedCopilotModelResolvesWhenConnected() throws {
+        let model = AIModel.githubCopilotDefault
+        let persistedModelID = "github_copilot_default"
+        let snapshot = makeSnapshot(presets: [], profile: AgentModelsSettingsProfile(planningModelRaw: persistedModelID))
+        let keyManager = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+        let aiQueriesService = AIQueriesService(keyManager: keyManager)
+
+        func makeSettings(copilotConnected: Bool) -> APISettingsViewModel {
+            APISettingsViewModel(
+                aiQueriesService: aiQueriesService,
+                keyManager: keyManager,
+                loadStoredDataOnInit: false,
+                antigravityRuntimeInstalledProvider: { false },
+                antigravityCLIInstalledProvider: { false },
+                devinRuntimeInstalledProvider: { false },
+                githubCopilotConnectedProvider: { copilotConnected }
+            )
+        }
+
+        XCTAssertEqual(model.rawValue, persistedModelID)
+        XCTAssertEqual(model.providerType, .githubCopilot)
+        XCTAssertEqual(model.displayName, "GitHub Copilot")
+        XCTAssertEqual(model.displayName, "GitHub Copilot")
+
+        let connected = makeSettings(copilotConnected: true)
+        XCTAssertTrue(connected.isProviderConfigured(for: model))
+        let execution = try makeResolver(available: Set(connected.availableModels)).resolve(
+            choice: .automatic,
+            mode: "review",
+            snapshot: snapshot
+        )
+        XCTAssertEqual(execution.models, [model])
+        XCTAssertEqual(execution.roster.orderedModels.map(\.modelID), [persistedModelID])
+        XCTAssertEqual(execution.roster.orderedModels.map(\.providerID), ["githubCopilot"])
+
+        let disconnected = makeSettings(copilotConnected: false)
+        XCTAssertFalse(disconnected.isProviderConfigured(for: model))
+        let disconnectedResolver = makeResolver(available: Set(disconnected.availableModels))
+        XCTAssertThrowsError(try disconnectedResolver.resolve(choice: .automatic, mode: "review", snapshot: snapshot)) { error in
+            XCTAssertEqual(error as? OracleExecutionResolutionError, .unavailableModel(presetName: nil, laneIndex: 0, model: model))
+        }
     }
 
     func testMixedProviderResolverCapturesOrderedProviderIdentityWithoutDeduplicating() throws {

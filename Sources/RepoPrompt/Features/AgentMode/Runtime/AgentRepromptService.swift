@@ -73,7 +73,7 @@ struct AgentRepromptService {
 
     static func timeout(for provider: AIProviderType) -> TimeInterval {
         switch provider {
-        case .claudeCode, .codex, .cursor, .openCode, .devin, .grokBuild: 120
+        case .claudeCode, .codex, .cursor, .openCode, .devin, .grokBuild, .githubCopilot: 120
         default: 60
         }
     }

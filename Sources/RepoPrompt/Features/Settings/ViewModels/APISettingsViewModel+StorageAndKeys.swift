@@ -863,6 +863,10 @@ extension APISettingsViewModel {
             modelSet.formUnion(AIModel.modelsForProvider(.devin))
         }
 
+        if isGitHubCopilotConnected {
+            modelSet.formUnion(AIModel.modelsForProvider(.githubCopilot))
+        }
+
         // ── Custom provider (OpenAI compatible) ────────────────────────────────
         if isCustomProviderValid,
            let config = try? CustomProviderConfiguration.load()
@@ -933,6 +937,7 @@ extension APISettingsViewModel {
         case .openCode: "opencode"
         case .antigravity: "antigravity"
         case .devin: "devin"
+        case .githubCopilot: "github_copilot"
         }
     }
 
@@ -1009,7 +1014,7 @@ extension APISettingsViewModel {
                 break
             case .grokBuild:
                 break
-            case .antigravity, .devin:
+            case .antigravity, .devin, .githubCopilot:
                 break
             }
 
@@ -1073,7 +1078,7 @@ extension APISettingsViewModel {
             break
         case .grokBuild:
             break
-        case .antigravity, .devin:
+        case .antigravity, .devin, .githubCopilot:
             break
         }
         await updateAvailableModels()

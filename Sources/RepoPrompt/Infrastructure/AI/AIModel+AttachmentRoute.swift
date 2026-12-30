@@ -18,6 +18,7 @@ extension AIModel {
         case .codex: .codexAppServer
         case .openCode, .cursor, .antigravity, .devin: .acp
         case .grokBuild: .grokBuild
+        case .githubCopilot: .githubCopilot
         }
     }
 }

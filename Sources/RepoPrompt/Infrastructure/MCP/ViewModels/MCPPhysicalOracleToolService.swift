@@ -372,6 +372,8 @@ struct MCPPhysicalOracleToolService {
             return "Connect Claude Code in Settings."
         case .antigravity:
             return "Sign in with agy and test Google Antigravity in Settings → CLI Providers."
+        case .githubCopilot:
+            return "Sign in to GitHub Copilot in Settings → API Providers."
         default:
             return "Please check that the \(model.providerType.displayName) API key is configured in Settings."
         }

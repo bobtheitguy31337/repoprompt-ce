@@ -55,6 +55,7 @@ enum AppOracleGroupRouting {
         case .grokBuild: "grokBuild"
         case .antigravity: "antigravity"
         case .devin: "devin"
+        case .githubCopilot: "githubCopilot"
         }
     }
 }

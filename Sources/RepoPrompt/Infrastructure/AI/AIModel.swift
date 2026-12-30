@@ -240,6 +240,7 @@ extension AIModel {
         ModelInfo(model: .gemini3FlashPreview, rawValue: "gemini-3-flash-preview", actualName: nil, displayName: "Gemini 3.0 Flash Preview", provider: ProviderIndex.gemini),
 
         // Special Models
+        ModelInfo(model: .githubCopilotDefault, rawValue: "github_copilot_default", actualName: "github-copilot", displayName: "GitHub Copilot", provider: ProviderIndex.special),
         ModelInfo(model: .ollama, rawValue: "Ollama", actualName: nil, displayName: "local/", provider: ProviderIndex.special),
         // OpenRouter Models
         ModelInfo(model: .openrouterDeepseekChat, rawValue: "deepseek/deepseek-chat-v3-0324", actualName: nil, displayName: "oRouter/Deepseek V3 (03-24)", provider: ProviderIndex.openRouter),
@@ -558,6 +559,7 @@ extension AIModel {
         case .grokBuild: GrokBuildCLIProvider.self
         case .antigravity: AntigravityChatProvider.self
         case .devin: DevinCLIProvider.self
+        case .githubCopilot: GitHubCopilotCLIProvider.self
         }
     }
 
@@ -589,6 +591,7 @@ extension AIModel {
         case .grokBuildCustom: return .grokBuild
         case .antigravityCustom: return .antigravity
         case .devinCustom: return .devin
+        case .githubCopilotDefault: return .githubCopilot
         case .customProviderUser: return .customProvider
         // or, if you prefer the old modelGroups approach:
         default:
@@ -1192,7 +1195,7 @@ extension AIModel {
             return SwiftOpenAI.Model.custom(modelName)
         case .anthropic:
             return SwiftAnthropic.Model.other(modelName)
-        case .azure, .openRouter, .customProvider, .claudeCode, .codex, .openCode, .cursor, .grokBuild, .antigravity, .devin:
+        case .azure, .openRouter, .customProvider, .claudeCode, .codex, .openCode, .cursor, .grokBuild, .antigravity, .devin, .githubCopilot:
             // For these providers, use the actual model name when available
             if let modelInfo = Self.modelDefinitions.first(where: { $0.model == self }),
                let actualName = modelInfo.actualName
@@ -1411,6 +1414,8 @@ extension AIModel {
             models = ACPAIModelCatalog.antigravityModelsFromStore()
         case .devin:
             models = ACPAIModelCatalog.devinModelsFromStore()
+        case .githubCopilot:
+            models = [.githubCopilotDefault]
         }
 
         // Filter out models that are not yet available based on their release date
@@ -1771,6 +1776,7 @@ extension AIModel {
         models.append(contentsOf: ACPAIModelCatalog.antigravityModelsFromStore())
         models.append(contentsOf: ACPAIModelCatalog.devinModelsFromStore())
         models.append(.ollama)
+        models.append(.githubCopilotDefault)
         // Filter out models that are not yet available based on their release date
         return models.filter(\.isAvailable)
     }

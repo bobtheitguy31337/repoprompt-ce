@@ -143,6 +143,9 @@ struct AIModelDropdown: View {
             if provider == .claudeCode {
                 return aiModelClaudeCodeTopLevelMenuItems(for: models)
             }
+            if provider == .githubCopilot {
+                return models.map(aiModelMenuItem)
+            }
 
             let providerItems: [StableMenuItem] = if provider == .codex {
                 AIModel.codexMenuGroups(for: models).map { group in

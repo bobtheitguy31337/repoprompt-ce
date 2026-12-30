@@ -303,6 +303,7 @@ final class OracleImageSerializationTests: XCTestCase {
         XCTAssertEqual(AIModel.ollama.attachmentRoute, .openAIChat)
         XCTAssertEqual(AIModel.claude4Sonnet.attachmentRoute, .anthropicMessages)
         XCTAssertEqual(AIModel.grokBuildCustom(name: "grok").attachmentRoute, .grokBuild)
+        XCTAssertEqual(AIModel.githubCopilotDefault.attachmentRoute, .githubCopilot)
         XCTAssertEqual(AIModel.azureCustom(name: "azure").attachmentRoute, .openAIChat)
         XCTAssertEqual(AIModel.customProviderUser(name: "custom").attachmentRoute, .customOpenAI)
     }
@@ -657,6 +658,7 @@ final class AttachmentRouteEncoderMatrixAppTests: XCTestCase {
         case .openAIResponses: .appTarget(Self.openAIResponses)
         case .codexAppServer: .appTarget(Self.codex)
         case .grokBuild: .appTarget(Self.grok)
+        case .githubCopilot: .appTarget(Self.githubCopilot)
         case .customOpenAI, .claudeCodeStreamJSON, .acp: .domainRuntime
         }
     }
@@ -687,7 +689,7 @@ final class AttachmentRouteEncoderMatrixAppTests: XCTestCase {
                 exercised += 1
             }
         }
-        XCTAssertEqual(exercised, 5 * AttachmentKind.allCases.count)
+        XCTAssertEqual(exercised, 6 * AttachmentKind.allCases.count)
     }
 
     func testOpenAIChatRefusesThePDFByNameAndStillPlansTheCSVAndPNG() throws {
@@ -823,6 +825,11 @@ final class AttachmentRouteEncoderMatrixAppTests: XCTestCase {
         }
         if isInlineBlock(turn.text) { emitted.insert(.inlineText) }
         return emitted
+    }
+
+    private static func githubCopilot(_ attachments: [OracleAttachment]) throws -> Set<Emitted> {
+        let prompt = try GitHubCopilotCLIProvider.promptText(from: message(attachments))
+        return isInlineBlock(prompt) ? [.inlineText] : []
     }
 
     private static func grok(_ attachments: [OracleAttachment]) async throws -> Set<Emitted> {

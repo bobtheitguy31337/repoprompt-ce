@@ -27,6 +27,8 @@ struct APISettingsView: View {
     @State private var isLoadingGrok = false
     @State private var isLoadingGroq = false
     @State private var isLoadingZAI = false
+    @State private var githubCopilotSignInTask: Task<Void, Never>?
+    @State private var githubCopilotSignInError: String?
 
     @State private var showOpenAIAdvanced = false
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
@@ -43,7 +45,7 @@ struct APISettingsView: View {
                     Text("API Providers")
                         .font(fontPreset.swiftUIFont(sizeAtNormal: 22, weight: .semibold))
 
-                    Text("API keys for direct model access — primarily used by the Oracle Model, built-in chat, and legacy integrations. To add CLI-backed agents (Claude Code, Codex, OpenCode, Cursor), use CLI Providers under Agent Mode.")
+                    Text("Connect providers for built-in chat and Oracle. Manage CLI-backed agents under Agent Mode → CLI Providers.")
                         .font(fontPreset.subheadlineFont)
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -63,6 +65,11 @@ struct APISettingsView: View {
                         closeAction: closeAction
                     )
                 }
+
+                githubCopilotSection
+
+                Divider()
+                    .padding(.horizontal, -24)
 
                 // Anthropic
                 apiKeySection(
@@ -286,6 +293,8 @@ struct APISettingsView: View {
             .padding()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task { _ = await viewModel.refreshCLIAvailability() }
+        .onDisappear { githubCopilotSignInTask?.cancel() }
         .sheet(isPresented: $showSecureStorageRepair) {
             SecureStorageRepairView(viewModel: secureStorageRepairViewModel) {
                 Task {
@@ -300,6 +309,58 @@ struct APISettingsView: View {
                 message: Text(alertMessage),
                 dismissButton: .default(Text("OK"))
             )
+        }
+    }
+
+    private var githubCopilotSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("GitHub Copilot")
+                .font(.headline)
+            Text("Use your GitHub Copilot account in built-in chat and Oracle.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                if let githubCopilotSignInTask {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityHidden(true)
+                    Text("Setting up GitHub Copilot. Finish signing in when your browser opens.")
+                    Button("Cancel") { githubCopilotSignInTask.cancel() }
+                } else if viewModel.isGitHubCopilotConnected {
+                    Label("Connected", systemImage: "checkmark.circle")
+                } else if viewModel.isCLIAvailabilityInitialized {
+                    Button("Sign in with GitHub", action: signInToGitHubCopilot)
+                } else {
+                    Text("Checking connection…")
+                }
+            }
+            if let githubCopilotSignInError, !viewModel.isGitHubCopilotConnected {
+                Text(githubCopilotSignInError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func signInToGitHubCopilot() {
+        guard githubCopilotSignInTask == nil else { return }
+        githubCopilotSignInError = nil
+        githubCopilotSignInTask = Task { @MainActor in
+            defer { githubCopilotSignInTask = nil }
+            do {
+                try await GitHubCopilotCLI.beginSignIn()
+                _ = await viewModel.refreshDirectCLIProviderConnectionState(afterProviderChange: true, forceDevinRefresh: false)
+                try Task.checkCancellation()
+                if viewModel.isGitHubCopilotConnected {
+                    onAPIKeyUpdated?()
+                } else {
+                    githubCopilotSignInError = "RepoPrompt couldn’t verify the GitHub Copilot connection. Try signing in again."
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                githubCopilotSignInError = error.localizedDescription
+            }
         }
     }
 

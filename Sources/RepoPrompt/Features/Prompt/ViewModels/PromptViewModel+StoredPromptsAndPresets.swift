@@ -1211,7 +1211,7 @@ extension PromptViewModel {
                 return true
             }
             switch model.providerType {
-            case .claudeCode, .codex, .openCode, .cursor, .grokBuild, .antigravity:
+            case .claudeCode, .codex, .openCode, .cursor, .grokBuild, .antigravity, .githubCopilot:
                 return true
             default:
                 // Check if the model's provider has an API key configured

@@ -10,6 +10,7 @@ package enum AttachmentRoute: String, CaseIterable {
     case codexAppServer
     case acp
     case grokBuild
+    case githubCopilot
 }
 
 package enum ImageRung: Equatable { case nativeImage, unsupported }
@@ -113,9 +114,9 @@ package struct AttachmentRouteCapability: Equatable {
                 binary: .unsupported,
                 maxEncodedRequestBytes: nil
             )
-        case .grokBuild:
+        case .grokBuild, .githubCopilot:
             AttachmentRouteCapability(
-                displayName: "Grok Build",
+                displayName: route == .grokBuild ? "Grok Build" : "GitHub Copilot",
                 image: .unsupported,
                 pdf: .unsupported,
                 text: .inlineText,

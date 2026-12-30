@@ -903,6 +903,8 @@ enum SettingsTab: String, CaseIterable {
                 "groq",
                 "grok",
                 "fireworks",
+                "github copilot",
+                "copilot cli",
                 "ollama",
                 "local",
                 "add api key",

@@ -172,6 +172,8 @@ public enum AIModel: Equatable, Hashable, Sendable {
     /// Ollama
     case ollama
 
+    case githubCopilotDefault
+
     // OpenRouter Models
     case openrouterDeepseekChat
     case openrouterGpt5
@@ -424,6 +426,7 @@ public enum AIModel: Equatable, Hashable, Sendable {
         case deepseekChat
         case deepseekReasoner
         case ollama
+        case githubCopilotDefault
         case openrouterDeepseekChat
         case openrouterGpt5
         case openrouterGeminiFlash
@@ -806,6 +809,8 @@ public enum AIModel: Equatable, Hashable, Sendable {
             .staticCase(.deepseekReasoner)
         case .ollama:
             .staticCase(.ollama)
+        case .githubCopilotDefault:
+            .staticCase(.githubCopilotDefault)
         case .openrouterDeepseekChat:
             .staticCase(.openrouterDeepseekChat)
         case .openrouterGpt5:

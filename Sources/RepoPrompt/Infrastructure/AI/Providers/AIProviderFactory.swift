@@ -38,7 +38,7 @@ class AIProviderFactory {
         }
 
         // CLI providers don't need API keys - they leverage existing authentication
-        if providerType == .claudeCode || providerType == .codex || providerType == .openCode || providerType == .cursor || providerType == .grokBuild || providerType == .antigravity || providerType == .devin {
+        if providerType == .claudeCode || providerType == .codex || providerType == .openCode || providerType == .cursor || providerType == .grokBuild || providerType == .antigravity || providerType == .devin || providerType == .githubCopilot {
             return try await createProvider(
                 for: providerType,
                 key: "",
@@ -116,6 +116,15 @@ class AIProviderFactory {
             return AntigravityChatProvider()
         case .devin:
             return DevinCLIProvider()
+        case .githubCopilot:
+            guard let executableURL = GitHubCopilotRuntimeManager.installedExecutableURL() else {
+                throw AIProviderError.invalidConfiguration(detail: "Connect GitHub Copilot in Settings → Models & Providers → API Providers.")
+            }
+            return GitHubCopilotCLIProvider(
+                executableURL: executableURL,
+                environment: { await GitHubCopilotCLI.filteredEnvironment() },
+                configurationDirectory: GitHubCopilotCLI.configurationDirectory
+            )
         case .customProvider:
             let config = try CustomProviderConfiguration.load()
 
@@ -218,6 +227,7 @@ extension AIProviderType {
         case .grokBuild: "Grok Build"
         case .antigravity: "Google Antigravity"
         case .devin: "Devin"
+        case .githubCopilot: "GitHub Copilot"
         }
     }
 

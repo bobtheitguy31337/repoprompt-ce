@@ -20,4 +20,5 @@ package enum AIProviderType: Codable, Equatable {
     case grokBuild // Grok Build CLI provider case
     case antigravity
     case devin
+    case githubCopilot
 }

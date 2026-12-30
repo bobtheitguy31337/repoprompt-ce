@@ -106,15 +106,19 @@ final class AttachmentPlannerTests: XCTestCase {
         }
     }
 
-    func testImageIsRefusedOnGrokBuildAndNativeElsewhere() throws {
+    func testImageIsRefusedOnTextOnlyRoutesAndNativeElsewhere() throws {
         let png = try AttachmentTestFixtures.requireEncodedImage(.png)
         let attachment = AttachmentTestFixtures.attachment(.image(.png, png), fileName: "shot.png")
 
-        guard case let .failure(error) = plan([attachment], route: .grokBuild) else {
-            return XCTFail("Grok Build cannot carry images")
+        let textOnlyRoutes: Set<AttachmentRoute> = [.grokBuild, .githubCopilot]
+        for route in textOnlyRoutes {
+            guard case let .failure(error) = plan([attachment], route: route) else {
+                XCTFail("\(route) cannot carry images")
+                continue
+            }
+            XCTAssertTrue(error.localizedDescription.contains("shot.png"), "\(route)")
         }
-        XCTAssertTrue(error.localizedDescription.contains("shot.png"))
-        for route in AttachmentRoute.allCases where route != .grokBuild {
+        for route in AttachmentRoute.allCases where !textOnlyRoutes.contains(route) {
             XCTAssertEqual(try plan([attachment], route: route).get().map(\.delivery), [.nativeImage(.png, png)], "\(route)")
         }
     }

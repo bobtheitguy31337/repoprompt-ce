@@ -79,6 +79,8 @@ struct OptimizedModelPicker: View {
                             }
                         }
                     }
+                } else if provider == .githubCopilot, let models = cachedGroups[provider] {
+                    providerModelMenuContent(provider: provider, models: models)
                 } else {
                     Menu(AIProviderType.displayName(for: provider)) {
                         if let models = cachedGroups[provider] {
