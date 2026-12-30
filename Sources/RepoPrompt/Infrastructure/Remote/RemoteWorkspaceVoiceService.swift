@@ -837,7 +837,7 @@ extension RemoteWorkspaceVoiceService {
             guard let identity = workspace.writer(notice.key.session)?.identity else {
                 throw RemoteWorkspaceVoiceInput.ReplyError.stale
             }
-            let response = try await workspace.dispatch(request) { [weak self] in
+            let response = try await workspace.dispatch(request, nil) { [weak self] in
                 self?.currentNotice(notice.key.session) == notice && workspace.writer(notice.key.session)?.identity == identity
             }
             try requireAccess()
