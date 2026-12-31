@@ -843,7 +843,11 @@ class ModuleExecutionTests(unittest.TestCase):
 
     def test_single_module_suite_and_method_keep_isolated_runtime_with_four_workers(self) -> None:
         suite = "RepoPromptMCPCoreTests.CLIModeParsingTests"
-        for pattern in ("CLIMode", "CLIModeParsingTests/testA"):
+        for pattern, expected_selector in [
+            ("CLIMode", suite),
+            ("CLIModeParsingTests/testA", suite + "/testA"),
+            ("CLIModeParsingTests/test(A|B)", suite + "/testA," + suite + "/testB"),
+        ]:
             with self.subTest(pattern=pattern), mock.patch.dict(os.environ, {
                 "PATH": "/usr/bin", "HOME": "/real", "CFFIXED_USER_HOME": "/real", "TMPDIR": "/outside",
                 "REPOPROMPT_FAST_DEV_BUILD": "0", "REPOPROMPT_DEFAULT_BUILD_SYSTEM": "native",
@@ -858,14 +862,14 @@ class ModuleExecutionTests(unittest.TestCase):
                     swift_binary="swift", cwd=self.root, module="RepoPromptMCPCoreTests",
                     test_filter=pattern, jobs=4, executor=execute,
                     bundle_locator=lambda *_: Path("/b/RepoPromptMCPCoreTests.xctest"),
-                    lister=lambda *_: [suite + "/testA", suite + "/testB"],
+                    lister=lambda *_: [suite + "/testA", suite + "/testB", suite + "/testC"],
                     xctest_binary=lambda: ("/x/xctest",),
                 )
                 self.assertEqual(result, 0)
                 self.assertEqual(len(calls), 2)
                 self.assertEqual(calls[0][1]["HOME"], "/real")
                 command, env = calls[1]
-                self.assertEqual(command[2], suite if pattern == "CLIMode" else suite + "/testA")
+                self.assertEqual(command[2], expected_selector)
                 root = Path(env["REPOPROMPT_TEST_SANDBOX_ROOT"])
                 self.assertIn("rpce-module-tests-", str(root))
                 for key in ("HOME", "CFFIXED_USER_HOME", "TMPDIR", "TMP", "TEMP", "XDG_CONFIG_HOME"):
@@ -1024,7 +1028,21 @@ class ModuleExecutionTests(unittest.TestCase):
         })
         self.assertEqual(argv[2:], ["--local", "--module", "RepoPromptMCPCoreTests", "--filter", "X"])
         self.assertEqual(lanes, ["build"])
-        self.assertFalse(conductor.BuildCacheManager.eligible("test", {"module": "RepoPromptMCPCoreTests"}))
+        selectors = {k: os.environ[k] for k in ("PATH", "DEVELOPER_DIR", "TOOLCHAINS") if k in os.environ}
+        self.assertFalse(
+            conductor.BuildCacheManager.eligible(
+                "test",
+                {"module": "RepoPromptMCPCoreTests"},
+                env={**selectors, "REPOPROMPT_DEFAULT_BUILD_SYSTEM": "native"},
+            )
+        )
+        self.assertTrue(
+            conductor.BuildCacheManager.eligible(
+                "test",
+                {"module": "RepoPromptMCPCoreTests"},
+                env={**selectors, "REPOPROMPT_DEFAULT_BUILD_SYSTEM": "swiftbuild"},
+            )
+        )
         self.assertTrue(conductor.BuildCacheManager.eligible("test", {}))
 
     def test_conductor_measurement_builds_use_a_separate_scratch_path(self) -> None:
@@ -1061,7 +1079,8 @@ class ModuleExecutionTests(unittest.TestCase):
         })
         self.assertEqual(fast_plain[:4], ["swift", "build", "--product", "RepoPrompt"])
         self.assertIn("--disable-index-store", fast_plain)
-        self.assertIn("-gline-tables-only", fast_plain)
+        self.assertIn("-debug-info-format", fast_plain)
+        self.assertIn("none", fast_plain)
         self.assertEqual(fast_plain[-2:], ["-j", "4"])
         self.assertFalse(conductor.BuildCacheManager.eligible("swift-build", {"product": "RepoPrompt", "scratch": "p05"}))
         self.assertFalse(conductor.BuildCacheManager.eligible("test", {"scratch": "p05"}))
