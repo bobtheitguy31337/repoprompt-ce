@@ -68,8 +68,12 @@ final class RemoteWorkspaceVoiceService {
     }
 
     private func checkpoint(ownerID: UUID?, workspaceID: UUID) throws -> RemoteWorkspaceVoiceCheckpoint? {
-        guard let ownerID else { return nil }
-        return try recovery?.find(ownerID: ownerID, workspaceID: workspaceID)
+        // Chat references alone cannot restore a conversation. Use the same test for
+        // discovery, resume and the pending-recovery check before starting a fresh call.
+        guard let ownerID, let saved = try recovery?.find(ownerID: ownerID, workspaceID: workspaceID),
+              saved.lines.contains(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+        else { return nil }
+        return saved
     }
 
     func isUsingWorkspace(_ workspaceID: UUID) -> Bool {

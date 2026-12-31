@@ -709,6 +709,41 @@ final class RemoteWorkspaceVoiceRecoveryTests: XCTestCase {
         }
     }
 
+    func testRecoveryRequiresSavedSpeechAndDoesNotBlockStartingWithoutIt() throws {
+        try withStore { _, store in
+            let owner = UUID()
+            let workspace = UUID()
+            let client = UUID()
+            let service = RemoteWorkspaceVoiceService(recovery: store)
+            let probe = RemoteWorkspaceVoiceRequest(
+                action: .recovery, callID: UUID(), workspaceID: workspace, clientInstanceID: client
+            )
+            var saved = RemoteWorkspaceVoiceCheckpoint(
+                ownerID: owner, workspaceID: workspace, callID: UUID(), updatedAt: Date()
+            )
+            XCTAssertNil(try send(probe, to: service, owner: owner).recovery)
+            saved.rememberChat(UUID())
+            try store.save(saved)
+            XCTAssertNil(try send(probe, to: service, owner: owner).recovery)
+            saved.lines = [.init(speaker: .user, text: " \n\t ")]
+            try store.save(saved)
+            XCTAssertNil(try send(probe, to: service, owner: owner).recovery)
+            let resume = RemoteWorkspaceVoiceRequest(
+                action: .resume, callID: UUID(), workspaceID: workspace, offerSDP: "v=0\r\n",
+                clientInstanceID: client, recoveryID: saved.callID
+            )
+            XCTAssertThrowsError(try send(resume, to: service, owner: owner))
+            let start = RemoteWorkspaceVoiceRequest(
+                action: .start, callID: UUID(), workspaceID: workspace, offerSDP: "v=0\r\n",
+                clientInstanceID: client, saveForRecovery: false
+            )
+            XCTAssertEqual(try send(start, to: service, owner: owner).phase, .connecting)
+            XCTAssertTrue(saved.append(.init(speaker: .assistant, text: "Here is the plan.")))
+            try store.save(saved)
+            XCTAssertEqual(try send(probe, to: service, owner: owner).recovery?.id, saved.callID)
+        }
+    }
+
     func testDismissalAndExpiryRemoveCheckpointFromDisk() throws {
         try withStore { directory, store in
             let owner = UUID()
