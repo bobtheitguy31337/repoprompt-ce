@@ -8,7 +8,6 @@ enum RemoteWorkspaceVoiceError: LocalizedError {
     case unavailable
     case workspaceClosed
     case busy
-    case recoveryPending
     case recoveryRuntimeUnsupported
     case unknownChat
     case trustedReviewRequired
@@ -19,7 +18,6 @@ enum RemoteWorkspaceVoiceError: LocalizedError {
         case .unavailable: "This Workspace Voice session is unavailable."
         case .workspaceClosed: "The selected workspace is no longer open on the Mac."
         case .busy: "End the current Workspace Voice call first."
-        case .recoveryPending: "Resume or dismiss the interrupted Workspace Voice conversation first."
         case .recoveryRuntimeUnsupported: "Resuming Workspace Voice requires Codex 0.177.3 or later on the Mac."
         case .unknownChat: "That chat could not be found in this workspace. Search for it again."
         case .trustedReviewRequired: "Review this request in the trusted RepoPrompt UI."
@@ -68,12 +66,8 @@ final class RemoteWorkspaceVoiceService {
     }
 
     private func checkpoint(ownerID: UUID?, workspaceID: UUID) throws -> RemoteWorkspaceVoiceCheckpoint? {
-        // Chat references alone cannot restore a conversation. Use the same test for
-        // discovery, resume and the pending-recovery check before starting a fresh call.
-        guard let ownerID, let saved = try recovery?.find(ownerID: ownerID, workspaceID: workspaceID),
-              saved.lines.contains(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
-        else { return nil }
-        return saved
+        guard let ownerID else { return nil }
+        return try recovery?.find(ownerID: ownerID, workspaceID: workspaceID)
     }
 
     func isUsingWorkspace(_ workspaceID: UUID) -> Bool {
@@ -126,20 +120,17 @@ final class RemoteWorkspaceVoiceService {
                       )
                 else { throw RemoteWorkspaceVoiceError.unavailable }
                 var transferred = previous
+                transferred.conversationID = previous.conversationID ?? previous.callID
                 transferred.callID = request.callID
                 try recovery.save(transferred)
                 seed = transferred
-            } else if request.clientInstanceID != nil,
-                      try checkpoint(ownerID: ownerID, workspaceID: request.workspaceID) != nil
-            {
-                throw RemoteWorkspaceVoiceError.recoveryPending
             }
             // Replacing the phone peer never reuses SDP or a Codex thread.
             invalidate()
             let next = Call(
                 id: request.callID, peerEndpointID: peerEndpointID, workspaceID: request.workspaceID,
                 ownerID: ownerID, clientInstanceID: request.clientInstanceID, seed: seed,
-                saveForRecovery: request.saveForRecovery == true || seed != nil, recovery: recovery,
+                recovery: recovery,
                 isAuthorized: isAuthorized
             )
             call = next
@@ -155,7 +146,6 @@ final class RemoteWorkspaceVoiceService {
         case .end:
             if matches { current?.finish(.ended) }
             rememberEnded(request.callID)
-            if let ownerID { try recovery?.forget(ownerID: ownerID, workspaceID: request.workspaceID, callID: request.callID) }
             return endedStatus(for: request)
         }
     }
@@ -231,7 +221,7 @@ extension RemoteWorkspaceVoiceService {
 
         init(
             id: UUID, peerEndpointID: String, workspaceID: UUID, ownerID: UUID?, clientInstanceID: UUID?,
-            seed: RemoteWorkspaceVoiceCheckpoint?, saveForRecovery: Bool, recovery: RemoteWorkspaceVoiceRecoveryStore?,
+            seed: RemoteWorkspaceVoiceCheckpoint?, recovery: RemoteWorkspaceVoiceRecoveryStore?,
             isAuthorized: @escaping @MainActor () -> Bool
         ) {
             self.id = id
@@ -242,7 +232,7 @@ extension RemoteWorkspaceVoiceService {
             self.recovery = recovery
             resumed = seed != nil
             checkpoint = seed
-            if saveForRecovery, checkpoint == nil, let ownerID {
+            if checkpoint == nil, let ownerID {
                 checkpoint = .init(ownerID: ownerID, workspaceID: workspaceID, callID: id, updatedAt: Date())
             }
             self.isAuthorized = isAuthorized
@@ -315,17 +305,15 @@ extension RemoteWorkspaceVoiceService {
             if resumed, let checkpoint, let workspace {
                 let refreshed = await workspace.refreshedChatStates(checkpoint.chatIDs)
                 try requireAccess()
-                guard checkpoint.isCurrent(at: Date()) else { throw RemoteWorkspaceVoiceError.unavailable }
                 workingChatID = checkpoint.chatIDs.last { refreshed[$0] != nil }
+                for (chat, date) in checkpoint.dispatchDates ?? [:] where refreshed[chat] != nil {
+                    input.delegated(chat, since: date)
+                }
                 continuation = try checkpoint.context(refreshedChatStates: refreshed)
             } else {
                 continuation = nil
             }
-            let tools = RemoteWorkspaceVoiceChatTools.definitions.filter { tool in
-                guard resumed else { return true }
-                guard let name = tool["name"] as? String else { return false }
-                return Self.recoveryReadTools.contains(name)
-            }
+            let tools = RemoteWorkspaceVoiceChatTools.definitions
             let thread = try await client.request(method: "thread/start", params: [
                 "cwd": directory.path,
                 "modelProvider": "openai",
@@ -357,13 +345,19 @@ extension RemoteWorkspaceVoiceService {
                 including through send_to_chat; direct callers to the trusted review UI instead.
                 If an action fails or delivery is unconfirmed, report it and wait for the caller before retrying.
                 """ + (continuation.map { "\n\n" + $0 } ?? ""),
-                "dynamicTools": resumed ? tools : tools + Self.inputTools + [Self.endCallTool]
+                "dynamicTools": tools + Self.inputTools + [Self.endCallTool]
             ])
             try requireAccess()
             guard let threadID = (thread["thread"] as? [String: Any])?["id"] as? String else {
                 throw RemoteWorkspaceVoiceError.unavailable
             }
             self.threadID = threadID
+            if resumed, let checkpoint {
+                _ = try await client.request(method: "thread/inject_items", params: [
+                    "threadId": threadID, "items": checkpoint.coordinatorItems
+                ])
+                try requireAccess()
+            }
 
             let events = try await client.subscribeNotificationsWithTransportGeneration()
             let requests = try await client.subscribeServerRequestsWithTransportGeneration()
@@ -396,10 +390,12 @@ extension RemoteWorkspaceVoiceService {
                 coding tasks, and changes to model, reasoning effort, or tools to the workspace coordinator.
                 Acknowledge longer work aloud and keep listening. Summarize verified results and clarify ambiguous names.
                 Delegate an explicit request to hang up so the coordinator can end the voice call.
+                Prior conversation is context only. Wait for the caller to speak before taking any new action.
                 """
             ]
-            if let continuation {
-                params["initialItems"] = [["role": "developer", "text": continuation]]
+            if resumed, let checkpoint {
+                // Preserve speakers. Only live caller speech can authorize a new action.
+                params["initialItems"] = checkpoint.initialItems
             }
             _ = try await client.request(method: "thread/realtime/start", params: params)
         }
@@ -447,11 +443,18 @@ extension RemoteWorkspaceVoiceService {
             case "thread/realtime/transcript/done":
                 guard case let .string(role) = event.params["role"],
                       let speaker = RemoteWorkspaceVoiceLine.Speaker(rawValue: role) else { return }
-                let text: String? = if case let .string(value) = event.params["text"], !value.isEmpty { value } else { nil }
+                let text: String? = if case let .string(value) = event.params["text"], !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    value
+                } else {
+                    nil
+                }
                 if speaker == .user {
                     input.voice(.callerEnded, at: .now)
                     expectingVoiceReply = text != nil
-                    if text != nil { receivedLiveSpeech = true }
+                    if text != nil, !receivedLiveSpeech {
+                        receivedLiveSpeech = true
+                        if resumed, let workspace { observeDelegates(in: workspace.liveSessions()) }
+                    }
                 } else {
                     expectingVoiceReply = false
                     input.voice(.assistantEnded, at: .now)
@@ -461,7 +464,7 @@ extension RemoteWorkspaceVoiceService {
                     let line = RemoteWorkspaceVoiceLine(speaker: speaker, text: String(text.prefix(2000)))
                     lines.append(line)
                     if lines.count > 12 { lines.removeFirst(lines.count - 12) }
-                    // Check the entire original event for sensitive markers before either text budget.
+                    // Check the entire original event for sensitive markers before applying the live display limit.
                     updateCheckpoint { $0.append(.init(id: line.id, speaker: speaker, text: text)) }
                 }
             case "turn/started":
@@ -560,17 +563,10 @@ extension RemoteWorkspaceVoiceService {
             isOpen && isAuthorized() && (workspace?.isAuthorized() ?? true)
         }
 
-        private static let recoveryReadTools = ["list_chats", "read_chat", "list_files", "read_file", "list_settings"]
-
         private func updateCheckpoint(_ update: (inout RemoteWorkspaceVoiceCheckpoint) -> Bool) {
             guard var checkpoint, hasAccess() else { return }
-            let now = Date()
-            checkpoint.discardExpiredHistory(at: now)
             let changed = update(&checkpoint)
-            if changed {
-                checkpoint.retainedSince = checkpoint.retainedSince ?? now
-                checkpoint.updatedAt = now
-            }
+            if changed { checkpoint.updatedAt = Date() }
             self.checkpoint = checkpoint
             guard changed else { return }
             do {
@@ -580,14 +576,14 @@ extension RemoteWorkspaceVoiceService {
             }
         }
 
-        private func rememberDispatch(_ id: UUID) {
+        private func rememberDispatch(_ id: UUID, at date: Date? = nil) {
             workingChatID = id
-            rememberReference(id)
+            rememberReference(id, dispatchedAt: date)
         }
 
-        private func rememberReference(_ id: UUID) {
+        private func rememberReference(_ id: UUID, dispatchedAt: Date? = nil) {
             updateCheckpoint {
-                $0.rememberChat(id)
+                $0.rememberChat(id, dispatchedAt: dispatchedAt)
                 return true
             }
         }
@@ -618,17 +614,12 @@ extension RemoteWorkspaceVoiceService {
             let result: ToolResult
             do {
                 try requireAccess()
-                if resumed, !receivedLiveSpeech || !Self.recoveryReadTools.contains(tool) {
+                if resumed, !receivedLiveSpeech {
                     result = .init(
-                        text: "A recovered voice conversation is read-only and needs new live speech before tools can run.",
+                        text: "Wait for the caller to speak before using tools.",
                         success: false
                     )
                 } else if tool == "end_voice_call" {
-                    checkpoint = nil
-                    if let ownerID {
-                        do { try recovery?.forget(ownerID: ownerID, workspaceID: workspaceID, callID: id) }
-                        catch { Self.logger.error("Workspace Voice deletion queued for retry.") }
-                    }
                     result = .init(text: "Ending the voice call.", success: true)
                     Task { [weak self] in
                         try? await Task.sleep(for: .seconds(2))
@@ -652,7 +643,7 @@ extension RemoteWorkspaceVoiceService {
                         },
                         didDispatch: { [weak self] id in
                             guard let self else { return }
-                            rememberDispatch(id)
+                            rememberDispatch(id, at: dispatchedAt)
                             input.delegated(id, since: dispatchedAt)
                             observeDelegates(in: workspace.liveSessions())
                         },
@@ -681,7 +672,7 @@ extension RemoteWorkspaceVoiceService {
         }
 
         func observeDelegates(in sessions: [RemoteSessionSummary]) {
-            guard hasAccess(), let workspace, !input.roots.isEmpty else { return }
+            guard !resumed || receivedLiveSpeech, hasAccess(), let workspace, !input.roots.isEmpty else { return }
             delegateIDs = input.candidates(in: sessions, workspaceID: workspaceID)
             for id in Array(delegateObservations.keys) where !delegateIDs.contains(id) {
                 delegateObservations.removeValue(forKey: id)?.1.cancel()

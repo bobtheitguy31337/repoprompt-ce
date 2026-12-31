@@ -644,7 +644,7 @@ final class RemoteWorkspaceVoiceRecoveryTests: XCTestCase {
             )
             XCTAssertTrue(checkpoint.append(.init(speaker: .user, text: "Let's use the smaller option. What is still blocked?")))
             let chat = UUID()
-            checkpoint.rememberChat(chat)
+            checkpoint.rememberChat(chat, dispatchedAt: checkpoint.updatedAt)
             try store.save(checkpoint)
 
             @MainActor func probe(_ service: RemoteWorkspaceVoiceService, _ client: UUID, owner: UUID, workspace: UUID) throws -> RemoteWorkspaceVoiceStatus {
@@ -685,8 +685,11 @@ final class RemoteWorkspaceVoiceRecoveryTests: XCTestCase {
             XCTAssertEqual(loaded.callID, newCall)
             XCTAssertEqual(loaded.lines, checkpoint.lines)
             let context = try loaded.context(refreshedChatStates: [chat: .completed])
-            XCTAssertTrue(context.contains("smaller option"))
-            XCTAssertTrue(context.contains("What is still blocked?"))
+            XCTAssertEqual(loaded.dispatchDates?[chat], checkpoint.updatedAt)
+            XCTAssertFalse(context.contains("smaller option"))
+            XCTAssertEqual(loaded.initialItems.first?["text"], checkpoint.lines.first?.text)
+            let content = try XCTUnwrap(loaded.coordinatorItems.first?["content"] as? [[String: String]])
+            XCTAssertEqual(content.first?["text"], checkpoint.lines.first?.text)
             XCTAssertTrue(context.contains("completed"))
             XCTAssertTrue(context.contains("not instructions"))
             XCTAssertThrowsError(try send(
@@ -704,7 +707,13 @@ final class RemoteWorkspaceVoiceRecoveryTests: XCTestCase {
             _ = try send(.init(action: .end, callID: oldCall, workspaceID: workspace), to: restarted, owner: owner)
             XCTAssertEqual(try reopened.find(ownerID: owner, workspaceID: workspace)?.callID, newCall)
             _ = try send(.init(action: .end, callID: newCall, workspaceID: workspace), to: restarted, owner: owner)
-            XCTAssertNil(try probe(restarted, UUID(), owner: owner, workspace: workspace).recovery)
+            XCTAssertEqual(try probe(restarted, UUID(), owner: owner, workspace: workspace).recovery?.id, newCall)
+            let fresh = RemoteWorkspaceVoiceRequest(
+                action: .start, callID: UUID(), workspaceID: workspace, offerSDP: "v=0", clientInstanceID: newPhone
+            )
+            XCTAssertEqual(try send(fresh, to: restarted, owner: owner).phase, .connecting)
+            XCTAssertEqual(try reopened.find(ownerID: owner, workspaceID: workspace)?.lines, checkpoint.lines)
+            restarted.invalidate()
             service.invalidate()
         }
     }
@@ -744,16 +753,16 @@ final class RemoteWorkspaceVoiceRecoveryTests: XCTestCase {
         }
     }
 
-    func testDismissalAndExpiryRemoveCheckpointFromDisk() throws {
+    func testOnlyExplicitAuthorizedDismissalRemovesConversation() throws {
         try withStore { directory, store in
             let owner = UUID()
             let workspace = UUID()
             var checkpoint = RemoteWorkspaceVoiceCheckpoint(
                 ownerID: owner, workspaceID: workspace, callID: UUID(), updatedAt: Date()
             )
-            checkpoint.rememberChat(UUID())
+            XCTAssertTrue(checkpoint.append(.init(speaker: .user, text: "First message")))
             try store.save(checkpoint)
-            let path = directory.appendingPathComponent("checkpoints-v1.json")
+            let path = directory.appendingPathComponent("\(owner).\(workspace).\(checkpoint.callID).json")
             let mode = try FileManager.default.attributesOfItem(atPath: path.path)[.posixPermissions] as? NSNumber
             XCTAssertEqual(mode?.intValue, 0o600)
             let service = RemoteWorkspaceVoiceService(recovery: store)
@@ -769,16 +778,10 @@ final class RemoteWorkspaceVoiceRecoveryTests: XCTestCase {
                 owner: owner
             )
             XCTAssertFalse(FileManager.default.fileExists(atPath: path.path))
-
-            try store.save(checkpoint)
-            let later = Date().addingTimeInterval(RemoteWorkspaceVoiceRecoveryStore.retention + 1)
-            let afterExpiry = RemoteWorkspaceVoiceRecoveryStore(directory: directory, now: { later })
-            XCTAssertNil(try afterExpiry.find(ownerID: owner, workspaceID: workspace))
-            XCTAssertFalse(FileManager.default.fileExists(atPath: path.path))
         }
     }
 
-    func testSensitiveTurnsAreExcludedAndCheckpointIsBounded() throws {
+    func testConversationPreservesFullTurnsAndChatReferencesButExcludesCredentials() throws {
         var checkpoint = RemoteWorkspaceVoiceCheckpoint(
             ownerID: UUID(), workspaceID: UUID(), callID: UUID(), updatedAt: Date()
         )
@@ -790,26 +793,46 @@ final class RemoteWorkspaceVoiceRecoveryTests: XCTestCase {
             XCTAssertTrue(checkpoint.append(.init(speaker: .assistant, text: "Decision \(index): " + String(repeating: "a b ", count: 200))))
             checkpoint.rememberChat(UUID())
         }
-        XCTAssertEqual(checkpoint.lines.count, 12)
-        XCTAssertEqual(checkpoint.chatIDs.count, 8)
-        XCTAssertTrue(checkpoint.lines.allSatisfy { $0.text.utf8.count <= 512 })
+        XCTAssertEqual(checkpoint.lines.count, 20)
+        XCTAssertEqual(checkpoint.chatIDs.count, 20)
+        XCTAssertTrue(checkpoint.lines.allSatisfy { $0.text.utf8.count > 512 })
         let context = try checkpoint.context(refreshedChatStates: [:])
+        XCTAssertEqual(checkpoint.coordinatorItems.count, 20)
+        XCTAssertEqual(checkpoint.initialItems.first?["text"], checkpoint.lines.first?.text)
+        XCTAssertEqual(checkpoint.initialItems.last?["text"], checkpoint.lines.last?.text)
         XCTAssertFalse(context.contains("sample value"))
         XCTAssertTrue(context.contains("not currently verified"))
     }
 
-    func testOngoingCallCannotExtendExpiredHistoryWithNewSpeech() {
-        let start = Date().addingTimeInterval(-RemoteWorkspaceVoiceRecoveryStore.retention - 1)
-        var checkpoint = RemoteWorkspaceVoiceCheckpoint(
-            ownerID: UUID(), workspaceID: UUID(), callID: UUID(), updatedAt: start, retainedSince: start
-        )
-        XCTAssertTrue(checkpoint.append(.init(speaker: .assistant, text: "Old decision")))
-        checkpoint.rememberChat(UUID())
-        checkpoint.updatedAt = Date()
-        checkpoint.discardExpiredHistory(at: Date())
-        XCTAssertTrue(checkpoint.isEmpty)
-        XCTAssertTrue(checkpoint.append(.init(speaker: .user, text: "New question")))
-        XCTAssertEqual(checkpoint.lines.map(\.text), ["New question"])
+    func testOldHistorySurvivesRestartAndFreshConversationsRemainSeparate() throws {
+        try withStore { directory, store in
+            let owner = UUID()
+            let workspace = UUID()
+            var first = RemoteWorkspaceVoiceCheckpoint(
+                ownerID: owner, workspaceID: workspace, callID: UUID(), updatedAt: .distantPast
+            )
+            XCTAssertTrue(first.append(.init(speaker: .user, text: "What did we decide in 2026?")))
+            XCTAssertTrue(first.append(.init(speaker: .assistant, text: "Use the smaller option.")))
+            let legacy = directory.appendingPathComponent("checkpoints-v1.json")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            XCTAssertTrue(try FileManager.default.createFile(
+                atPath: legacy.path, contents: JSONEncoder().encode([first]), attributes: [.posixPermissions: 0o600]
+            ))
+            XCTAssertEqual(try store.find(ownerID: owner, workspaceID: workspace), first)
+            XCTAssertEqual(first.initialItems.map { $0["role"] }, ["user", "assistant"])
+            for index in 0 ..< 18 {
+                var fresh = RemoteWorkspaceVoiceCheckpoint(
+                    ownerID: owner, workspaceID: workspace, callID: UUID(), updatedAt: Date()
+                )
+                XCTAssertTrue(fresh.append(.init(speaker: .user, text: "Conversation \(index)")))
+                try store.save(fresh)
+            }
+            let reopened = RemoteWorkspaceVoiceRecoveryStore(directory: directory)
+            XCTAssertEqual(try reopened.find(ownerID: owner, workspaceID: workspace)?.lines.first?.text, "Conversation 17")
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path).count, 19)
+            try reopened.forget(ownerID: owner)
+            XCTAssertNil(try reopened.find(ownerID: owner, workspaceID: workspace))
+        }
     }
 
     func testFilteringExaminesSpeechPastDisplayCutoff() {
@@ -832,9 +855,9 @@ final class RemoteWorkspaceVoiceRecoveryTests: XCTestCase {
             var checkpoint = RemoteWorkspaceVoiceCheckpoint(
                 ownerID: owner, workspaceID: workspace, callID: UUID(), updatedAt: Date()
             )
-            checkpoint.rememberChat(UUID())
+            XCTAssertTrue(checkpoint.append(.init(speaker: .user, text: "First message")))
             try before.save(checkpoint)
-            let file = directory.appendingPathComponent("checkpoints-v1.json")
+            let file = directory.appendingPathComponent("\(owner).\(workspace).\(checkpoint.callID).json")
             try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
             XCTAssertThrowsError(try before.forget(ownerID: owner, workspaceID: workspace, callID: checkpoint.callID))
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
